@@ -74,6 +74,11 @@ web_modules/
 /private/
 /*.docx
 
+# Playwright outputs
+/test-results/
+/playwright-report/
+/blob-report/
+
 # parcel-bundler cache (https://parceljs.org/)
 .cache
 .parcel-cache

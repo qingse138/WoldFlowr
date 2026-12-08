@@ -1,0 +1,124 @@
+.nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  background: var(--tabbar-bg);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-top: 1px solid var(--separator);
+  padding-bottom: var(--safe-bottom);
+}
+
+.hiddenMobile {
+  display: none;
+}
+
+.brand {
+  display: none;
+}
+
+.list {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  max-width: var(--content-max);
+  margin: 0 auto;
+  min-height: var(--tabbar-h);
+}
+
+.item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: var(--tabbar-h);
+  padding: 4px 8px;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.itemActive {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+@media (min-width: 960px) {
+  .nav,
+  .hiddenMobile {
+    display: flex;
+    flex-direction: column;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    right: auto;
+    width: var(--sidebar-w);
+    border-top: none;
+    border-right: 1px solid var(--separator);
+    padding: 24px 14px;
+    background: var(--surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 12px 24px;
+  }
+
+  .brandMark {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    background: var(--gradient);
+    color: var(--on-gradient);
+    font-size: 15px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .brandName {
+    font-size: 19px;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: -0.02em;
+  }
+
+  .list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 100%;
+    max-width: none;
+    margin: 0;
+  }
+
+  .item {
+    flex-direction: row;
+    justify-content: flex-start;
+    gap: 12px;
+    min-height: var(--touch);
+    padding: 0 12px;
+    border-radius: var(--radius-control);
+    font-size: var(--text-subhead);
+  }
+
+  .item:hover {
+    background: var(--surface-2);
+  }
+
+  .itemActive {
+    background: var(--primary-tint);
+    color: var(--primary);
+  }
+
+  .itemActive:hover {
+    background: var(--primary-tint);
+  }
+}

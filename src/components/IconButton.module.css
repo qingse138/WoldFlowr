@@ -1,0 +1,40 @@
+.iconButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch);
+  min-height: var(--touch);
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  color: var(--primary);
+  transition: background-color 140ms ease, opacity 140ms ease;
+  flex-shrink: 0;
+}
+
+.iconButton:hover:not(:disabled) {
+  background: var(--primary-tint);
+}
+
+.iconButton:active:not(:disabled) {
+  opacity: 0.72;
+}
+
+.iconButton:disabled {
+  opacity: 0.45;
+}
+
+.subtle {
+  color: var(--text-2);
+}
+
+.subtle:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.danger {
+  color: var(--danger);
+}
+
+.danger:hover:not(:disabled) {
+  background: var(--danger-tint);
+}

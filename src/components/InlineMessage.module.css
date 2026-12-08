@@ -1,0 +1,50 @@
+.message {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  font-size: var(--text-footnote);
+  line-height: 1.5;
+}
+
+.info {
+  background: var(--primary-tint);
+  color: var(--text);
+}
+
+.warning {
+  background: var(--warning-tint);
+  color: var(--text);
+}
+
+.error {
+  background: var(--danger-tint);
+  color: var(--text);
+}
+
+.icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.infoIcon {
+  color: var(--primary);
+}
+
+.warningIcon {
+  color: var(--warning);
+}
+
+.errorIcon {
+  color: var(--danger);
+}
+
+.body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}

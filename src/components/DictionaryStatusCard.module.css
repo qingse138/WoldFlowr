@@ -1,0 +1,88 @@
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.statusLine {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dotReady {
+  background: var(--primary);
+}
+
+.dotWarning {
+  background: var(--warning);
+}
+
+.dotDanger {
+  background: var(--danger);
+}
+
+.title {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.meta {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.detail {
+  font-size: var(--text-caption);
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.note {
+  font-size: var(--text-caption);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.updateAlert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--separator);
+  font-size: var(--text-footnote);
+  color: var(--warning);
+}
+
+.settingsLink {
+  font-weight: 600;
+  color: var(--primary);
+  white-space: nowrap;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}

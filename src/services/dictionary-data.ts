@@ -21,16 +21,18 @@ export function wordDetailTables(db: WordFlowDatabase) {
 }
 
 export function wordIdentityTables(db: WordFlowDatabase) {
-  return [
-    ...wordDetailTables(db), db.wordbookMembers, db.recallCards, db.spellingCards,
-    db.recallReviews, db.spellingReviews, db.learningSessions,
-  ];
+  return [...wordContentTables(db), ...wordReferenceTables(db)];
+}
+
+export function wordReferenceTables(db: WordFlowDatabase) {
+  return [...identityIndexes(db), db.learningSessions];
 }
 
 export function isImportPlaceholder(word: CustomWord): boolean {
   // The importer only writes the four required fields. Save writes the optional
   // fields, including intentionally empty content, so it survives JSON backup.
-  return !word.translation.trim() && !['definition', 'phonetic', 'partOfSpeech'].some((key) => Object.hasOwn(word, key));
+  return word.translation === '' && Object.keys(word).length === 4 &&
+    word.word === getWordSpelling(word.id) && word.normalizedWord === normalizeWordForMatch(word.word);
 }
 
 export function visibleCustomWord(dictionary: DictionaryEntry | undefined | null, custom: CustomWord | undefined) {
@@ -110,7 +112,7 @@ export async function readSavedWordIds(db: WordFlowDatabase, ids: WordId[]): Pro
   return found;
 }
 
-/** Guard explicit deletion against all references, including completed session queues. */
+/** Guard deletion against all references, including completed session queues. */
 export async function hasCustomWordReferences(db: WordFlowDatabase, id: WordId): Promise<boolean> {
   if ((await readIndexedReferences(db, [id])).has(id)) return true;
   const session = await db.learningSessions.filter((entry) => {

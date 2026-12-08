@@ -128,6 +128,61 @@ describe('dictionary queries and personal word content', () => {
     expect(await database.wordNotes.count()).toBe(0);
   });
 
+  it('compares the saved definition inside a write transaction when the editor supplies a snapshot', async () => {
+    const word = 'parallel';
+    const wordId = createWordId(word);
+    const book = await createWordbookService(database).createWordbook('Parallel');
+    await createWordImportService(database).importWords(book.id, [word]);
+    const snapshot = (await service.getWordDetails(wordId))!.custom;
+    expect(snapshot).not.toBeNull();
+
+    const secondConnection = new WordFlowDatabase(database.name);
+    try {
+      const current = await createDictionaryService(secondConnection).saveCustomWord({ word, translation: '' });
+      await expect(service.saveCustomWord({ word, translation: 'Stale draft' }, snapshot))
+        .rejects.toMatchObject({ code: 'CUSTOM_WORD_CHANGED' });
+      await expect(service.saveCustomWord({ word, translation: 'Stale draft' }, null))
+        .rejects.toMatchObject({ code: 'CUSTOM_WORD_CHANGED' });
+      expect(await database.customWords.get(wordId)).toEqual(current);
+      await expect(service.saveCustomWord({ word, translation: 'Current draft' }, current))
+        .resolves.toMatchObject({ translation: 'Current draft' });
+
+      const otherWord = 'activated';
+      await createWordImportService(database).importWords(book.id, [otherWord]);
+      await seedWords('first', otherWord);
+      expect((await service.getWordDetails(createWordId(otherWord)))?.custom).toBeNull();
+      await expect(service.saveCustomWord({ word: otherWord, translation: 'New overlay' }, null))
+        .resolves.toMatchObject({ translation: 'New overlay' });
+    } finally {
+      secondConnection.close();
+    }
+  });
+
+  it('rejects empty notes and retains a note changed by another connection before conditional delete', async () => {
+    const wordId = createWordId('note');
+    await expect(service.saveWordNote(wordId, { text: ' ', examples: ['\t'] }))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(await database.wordNotes.get(wordId)).toBeUndefined();
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1000);
+    const legacy = { wordId, text: '', examples: [], updatedAt: 1000 };
+    await database.wordNotes.put(legacy);
+    const secondConnection = new WordFlowDatabase(database.name);
+    try {
+      const retained = await createDictionaryService(secondConnection)
+        .saveWordNote(wordId, { text: '', examples: ['Newest example'] });
+      await expect(service.deleteWordNote(wordId, legacy)).resolves.toBe(false);
+      expect(await database.wordNotes.get(wordId)).toEqual(retained);
+
+      await expect(service.deleteWordNote(wordId, retained)).resolves.toBe(true);
+      await expect(service.deleteWordNote(wordId, retained)).resolves.toBe(true);
+      expect(await secondConnection.wordNotes.get(wordId)).toBeUndefined();
+    } finally {
+      secondConnection.close();
+    }
+  });
+
   it('hides only an import placeholder once the same-case dictionary entry is available', async () => {
     const wordbooks = createWordbookService(database);
     const { id } = await wordbooks.createWordbook('Fixture');

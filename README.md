@@ -2,7 +2,7 @@
 
 WordFlow 是面向考研英语的 iPhone 背单词软件，计划以可离线安装的 PWA 形式提供内置词典、自定义单词本、间隔复习和独立的拼写练习。GitHub 仓库名为 WoldFlowr。完整需求见 [SPEC.md](SPEC.md)，阶段进度见 [PROGRESS.md](PROGRESS.md)。
 
-当前为阶段 1A，已实现词典预处理与本地初始化、查词、自定义词条、笔记、单词本和批量导入服务。页面仍是阶段 0 的骨架，前端接入见 [INTERFACES.md](INTERFACES.md)。
+当前已完成阶段 1B，正式前端界面与真实业务接口已全面接入，提供离线 ECDICT 词典初始化与更新、精确/前缀/模糊查词、词条详情、自定义词条与个人笔记、本地语音发音、单词本管理、五种格式批量导入（含 CSV 预览选列与 GB18030 编码）及主题/发音设置。业务接口约定见 [INTERFACES.md](INTERFACES.md)，阶段 1B 设计方案见 [docs/phase1-ui-plan.md](docs/phase1-ui-plan.md)，多宽度实际运行截图见 `docs/screenshots/phase1-ui/`。
 
 ## Windows 本地运行
 
@@ -15,12 +15,20 @@ npm ci
 npm run dev
 ```
 
-打开终端显示的本地地址。运行下面的命令执行一次测试并生成生产构建。构建会先检查 TypeScript 类型，范围包括测试文件。
+打开终端显示的本地地址即可使用 WordFlow（首次启动会自动下载并导入本地离线词典）。运行下面的命令执行全部单元测试、前端集成测试并生成生产构建。构建会先检查 TypeScript 类型，范围包括测试文件。
 
 ```powershell
 npm test
 npm run build
 ```
+
+如需运行 Playwright 端到端测试与多宽度布局验证（要求本机已安装 Playwright WebKit `1.65.2`；全量 38,243 词导入用例需本机安装 Microsoft Edge）：
+
+```powershell
+npm run test:e2e
+```
+
+常规 E2E 截图保存在 `test-results/`。需要更新 `docs/screenshots/phase1-ui/` 下的正式截图时，可在运行前设置 `$env:UPDATE_SCREENSHOTS = '1'`，完成后执行 `Remove-Item Env:UPDATE_SCREENSHOTS`。
 
 如需核对 GitHub Pages 仓库子路径，在 PowerShell 设置 `VITE_BASE_PATH` 后构建并预览。
 
@@ -30,7 +38,7 @@ npm run build
 npm run preview
 ```
 
-在浏览器打开预览服务地址下的 `/WoldFlowr/#/` 并刷新，确认标签页标题为 WordFlow，开发者工具的 Console 无错误，Network 中的构建资源均从 `/WoldFlowr/assets/` 加载。阶段 1A 的正文预期为空。关闭预览服务后，执行 `Remove-Item Env:VITE_BASE_PATH` 可恢复本地默认路径。离线启动与安装的验证安排在 PWA 实装阶段。
+在浏览器打开预览服务地址下的 `/WoldFlowr/#/` 并刷新，确认标签页标题为 WordFlow、首页正常展示、开发者工具 Console 无错误、Network 中的构建资源均从 `/WoldFlowr/assets/` 加载。关闭预览服务后，执行 `Remove-Item Env:VITE_BASE_PATH` 可恢复本地默认路径。离线启动与主屏幕安装的验证安排在阶段四 PWA 实装阶段。
 
 ## 内置词典
 
@@ -56,4 +64,5 @@ npm run build:dict
 | React、React DOM、React Router | MIT |
 | Vite、`@vitejs/plugin-react`、Vitest | MIT |
 | `@types/node`、`@types/react`、`@types/react-dom` | MIT |
-| TypeScript、Dexie.js、fake-indexeddb | Apache-2.0 |
+| `@testing-library/react`、`@testing-library/dom`、`@testing-library/user-event`、`jsdom` | MIT |
+| TypeScript、Dexie.js、fake-indexeddb、`@playwright/test` | Apache-2.0 |

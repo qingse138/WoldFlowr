@@ -1,0 +1,159 @@
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useWordbooks } from '../hooks/useWordbooks';
+import { createWordbook } from '../services/wordbooks';
+import type { Wordbook, WordbookId } from '../types';
+import { Button } from './Button';
+import { describeError } from './format';
+import { Icon } from './Icon';
+import { Sheet } from './Sheet';
+import { Tag } from './Tag';
+import { TextField } from './TextField';
+import styles from './WordbookPicker.module.css';
+
+export function WordbookPicker({
+  open,
+  title,
+  selectedId,
+  excludeId,
+  emptyHint = '还没有可选的单词本，请在下方新建。',
+  allowCreate = true,
+  footerAction,
+  onSelect,
+  onClose,
+}: {
+  open: boolean;
+  title: string;
+  selectedId?: WordbookId | null;
+  excludeId?: WordbookId;
+  emptyHint?: string;
+  allowCreate?: boolean;
+  footerAction?: ReactNode;
+  onSelect: (book: Wordbook) => void | Promise<void>;
+  onClose: () => void;
+}) {
+  const { books, active, refresh } = useWordbooks();
+  const [newName, setNewName] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [selectingId, setSelectingId] = useState<WordbookId | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const busyRef = useRef(false);
+
+  useEffect(() => {
+    if (open) {
+      void refresh();
+    }
+  }, [open, refresh]);
+
+  const visibleBooks = excludeId ? books.filter((book) => book.id !== excludeId) : books;
+
+  const handleSelect = async (book: Wordbook) => {
+    if (selectingId || creating || busyRef.current) {
+      return;
+    }
+    busyRef.current = true;
+    setSelectingId(book.id);
+    setError(null);
+    try {
+      await onSelect(book);
+      onClose();
+    } catch (err: unknown) {
+      setError(describeError(err));
+    } finally {
+      busyRef.current = false;
+      setSelectingId(null);
+    }
+  };
+
+  const handleCreate = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = newName.trim();
+    if (!trimmed) {
+      setError('请输入单词本名称');
+      return;
+    }
+    if (creating || selectingId || busyRef.current) {
+      return;
+    }
+    busyRef.current = true;
+    setCreating(true);
+    setError(null);
+    try {
+      const created = await createWordbook(trimmed);
+      await refresh();
+      setNewName('');
+      await onSelect(created);
+      onClose();
+    } catch (err: unknown) {
+      setError(describeError(err));
+    } finally {
+      busyRef.current = false;
+      setCreating(false);
+    }
+  };
+
+  return (
+    <Sheet open={open} title={title} onClose={onClose}>
+      {visibleBooks.length > 0 ? (
+        <div className={styles.list} role="listbox" aria-label={title}>
+          {visibleBooks.map((book) => {
+            const isActive = active?.id === book.id;
+            const isSelected = selectedId === book.id;
+            return (
+              <button
+                key={book.id}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                disabled={Boolean(selectingId) || creating}
+                className={styles.item}
+                onClick={() => void handleSelect(book)}
+              >
+                <span className={styles.itemMain}>
+                  <span className={styles.name}>{book.name}</span>
+                  {isActive && <Tag tone="primary">当前</Tag>}
+                </span>
+                {isSelected && <Icon name="check" size={18} className={styles.check} />}
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className={styles.empty}>{emptyHint}</div>
+      )}
+
+      {allowCreate && (
+        <form className={styles.createSection} onSubmit={(event) => void handleCreate(event)}>
+          <div className={styles.createRow}>
+            <TextField
+              label="新建单词本"
+              placeholder="输入单词本名称，如 考研核心"
+              value={newName}
+              onChange={(event) => {
+                setNewName(event.target.value);
+                if (error) setError(null);
+              }}
+              disabled={creating}
+              className={styles.createInput}
+            />
+            <Button type="submit" busy={creating} disabled={!newName.trim() || Boolean(selectingId)}>
+              创建
+            </Button>
+          </div>
+          {error && (
+            <p role="alert" style={{ color: 'var(--danger)', fontSize: 'var(--text-caption)' }}>
+              {error}
+            </p>
+          )}
+        </form>
+      )}
+
+      {!allowCreate && error && (
+        <p role="alert" style={{ color: 'var(--danger)', fontSize: 'var(--text-caption)' }}>
+          {error}
+        </p>
+      )}
+
+      {footerAction && <div className={styles.footer}>{footerAction}</div>}
+    </Sheet>
+  );
+}

@@ -1,0 +1,30 @@
+.group {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.option {
+  min-height: var(--touch);
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--text-2);
+  text-align: center;
+}
+
+.selected {
+  background: var(--segment-active);
+  color: var(--primary);
+  box-shadow: 0 1px 3px rgba(16, 40, 38, 0.12);
+}
+
+.option:disabled {
+  opacity: 0.5;
+}

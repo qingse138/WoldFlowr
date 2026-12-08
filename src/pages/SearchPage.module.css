@@ -1,0 +1,147 @@
+.page {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: var(--space-4) max(16px, var(--safe-right)) 0 max(16px, var(--safe-left));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.sectionTitle {
+  padding: 0 4px;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.listCard {
+  background: var(--surface);
+  border-radius: var(--radius-card);
+  border: var(--card-border);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.hitRow {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 6px;
+}
+
+.hitRow + .hitRow::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: var(--space-4);
+  right: 0;
+  height: 1px;
+  background: var(--separator);
+}
+
+.hitMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 10px 12px var(--space-4);
+  min-height: 58px;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.hitMain:hover {
+  background: var(--surface-2);
+}
+
+.hitHeader {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.word {
+  font-size: var(--text-headline);
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.phonetic {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+}
+
+.translation {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.exactCard {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 4px;
+}
+
+.ambiguousNote {
+  padding: 12px var(--space-4) 4px;
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+}
+
+.fuzzyLoading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px var(--space-4);
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+}
+
+.fuzzyError {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 12px var(--space-4);
+  font-size: var(--text-footnote);
+  color: var(--warning);
+}
+
+.idleHint {
+  padding: var(--space-6) var(--space-4);
+  text-align: center;
+  color: var(--text-2);
+  font-size: var(--text-subhead);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.createFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.createFooterText {
+  font-size: var(--text-subhead);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
