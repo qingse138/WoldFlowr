@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createWordId } from '../lib/word-identity';
 import { WordFlowDatabase } from './database';
-import { commitDictionaryShard, type DictionaryImportState } from './dictionary-import';
+import { cleanDictionaryBatch, commitDictionaryShard, type DictionaryImportState } from './dictionary-import';
 
 function entry(word: string, translation = '') {
   return {
@@ -72,6 +72,32 @@ describe('dictionary shard storage', () => {
     await expect(commitDictionaryShard(db, '2026.12', 'b', [entry('word')])).rejects.toThrow('Checkpoint write failed');
     expect(await db.dictionary.count()).toBe(0);
     expect(await db.dictionaryImports.get('builtin')).toEqual(initialState);
+  });
+
+  it('cleans stale versions on either side of and between the protected versions', async () => {
+    await db.dictionaryImports.put({
+      id: 'builtin',
+      activeVersion: 'd',
+      pending: { version: 'b', shards: [{ id: 'a', entryCount: 1 }], completedShardIds: ['a'] },
+    });
+    const words = Array.from({ length: 8000 }, (_, index) => 'retained-' + index);
+    const rows = [
+      { version: 'a', word: 'before' },
+      { version: 'b', word: 'pending' },
+      { version: 'c', word: 'between' },
+      ...words.map((word) => ({ version: 'd', word })),
+      { version: 'e', word: 'after' },
+    ];
+    await db.dictionary.bulkAdd(rows.map(({ version, word }) => ({
+      ...entry(word), id: createWordId(word), normalizedWord: word, version,
+    })));
+
+    expect(await cleanDictionaryBatch(db)).toBe(1);
+    expect(await cleanDictionaryBatch(db)).toBe(1);
+    expect(await cleanDictionaryBatch(db)).toBe(1);
+    expect(await cleanDictionaryBatch(db)).toBe(0);
+    expect(await db.dictionary.count()).toBe(words.length + 1);
+    expect(await db.dictionary.get(['b', createWordId('pending')])).toBeDefined();
   });
 
   it('keeps active dictionary rows and user content separate from a pending version', async () => {

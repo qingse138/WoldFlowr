@@ -1,0 +1,62 @@
+{
+  "version": "ecdict-05ed8d6e5d377d5eb0001a63601dff3f72e115d7f6c49e8ad4ecc3e34b4b5430",
+  "totalEntries": 38243,
+  "shards": [
+    {
+      "id": "shard-001",
+      "path": "shard-001-e858b28f7b6651cb.json",
+      "entryCount": 5000,
+      "sha256": "e858b28f7b6651cb3025b7b892ba7625aaa56787df1330a6bfd513ce30f0f922",
+      "bytes": 1727154
+    },
+    {
+      "id": "shard-002",
+      "path": "shard-002-04ed4f62f4b3150a.json",
+      "entryCount": 5000,
+      "sha256": "04ed4f62f4b3150aa6a61ad885594821f171b3c13bd115ce6fea87ac8fe92e75",
+      "bytes": 1833519
+    },
+    {
+      "id": "shard-003",
+      "path": "shard-003-4d3755bcb303a7a6.json",
+      "entryCount": 5000,
+      "sha256": "4d3755bcb303a7a678e0a8b01f6d676d7436db2a07cbc2cbaaf3678450c4ecef",
+      "bytes": 1758686
+    },
+    {
+      "id": "shard-004",
+      "path": "shard-004-4b04e08852a32c79.json",
+      "entryCount": 5000,
+      "sha256": "4b04e08852a32c79ca20b9f5c87f8212f54a5f3a2582194c38a8fd6cf7b9fd17",
+      "bytes": 1679621
+    },
+    {
+      "id": "shard-005",
+      "path": "shard-005-87cdd8419223dbb5.json",
+      "entryCount": 5000,
+      "sha256": "87cdd8419223dbb52e3a3e29855fade2707389a146909a1a5ad8ba7d93d079e0",
+      "bytes": 1658786
+    },
+    {
+      "id": "shard-006",
+      "path": "shard-006-dd34316277a0f6e4.json",
+      "entryCount": 5000,
+      "sha256": "dd34316277a0f6e45b3cc93908a1a1d2411f994a2fd15fc7180ac3f72044f743",
+      "bytes": 1878451
+    },
+    {
+      "id": "shard-007",
+      "path": "shard-007-5e05689a8e782239.json",
+      "entryCount": 5000,
+      "sha256": "5e05689a8e782239fd4891508b4e36d9e9c20ec7943cc6aae5338f2f777209ba",
+      "bytes": 1874337
+    },
+    {
+      "id": "shard-008",
+      "path": "shard-008-f774c79335f6b98f.json",
+      "entryCount": 3243,
+      "sha256": "f774c79335f6b98f764978c95f4e3b9476ad66c7a719127c38b39f5aa25a6c9e",
+      "bytes": 1075405
+    }
+  ]
+}

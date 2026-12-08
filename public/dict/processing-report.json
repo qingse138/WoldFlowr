@@ -1,0 +1,37 @@
+{
+  "version": "ecdict-05ed8d6e5d377d5eb0001a63601dff3f72e115d7f6c49e8ad4ecc3e34b4b5430",
+  "source": {
+    "file": "ecdict.csv",
+    "bytes": 65933428,
+    "sha256": "1a6947e04785db63613a92e14903cdae7954f7e84860b10e68e5c7cbb3f9c3cf",
+    "upstream": {
+      "revision": "bc015ed2e24a7abef49fc6dbbb7fe32c1dadaf8b",
+      "url": "https://raw.githubusercontent.com/skywind3000/ECDICT/bc015ed2e24a7abef49fc6dbbb7fe32c1dadaf8b/ecdict.csv",
+      "license": "MIT"
+    }
+  },
+  "filters": {
+    "frqLimit": 30000,
+    "bncLimit": 30000,
+    "minCollins": 1,
+    "shardSize": 5000
+  },
+  "counts": {
+    "sourceRows": 770611,
+    "blankWords": 0,
+    "duplicateSpellings": 0,
+    "emptyInflections": 15,
+    "unknownInflectionTypes": {
+      "f": 5
+    },
+    "tagged": 14942,
+    "frq": 26964,
+    "bnc": 28589,
+    "collins": 13633,
+    "oxford": 3461
+  },
+  "entries": 38243,
+  "shards": 8,
+  "shardBytes": 13485959,
+  "manifestBytes": 1894
+}

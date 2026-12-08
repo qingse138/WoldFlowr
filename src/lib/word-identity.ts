@@ -14,6 +14,10 @@ export function normalizeWordForMatch(word: string): string {
   return word.trim().normalize('NFC').toLowerCase().normalize('NFC');
 }
 
+export function getWordSpelling(id: WordId): string {
+  return id.slice(wordIdPrefix.length);
+}
+
 /** Resolve a spelling against known identities, including previously saved identities. */
 export function matchWordId(
   word: string,
@@ -22,7 +26,7 @@ export function matchWordId(
   const exactId = createWordId(word);
   const matchKey = normalizeWordForMatch(word);
   const candidates = [...new Set(knownIds)].filter(
-    (id) => normalizeWordForMatch(id.slice(wordIdPrefix.length)) === matchKey,
+    (id) => normalizeWordForMatch(getWordSpelling(id)) === matchKey,
   );
 
   if (candidates.includes(exactId)) {
