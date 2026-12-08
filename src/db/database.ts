@@ -15,11 +15,17 @@ import type {
   WordId,
   WordNote,
 } from '../types';
+import type { DictionaryImportState } from './dictionary-import';
+
+interface StoredDictionaryEntry extends DictionaryEntry {
+  version: string;
+}
 
 export class WordFlowDatabase extends Dexie {
-  declare dictionary: EntityTable<DictionaryEntry, 'id'>;
+  declare dictionary: Table<StoredDictionaryEntry, [string, WordId]>;
+  declare dictionaryImports: EntityTable<DictionaryImportState, 'id'>;
   declare customWords: EntityTable<CustomWord, 'id'>;
-  declare wordNotes: EntityTable<WordNote, 'id'>;
+  declare wordNotes: EntityTable<WordNote, 'wordId'>;
   declare wordbooks: EntityTable<Wordbook, 'id'>;
   declare wordbookMembers: Table<WordbookMember, [WordbookId, WordId]>;
   declare recallCards: EntityTable<RecallCard, 'wordId'>;
@@ -34,17 +40,18 @@ export class WordFlowDatabase extends Dexie {
     super(name);
 
     this.version(1).stores({
-      dictionary: 'id, normalizedWord',
+      dictionary: '[version+id], [version+normalizedWord]',
+      dictionaryImports: 'id',
       customWords: 'id, normalizedWord',
-      wordNotes: 'id, wordId',
+      wordNotes: 'wordId',
       wordbooks: 'id',
       wordbookMembers: '[wordbookId+wordId], [wordbookId+position], wordId',
       recallCards: 'wordId, fsrs.dueAt',
-      recallReviews: 'id, [wordId+reviewedAt], studyDate',
+      recallReviews: 'id, [wordId+reviewedAt], [sessionId+reviewedAt], studyDate',
       spellingCards: 'wordId, fsrs.dueAt',
-      spellingReviews: 'id, [wordId+reviewedAt], studyDate',
+      spellingReviews: 'id, [wordId+reviewedAt], [sessionId+reviewedAt], studyDate',
       dailyPlans: 'studyDate',
-      learningSessions: 'id, studyDate, [wordbookId+mode]',
+      learningSessions: 'id, studyDate, [mode+scope+status+updatedAt], [wordbookId+mode+scope+status+updatedAt]',
       settings: 'id',
     });
   }

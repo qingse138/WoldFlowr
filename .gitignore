@@ -71,6 +71,8 @@ web_modules/
 # Local WordFlow data and exports
 /data/raw/
 *.backup.json
+/private/
+/*.docx
 
 # parcel-bundler cache (https://parceljs.org/)
 .cache
