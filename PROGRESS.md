@@ -3,7 +3,8 @@
 ## 当前进度
 
 - 阶段 0 已通过独立复审和用户验收，PR #1 已合并，本地 `main` 开工时已与 `origin/main` 同步。原 Word 文档经逐段核对后完整转换为 SPEC.md，并独立提交。
-- 阶段 1A 已实现词典和单词本核心服务。PR #2 已按独立审查修复，等待 Antigravity 针对性复审。业务接口、错误和调用示例见 [INTERFACES.md](INTERFACES.md)。
+- 阶段 1A 已实现词典和单词本核心服务，并通过独立审查、修复和复审，PR #2 已合并至 `main`（合并提交 `7093146`），82 项自动化测试全部通过。业务接口、错误和调用示例见 [INTERFACES.md](INTERFACES.md)。
+- 阶段 1B 正在 `ag/phase1-ui` 分支进行正式前端界面与真实业务接口接入，实施方案与执行进度见 [docs/phase1-ui-plan.md](docs/phase1-ui-plan.md)。
 - React、TypeScript 严格模式、Vite、HashRouter 空壳以及与环境变量联动的 GitHub Pages 子路径配置已就绪。
 - Dexie v1 定义了 13 张表。背诵和拼写按同一 `WordId` 各自保存卡片和记录，成员关系用 `[wordbookId+wordId]` 复合主键。
 - 当前时间由 `src/lib/clock.ts` 提供。正式页面仍是阶段 0 骨架，CI 在 PR 和 `main` 推送上运行测试和构建。
