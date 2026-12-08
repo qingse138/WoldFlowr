@@ -5,13 +5,16 @@ import { now } from '../lib/clock';
 import { wordDistanceWithinTwo } from '../lib/word-distance';
 import { createWordId, getWordSpelling, matchWordId, normalizeWordForMatch } from '../lib/word-identity';
 import type { CustomWord, WordId, WordNote } from '../types';
-import { readWordCandidates, readWordDetails, wordDetailTables, wordIdentityTables } from './dictionary-data';
+import {
+  hasCustomWordReferences, prepareWordCandidates, readSavedWordIds, readWordCandidates, readWordDetails,
+  wordDetailTables, wordIdentityTables,
+} from './dictionary-data';
 import type { WordDetails } from './dictionary-data';
 
 export type { WordDetails } from './dictionary-data';
 
 export class DictionaryError extends Error {
-  constructor(readonly code: 'INVALID_INPUT' | 'VERSION_CHANGED', message: string) {
+  constructor(readonly code: 'INVALID_INPUT' | 'VERSION_CHANGED' | 'WORD_IN_USE', message: string) {
     super(message);
     this.name = 'DictionaryError';
   }
@@ -174,11 +177,13 @@ export function createDictionaryService(database: WordFlowDatabase) {
 
   async function lookupWord(word: string): Promise<WordLookupResult> {
     const spelling = cleanWord(word);
-    return database.transaction('r', wordIdentityTables(database), async () => {
-      const [exact] = await readWordDetails(database, [createWordId(spelling)]);
-      if (exact.dictionary || exact.custom || exact.note) return { kind: 'matched', entry: exact };
+    const [exact] = await database.transaction('r', wordDetailTables(database),
+      async () => readWordDetails(database, [createWordId(spelling)]));
+    if (exact.dictionary || exact.custom || exact.note) return { kind: 'matched', entry: exact };
 
-      const candidates = await readWordCandidates(database, [spelling]);
+    const request = await prepareWordCandidates([spelling]);
+    return database.transaction('r', wordIdentityTables(database), async () => {
+      const candidates = await readWordCandidates(database, request);
       const match = matchWordId(spelling, candidates.get(normalizeWordForMatch(spelling)) ?? []);
       if (match.kind === 'missing') return match;
       if (match.kind === 'ambiguous') {
@@ -191,12 +196,14 @@ export function createDictionaryService(database: WordFlowDatabase) {
 
   async function getWordDetails(wordId: WordId): Promise<WordDetails | null> {
     validateWordId(wordId);
+    const [exact] = await database.transaction('r', wordDetailTables(database),
+      async () => readWordDetails(database, [wordId]));
+    if (exact.dictionary || exact.custom || exact.note) return exact;
+
     return database.transaction('r', wordIdentityTables(database), async () => {
       const [details] = await readWordDetails(database, [wordId]);
       if (details.dictionary || details.custom || details.note) return details;
-
-      const candidates = await readWordCandidates(database, [details.word]);
-      return candidates.get(normalizeWordForMatch(details.word))?.includes(wordId) ? details : null;
+      return (await readSavedWordIds(database, [wordId])).has(wordId) ? details : null;
     });
   }
 
@@ -269,12 +276,26 @@ export function createDictionaryService(database: WordFlowDatabase) {
     const entry: CustomWord = {
       id: createWordId(word), word, normalizedWord: normalizeWordForMatch(word),
       translation: input.translation.trim(),
-      definition: input.definition?.trim(),
-      phonetic: input.phonetic?.trim(),
-      partOfSpeech: input.partOfSpeech?.trim(),
+      definition: input.definition?.trim() ?? '',
+      phonetic: input.phonetic?.trim() ?? '',
+      partOfSpeech: input.partOfSpeech?.trim() ?? '',
     };
     await database.customWords.put(entry);
     return entry;
+  }
+
+  async function deleteCustomWord(wordId: WordId): Promise<boolean> {
+    validateWordId(wordId);
+    return database.transaction('rw', wordIdentityTables(database), async () => {
+      if (!await database.customWords.get(wordId)) return false;
+      const version = (await database.dictionaryImports.get('builtin'))?.activeVersion;
+      const hasBuiltin = version && await database.dictionary.get([version, wordId]);
+      if (!hasBuiltin && await hasCustomWordReferences(database, wordId)) {
+        throw new DictionaryError('WORD_IN_USE', 'This custom word is referenced by a wordbook, note, or learning data.');
+      }
+      await database.customWords.delete(wordId);
+      return true;
+    });
   }
 
   async function saveWordNote(wordId: WordId, input: WordNoteInput): Promise<WordNote> {
@@ -300,11 +321,11 @@ export function createDictionaryService(database: WordFlowDatabase) {
 
   return {
     lookupWord, getWordDetails, searchWordsByPrefix, searchWordsFuzzy,
-    saveCustomWord, saveWordNote, deleteWordNote,
+    saveCustomWord, deleteCustomWord, saveWordNote, deleteWordNote,
   };
 }
 
 export const {
   lookupWord, getWordDetails, searchWordsByPrefix, searchWordsFuzzy,
-  saveCustomWord, saveWordNote, deleteWordNote,
+  saveCustomWord, deleteCustomWord, saveWordNote, deleteWordNote,
 } = createDictionaryService(db);

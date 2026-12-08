@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WordFlowDatabase } from '../db/database';
 import { createWordId } from '../lib/word-identity';
-import { createDictionaryInitializer, type DictionaryImportProgress } from './dictionary-init';
+import {
+  createDictionaryInitializer, type DictionaryAvailability, type DictionaryImportProgress,
+} from './dictionary-init';
+import { createDictionaryService } from './dictionary';
 
 function entry(word: string, translation = '') {
   return {
@@ -91,6 +94,93 @@ describe('built-in dictionary initialization', () => {
     expect(snapshots).toHaveLength(snapshotCount);
   });
 
+  it('keeps the local version queryable during offline retries and reports the update failure separately', async () => {
+    const host = serve(fixtures('first', [[entry('apple', 'stored translation')]]));
+    await createDictionaryInitializer(database, { fetch: host.fetch }).initialize();
+
+    // A newly opened initializer has no cached browser state from the earlier install.
+    let finishRequest!: (response: Response) => void;
+    const heldResponse = new Promise<Response>((resolve) => { finishRequest = resolve; });
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockRejectedValueOnce(new TypeError('Network unreachable'))
+      .mockImplementation(() => heldResponse);
+    const updater = createDictionaryInitializer(database, { fetch, retryAttempts: 2, retryDelayMs: 0 });
+    const versions: Readonly<DictionaryAvailability>[] = [];
+    const snapshots: Readonly<DictionaryImportProgress>[] = [];
+    const unsubscribeAvailability = updater.subscribeAvailability((snapshot) => versions.push(snapshot));
+    const unsubscribeProgress = updater.subscribe((snapshot) => snapshots.push(snapshot));
+
+    try {
+      await expect(updater.getAvailability()).resolves.toEqual({ status: 'available', activeVersion: 'first' });
+      expect(fetch).not.toHaveBeenCalled();
+
+      const updating = updater.initialize();
+      try {
+        await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+        await expect(createDictionaryService(database).lookupWord('apple')).resolves.toMatchObject({
+          kind: 'matched', entry: { dictionary: { translation: 'stored translation' } },
+        });
+        expect(snapshots).toContainEqual(expect.objectContaining({ phase: 'retrying', activeVersion: 'first' }));
+      } finally {
+        finishRequest(new Response('', { status: 503 }));
+      }
+
+      await expect(updating).resolves.toMatchObject({
+        status: 'ready', activeVersion: 'first', updateError: { code: 'network' },
+      });
+      expect(snapshots.slice(1).every(({ activeVersion }) => activeVersion === 'first')).toBe(true);
+      expect(snapshots.at(-1)).toMatchObject({ phase: 'failed', activeVersion: 'first', error: { code: 'network' } });
+      expect(versions).toEqual([
+        { status: 'checking', activeVersion: null },
+        { status: 'available', activeVersion: 'first' },
+      ]);
+    } finally {
+      unsubscribeAvailability();
+      unsubscribeProgress();
+    }
+  });
+
+  it('observes installs on another database connection without starting a network update', async () => {
+    const host = serve(fixtures('first', [[entry('apple')]]));
+    const owner = new WordFlowDatabase(database.name);
+    const fetch = vi.fn();
+    const observer = createDictionaryInitializer(database, { fetch });
+    const snapshots: Readonly<DictionaryAvailability>[] = [];
+    const unsubscribe = observer.subscribeAvailability((snapshot) => snapshots.push(snapshot));
+
+    try {
+      await vi.waitFor(() => expect(snapshots.at(-1)).toEqual({ status: 'unavailable', activeVersion: null }));
+      const installer = createDictionaryInitializer(owner, { fetch: host.fetch });
+      await installer.initialize();
+      await vi.waitFor(() => expect(snapshots.at(-1)).toEqual({ status: 'available', activeVersion: 'first' }));
+
+      host.use(fixtures('second', [[entry('apple')]]));
+      await installer.initialize();
+      await vi.waitFor(() => expect(snapshots.at(-1)).toEqual({ status: 'available', activeVersion: 'second' }));
+      expect(snapshots.slice(2).every(({ status }) => status === 'available')).toBe(true);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      owner.close();
+    }
+  });
+
+  it('reports an unreadable local dictionary separately from an empty one', async () => {
+    const fetch = vi.fn();
+    const initializer = createDictionaryInitializer(database, { fetch });
+    await expect(initializer.getAvailability()).resolves.toEqual({ status: 'unavailable', activeVersion: null });
+
+    const getImportState = vi.spyOn(database.dictionaryImports, 'get').mockRejectedValue(new Error('Storage could not be read'));
+    try {
+      await expect(initializer.getAvailability()).resolves.toEqual({
+        status: 'unknown', activeVersion: null, error: { code: 'storage', message: 'Storage could not be read' },
+      });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      getImportState.mockRestore();
+    }
+  });
+
   it('automatically retries a failed download and resumes from the last committed shard after interruption', async () => {
     const files = fixtures('first', [[entry('a')], [entry('b')]]);
     const unavailable = new Map(files);
@@ -142,7 +232,7 @@ describe('built-in dictionary initialization', () => {
     corrupt.set('shard-2.json', updated.get('shard-2.json')!.replace('real', 'fake'));
     host.use(corrupt);
     expect(await initializer.initialize()).toMatchObject({
-      status: 'failed', activeVersion: 'first', error: { code: 'shard', message: expect.stringContaining('SHA-256') },
+      status: 'ready', activeVersion: 'first', updateError: { code: 'shard', message: expect.stringContaining('SHA-256') },
     });
     expect(await database.dictionary.get(['first', wordId])).toMatchObject({ translation: 'old' });
     expect(await database.dictionary.get(['second', createWordId('b')])).toBeUndefined();
@@ -171,7 +261,7 @@ describe('built-in dictionary initialization', () => {
     });
     host.use(fixtures('second', [[entry('b')]]));
     expect(await initializer.initialize()).toEqual({
-      status: 'failed', activeVersion: 'first', error: { code: 'storage', message: 'Activation write failed' },
+      status: 'ready', activeVersion: 'first', updateError: { code: 'storage', message: 'Activation write failed' },
     });
     expect((await database.dictionaryImports.get('builtin'))?.pending?.completedShardIds).toHaveLength(1);
     expect(await database.dictionary.get(['first', createWordId('a')])).toBeDefined();
@@ -196,7 +286,7 @@ describe('built-in dictionary initialization', () => {
 
     host.use(updated);
     expect(await initializer.initialize()).toMatchObject({
-      status: 'failed', activeVersion: 'first', error: { code: 'storage', message: expect.stringContaining('incomplete') },
+      status: 'ready', activeVersion: 'first', updateError: { code: 'storage', message: expect.stringContaining('incomplete') },
     });
     expect((await database.dictionaryImports.get('builtin'))?.pending).toBeNull();
     expect(await database.dictionary.get(['first', createWordId('a')])).toBeDefined();

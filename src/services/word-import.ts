@@ -3,15 +3,17 @@ import { db } from '../db/instance';
 import { parseCsv } from '../lib/csv';
 import { createWordId, getWordSpelling, matchWordId, normalizeWordForMatch } from '../lib/word-identity';
 import type { WordbookId, WordId } from '../types';
-import { readWordCandidates, wordIdentityTables } from './dictionary-data';
+import { prepareWordCandidates, readExactContentIds, readWordCandidates, wordContentTables, wordIdentityTables } from './dictionary-data';
 import { appendWordbookMembers, requireWordbook } from './wordbook-data';
 
 export type WordImportFormat = 'manual' | 'paste' | 'txt' | 'csv' | 'json';
 
 export interface WordImportInputOptions {
   csvDelimiter?: ',' | ';' | '\t';
-  /** Omit for header detection, false to treat every field as data. */
+  /** Omit for header detection, false to keep the first record as data. */
   csvHeader?: boolean;
+  /** Zero-based column index. Omit to detect a unique word header or a single column. */
+  csvWordColumn?: number;
 }
 
 export interface WordImportInput extends WordImportInputOptions {
@@ -21,6 +23,16 @@ export interface WordImportInput extends WordImportInputOptions {
 
 export interface WordImportFileOptions extends WordImportInputOptions {
   encoding?: 'utf-8' | 'utf-16le' | 'utf-16be' | 'gb18030';
+}
+
+export interface WordImportCsvPreview {
+  hasHeader: boolean;
+  columns: Array<{ index: number; header: string | null }>;
+  selectedColumn: number | null;
+  sampleRows: string[][];
+  rowCount: number;
+  /** Null when the caller must choose a column before importing. */
+  words: string[] | null;
 }
 
 export interface WordImportOptions {
@@ -49,7 +61,7 @@ export interface WordImportResult {
 
 export class WordImportError extends Error {
   constructor(
-    readonly code: 'invalid-input' | 'unsupported-format' | 'invalid-encoding' | 'invalid-selection',
+    readonly code: 'invalid-input' | 'unsupported-format' | 'invalid-encoding' | 'invalid-selection' | 'csv-column-required',
     message: string,
     options?: ErrorOptions,
   ) {
@@ -75,38 +87,89 @@ function cleanSpellings(values: readonly string[]): string[] {
   return words;
 }
 
-const wordHeaders = new Set(['word', '单词', '英文']);
+const wordHeaders = new Set([
+  'word', 'words', 'english', 'english word', 'english words', 'vocabulary', 'vocabulary word',
+  'headword', 'head word', 'term', 'lemma', 'spelling',
+  '单词', '词汇', '词条', '英文', '英语', '英文单词', '英语单词', '英文词汇', '英语词汇', '英文词条',
+  '單詞', '詞彙', '詞條', '英語', '英文單詞', '英語單詞', '英文詞彙', '英語詞彙', '英文詞條',
+]);
 
-function csvSpellings(input: WordImportInput): string[] {
+function isWordHeader(cell: string): boolean {
+  const label = cell.normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/gu, ' ');
+  return wordHeaders.has(label);
+}
+
+export function previewWordImportCsv(text: string, options: WordImportInputOptions = {}): WordImportCsvPreview {
+  if (typeof text !== 'string') {
+    throw new WordImportError('invalid-input', 'Import input must be text.');
+  }
+  const { csvWordColumn, csvHeader, csvDelimiter } = options;
+  if (csvHeader !== undefined && typeof csvHeader !== 'boolean') {
+    throw new WordImportError('invalid-input', 'The CSV header option must be true or false.');
+  }
+  if (csvWordColumn !== undefined && (!Number.isSafeInteger(csvWordColumn) || csvWordColumn < 0)) {
+    throw new WordImportError('invalid-input', 'The CSV word column must be a nonnegative integer.');
+  }
+
+  const values: string[] = [];
+  const sampleRows: string[][] = [];
+  let header: string[] | null = null;
+  let selectedColumn = csvWordColumn ?? null;
+  let rowCount = 0;
+  let width = 0;
+
   try {
-    const rows = parseCsv(input.text, input.csvDelimiter);
-    const words: string[] = [];
-    let column: number | undefined;
-    let firstRecord = true;
-    for (const row of rows) {
+    for (const row of parseCsv(text, csvDelimiter)) {
       if (row.every((field) => !field.trim())) {
         continue;
       }
-      if (firstRecord) {
-        firstRecord = false;
-        const header = row.findIndex((cell) => wordHeaders.has(cell.trim().toLowerCase()));
-        if (input.csvHeader === true || (input.csvHeader !== false && header !== -1)) {
-          column = Math.max(0, header);
+      const first = width === 0;
+      width = Math.max(width, row.length);
+      if (first && csvHeader !== false) {
+        const candidates = row.flatMap((cell, index) => isWordHeader(cell) ? [index] : []);
+        if (csvHeader === true || candidates.length > 0) {
+          header = row;
+          if (selectedColumn === null && candidates.length === 1) {
+            selectedColumn = candidates[0];
+          }
           continue;
         }
       }
-      if (column === undefined) {
-        for (const field of row) {
-          words.push(field);
-        }
-      } else {
-        words.push(row[column] ?? '');
+      rowCount++;
+      if (sampleRows.length < 10) {
+        sampleRows.push(row);
+      }
+      if (selectedColumn !== null || width === 1) {
+        values.push(row[selectedColumn ?? 0] ?? '');
       }
     }
-    return words;
   } catch (cause) {
     throw new WordImportError('invalid-input', 'The CSV could not be parsed.', { cause });
   }
+
+  if (selectedColumn !== null && selectedColumn >= width) {
+    throw new WordImportError('invalid-input', 'The CSV word column is outside the available columns.');
+  }
+  if (selectedColumn === null && width === 1) {
+    selectedColumn = 0;
+  }
+
+  return {
+    hasHeader: header !== null,
+    columns: Array.from({ length: width }, (_, index) => ({ index, header: header?.[index]?.trim() || null })),
+    selectedColumn,
+    sampleRows,
+    rowCount,
+    words: width > 1 && selectedColumn === null ? null : cleanSpellings(values),
+  };
+}
+
+function csvSpellings(input: WordImportInput): string[] {
+  const { words } = previewWordImportCsv(input.text, input);
+  if (words === null) {
+    throw new WordImportError('csv-column-required', 'Choose the column that contains the words.');
+  }
+  return words;
 }
 
 function jsonSpellings(text: string): string[] {
@@ -158,8 +221,7 @@ function fileFormat(name: string): 'txt' | 'csv' | 'json' {
   throw new WordImportError('unsupported-format', 'Use a TXT, CSV, or JSON file. Export XLSX files to CSV first.');
 }
 
-export async function parseWordImportFile(file: File, options: WordImportFileOptions = {}): Promise<string[]> {
-  const format = fileFormat(file.name);
+async function readWordImportFileText(file: File, options: WordImportFileOptions): Promise<string> {
   const data = new Uint8Array(await file.arrayBuffer());
   let encoding = options.encoding;
   if (encoding === undefined) {
@@ -171,13 +233,28 @@ export async function parseWordImportFile(file: File, options: WordImportFileOpt
       encoding = 'utf-8';
     }
   }
-  let text: string;
+
   try {
-    text = new TextDecoder(encoding, { fatal: true }).decode(data);
+    return new TextDecoder(encoding, { fatal: true }).decode(data);
   } catch (cause) {
     throw new WordImportError('invalid-encoding', 'The file could not be decoded with the selected encoding.', { cause });
   }
+}
+
+export async function parseWordImportFile(file: File, options: WordImportFileOptions = {}): Promise<string[]> {
+  const format = fileFormat(file.name);
+  const text = await readWordImportFileText(file, options);
   return parseWordImport({ ...options, format, text });
+}
+
+export async function previewWordImportCsvFile(
+  file: File,
+  options: WordImportFileOptions = {},
+): Promise<WordImportCsvPreview> {
+  if (fileFormat(file.name) !== 'csv') {
+    throw new WordImportError('unsupported-format', 'Choose a CSV file to preview its columns.');
+  }
+  return previewWordImportCsv(await readWordImportFileText(file, options), options);
 }
 
 export function createWordImportService(database: WordFlowDatabase) {
@@ -188,9 +265,23 @@ export function createWordImportService(database: WordFlowDatabase) {
   ): Promise<WordImportResult> {
     const words = cleanSpellings(spellings);
 
+    if (!selections?.size) {
+      const exact = words.map((input) => ({ input, wordId: createWordId(input) }));
+      const ids = [...new Set(exact.map(({ wordId }) => wordId))];
+      const direct = await database.transaction(
+        'rw', [database.wordbooks, database.wordbookMembers, ...wordContentTables(database)], async () => {
+          await requireWordbook(database, wordbookId);
+          const known = await readExactContentIds(database, ids);
+          return known.size === ids.length ? commitResolved(wordbookId, exact) : null;
+        },
+      );
+      if (direct) return direct;
+    }
+
+    const request = await prepareWordCandidates(words);
     return database.transaction('rw', [database.wordbooks, ...wordIdentityTables(database)], async () => {
       await requireWordbook(database, wordbookId);
-      const candidates = await readWordCandidates(database, words);
+      const candidates = await readWordCandidates(database, request);
       const resolved = words.map((input): ResolvedInput | AmbiguousInput => {
         const key = normalizeWordForMatch(input);
         const choices = candidates.get(key) ?? [];
@@ -213,56 +304,62 @@ export function createWordImportService(database: WordFlowDatabase) {
         candidates.set(key, [wordId]);
         return { input, wordId };
       });
-
-      const uniqueWords = new Set<WordId>();
-      for (const item of resolved) {
-        if ('wordId' in item) {
-          uniqueWords.add(item.wordId);
-        }
-      }
-
-      const ids = [...uniqueWords];
-      const memberships = await database.wordbookMembers.bulkGet(ids.map((wordId) => [wordbookId, wordId]));
-      const seen = new Set(memberships.flatMap((member) => member ? [member.wordId] : []));
-      const newIds = ids.filter((id) => !seen.has(id));
-
-      const state = await database.dictionaryImports.get('builtin');
-      const version = state?.activeVersion;
-      const builtinEntries = version
-        ? await database.dictionary.bulkGet(newIds.map((wordId) => [version, wordId]))
-        : [];
-      const matchedIds = new Set(builtinEntries.flatMap((entry) => entry ? [entry.id] : []));
-
-      const unmatchedIds = newIds.filter((id) => !matchedIds.has(id));
-      const savedCustom = await database.customWords.bulkGet(unmatchedIds);
-      const newCustom = unmatchedIds.flatMap((id, index) => {
-        if (savedCustom[index]) {
-          return [];
-        }
-        const word = getWordSpelling(id);
-        return [{ id, word, normalizedWord: normalizeWordForMatch(word), translation: '' }];
-      });
-
-      await database.customWords.bulkAdd(newCustom);
-      await appendWordbookMembers(database, wordbookId, newIds);
-
-      const counts = { total: words.length, added: newIds.length, matched: 0, unmatched: 0, duplicate: 0, ambiguous: 0 };
-      const items = resolved.map((item): WordImportItem => {
-        if ('status' in item) {
-          counts.ambiguous++;
-          return item;
-        }
-        if (seen.has(item.wordId)) {
-          counts.duplicate++;
-          return { ...item, status: 'duplicate' };
-        }
-        seen.add(item.wordId);
-        const status = matchedIds.has(item.wordId) ? 'matched' : 'unmatched';
-        counts[status]++;
-        return { ...item, status };
-      });
-      return { counts, items };
+      return commitResolved(wordbookId, resolved);
     });
+  }
+
+  async function commitResolved(
+    wordbookId: WordbookId,
+    resolved: Array<ResolvedInput | AmbiguousInput>,
+  ): Promise<WordImportResult> {
+    const uniqueWords = new Set<WordId>();
+    for (const item of resolved) {
+      if ('wordId' in item) {
+        uniqueWords.add(item.wordId);
+      }
+    }
+
+    const ids = [...uniqueWords];
+    const memberships = await database.wordbookMembers.bulkGet(ids.map((wordId) => [wordbookId, wordId]));
+    const seen = new Set(memberships.flatMap((member) => member ? [member.wordId] : []));
+    const newIds = ids.filter((id) => !seen.has(id));
+
+    const state = await database.dictionaryImports.get('builtin');
+    const version = state?.activeVersion;
+    const builtinEntries = version
+      ? await database.dictionary.bulkGet(newIds.map((wordId) => [version, wordId]))
+      : [];
+    const matchedIds = new Set(builtinEntries.flatMap((entry) => entry ? [entry.id] : []));
+
+    const unmatchedIds = newIds.filter((id) => !matchedIds.has(id));
+    const savedCustom = await database.customWords.bulkGet(unmatchedIds);
+    const newCustom = unmatchedIds.flatMap((id, index) => {
+      if (savedCustom[index]) {
+        return [];
+      }
+      const word = getWordSpelling(id);
+      return [{ id, word, normalizedWord: normalizeWordForMatch(word), translation: '' }];
+    });
+
+    await database.customWords.bulkAdd(newCustom);
+    await appendWordbookMembers(database, wordbookId, newIds);
+
+    const counts = { total: resolved.length, added: newIds.length, matched: 0, unmatched: 0, duplicate: 0, ambiguous: 0 };
+    const items = resolved.map((item): WordImportItem => {
+      if ('status' in item) {
+        counts.ambiguous++;
+        return item;
+      }
+      if (seen.has(item.wordId)) {
+        counts.duplicate++;
+        return { ...item, status: 'duplicate' };
+      }
+      seen.add(item.wordId);
+      const status = matchedIds.has(item.wordId) ? 'matched' : 'unmatched';
+      counts[status]++;
+      return { ...item, status };
+    });
+    return { counts, items };
   }
 
   async function importWordInput(

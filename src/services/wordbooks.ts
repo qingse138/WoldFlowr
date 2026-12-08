@@ -1,13 +1,15 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
-import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
+import { createWordId, getWordSpelling } from '../lib/word-identity';
 import type {
-  AppSettings, RecallCard, SpellingCard, Wordbook, WordbookId, WordbookMember, WordId,
+  RecallCard, SpellingCard, Wordbook, WordbookId, WordbookMember, WordId,
 } from '../types';
 import {
-  readWordCandidates, readWordDetails, wordDetailTables, wordIdentityTables, type WordDetails,
+  readExactContentIds, readSavedWordIds, readWordDetails, wordContentTables, wordDetailTables, wordIdentityTables,
+  type WordDetails,
 } from './dictionary-data';
+import { readAppSettings } from './settings';
 import {
   appendWordbookMembers, orderedWordbookMembers, requireWordbook, WordbookError,
 } from './wordbook-data';
@@ -41,19 +43,6 @@ export interface WordbookTransferResult {
   removed: number;
 }
 
-const defaultSettings: AppSettings = {
-  id: 'app',
-  activeWordbookId: null,
-  reviewAcrossWordbooks: false,
-  defaultDailyTargets: null,
-  desiredRetention: 0.9,
-  dayBoundaryMinutes: 4 * 60,
-  pronunciation: 'en-GB',
-  theme: 'system',
-  backupReminderDays: 7,
-  lastBackupAt: null,
-};
-
 function cleanName(value: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new WordbookError('invalid-input', 'A wordbook name cannot be empty.');
@@ -77,7 +66,7 @@ export function createWordbookService(database: WordFlowDatabase) {
   }
 
   async function selectFirstBookIfNeeded(book: Wordbook): Promise<void> {
-    const saved = await settings.get('app') ?? defaultSettings;
+    const saved = await readAppSettings(database);
     if (saved.activeWordbookId === null || !await wordbooks.get(saved.activeWordbookId)) {
       await settings.put({ ...saved, activeWordbookId: book.id });
     }
@@ -98,15 +87,15 @@ export function createWordbookService(database: WordFlowDatabase) {
 
   async function getActiveWordbook(): Promise<Wordbook | null> {
     return database.transaction('r', settings, wordbooks, async () => {
-      const saved = await settings.get('app');
-      return saved?.activeWordbookId ? getWordbook(saved.activeWordbookId) : null;
+      const saved = await readAppSettings(database);
+      return saved.activeWordbookId ? getWordbook(saved.activeWordbookId) : null;
     });
   }
 
   async function setActiveWordbook(id: WordbookId): Promise<Wordbook> {
     return database.transaction('rw', settings, wordbooks, async () => {
       const book = await requireWordbook(database, id);
-      const saved = await settings.get('app') ?? defaultSettings;
+      const saved = await readAppSettings(database);
       await settings.put({ ...saved, activeWordbookId: id });
       return book;
     });
@@ -140,7 +129,7 @@ export function createWordbookService(database: WordFlowDatabase) {
       const removed = await orderedWordbookMembers(database, id).delete();
       await wordbooks.delete(id);
 
-      const saved = await settings.get('app') ?? defaultSettings;
+      const saved = await readAppSettings(database);
       if (saved.activeWordbookId === id) {
         const activeWordbookId = (await listWordbooks())[0]?.id ?? null;
         await settings.put({ ...saved, activeWordbookId });
@@ -193,27 +182,36 @@ export function createWordbookService(database: WordFlowDatabase) {
   }
 
   async function addWordbookWords(id: WordbookId, wordIds: readonly WordId[]): Promise<{ added: number; duplicate: number }> {
-    return database.transaction('rw', [wordbooks, ...wordIdentityTables(database)], async () => {
+    const ids = [...new Set(wordIds)];
+    for (const wordId of ids) {
+      const spelling = typeof wordId === 'string' ? getWordSpelling(wordId) : '';
+      if (!spelling.trim() || createWordId(spelling) !== wordId) {
+        throw new WordbookError('invalid-input', 'Each word must have a valid WordId.');
+      }
+    }
+    async function addMembers(checkHistory: boolean) {
       await requireWordbook(database, id);
-      const ids = [...new Set(wordIds)];
-      const spellings = ids.map((wordId) => {
-        const spelling = typeof wordId === 'string' ? getWordSpelling(wordId) : '';
-        if (!spelling.trim() || createWordId(spelling) !== wordId) {
-          throw new WordbookError('invalid-input', 'Each word must have a valid WordId.');
-        }
-        return spelling;
-      });
-      const candidates = await readWordCandidates(database, spellings);
-      for (const [index, wordId] of ids.entries()) {
-        if (!candidates.get(normalizeWordForMatch(spellings[index]))?.includes(wordId)) {
+      const [existing, known] = await Promise.all([
+        wordbookMembers.bulkGet(ids.map((wordId) => [id, wordId])),
+        readExactContentIds(database, ids),
+      ]);
+      const added = ids.filter((_, index) => !existing[index]);
+      const unresolved = added.filter((wordId) => !known.has(wordId));
+      if (unresolved.length) {
+        if (!checkHistory) return null;
+        const saved = await readSavedWordIds(database, unresolved);
+        if (saved.size !== unresolved.length) {
           throw new WordbookError('word-not-found', 'A selected word is no longer available.');
         }
       }
-      const existing = await wordbookMembers.bulkGet(ids.map((wordId) => [id, wordId]));
-      const added = ids.filter((_, index) => !existing[index]);
       await appendWordbookMembers(database, id, added);
       return { added: added.length, duplicate: wordIds.length - added.length };
-    });
+    }
+
+    const direct = await database.transaction(
+      'rw', [wordbooks, wordbookMembers, ...wordContentTables(database)], async () => addMembers(false),
+    );
+    return direct ?? (await database.transaction('rw', [wordbooks, ...wordIdentityTables(database)], async () => addMembers(true)))!;
   }
 
   async function removeWordbookWords(id: WordbookId, wordIds: readonly WordId[]): Promise<{ removed: number }> {

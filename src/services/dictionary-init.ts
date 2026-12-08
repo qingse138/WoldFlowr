@@ -1,3 +1,4 @@
+import { liveQuery } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import {
   activateDictionaryVersion,
@@ -30,11 +31,26 @@ export interface DictionaryImportError {
   message: string;
 }
 
-export type DictionaryImportResult =
-  | { status: 'ready'; activeVersion: string; cleanupError?: DictionaryImportError }
-  | { status: 'superseded'; activeVersion: string | null }
-  | { status: 'failed'; activeVersion: string | null; error: DictionaryImportError };
+export type DictionaryLocalAvailability =
+  | { status: 'available'; activeVersion: string }
+  | { status: 'unavailable'; activeVersion: null }
+  | { status: 'unknown'; activeVersion: null; error: DictionaryImportError };
 
+export type DictionaryAvailability =
+  | { status: 'checking'; activeVersion: null }
+  | DictionaryLocalAvailability;
+
+export type DictionaryImportResult =
+  | {
+    status: 'ready';
+    activeVersion: string;
+    updateError?: DictionaryImportError;
+    cleanupError?: DictionaryImportError;
+  }
+  | { status: 'superseded'; activeVersion: string | null }
+  | { status: 'failed'; activeVersion: null; error: DictionaryImportError };
+
+/** Progress of the update attempt. Use local availability to decide whether lookups can run. */
 export interface DictionaryImportProgress {
   phase: 'idle' | 'manifest' | 'importing' | 'retrying' | 'verifying' | 'cleaning' | 'ready' | 'failed' | 'superseded';
   version: string | null;
@@ -199,9 +215,9 @@ export function createDictionaryInitializer(
   let progress: Readonly<DictionaryImportProgress> = Object.freeze({ ...initialProgress });
   let inFlight: Promise<DictionaryImportResult> | undefined;
 
-  function notify(listener: Listener) {
+  function notify<T>(listener: (value: Readonly<T>) => void, value: Readonly<T>) {
     try {
-      listener(progress);
+      listener(value);
     } catch {
       // A subscriber cannot interrupt a download or roll back a database transaction.
     }
@@ -209,17 +225,41 @@ export function createDictionaryInitializer(
 
   function publish(update: Partial<DictionaryImportProgress>) {
     progress = Object.freeze({ ...progress, ...update });
-    listeners.forEach(notify);
+    listeners.forEach((listener) => notify(listener, progress));
   }
 
   function subscribe(listener: Listener): () => void {
     listeners.add(listener);
-    notify(listener);
+    notify(listener, progress);
     return () => listeners.delete(listener);
   }
 
   async function getActiveVersion(): Promise<string | null> {
     return (await database.dictionaryImports.get('builtin'))?.activeVersion ?? null;
+  }
+
+  async function getAvailability(): Promise<DictionaryLocalAvailability> {
+    try {
+      const activeVersion = await getActiveVersion();
+      return activeVersion === null
+        ? { status: 'unavailable', activeVersion }
+        : { status: 'available', activeVersion };
+    } catch (error) {
+      return { status: 'unknown', activeVersion: null, error: reportError(error) };
+    }
+  }
+
+  function subscribeAvailability(listener: (value: Readonly<DictionaryAvailability>) => void): () => void {
+    let last: Readonly<DictionaryAvailability> = Object.freeze({ status: 'checking', activeVersion: null });
+    notify(listener, last);
+    const subscription = liveQuery(getAvailability).subscribe((value) => {
+      if (value.status !== 'unknown' && value.status === last.status && value.activeVersion === last.activeVersion) {
+        return;
+      }
+      last = Object.freeze(value);
+      notify(listener, last);
+    });
+    return () => subscription.unsubscribe();
   }
 
   async function observedActiveVersion(): Promise<string | null> {
@@ -325,11 +365,10 @@ export function createDictionaryInitializer(
   }
 
   async function run(): Promise<DictionaryImportResult> {
-    publish({ ...initialProgress, phase: 'manifest' });
     let manifest: DictionaryManifest | undefined;
     try {
       const beforeFetch = await database.dictionaryImports.get('builtin');
-      publish({ activeVersion: beforeFetch?.activeVersion ?? null });
+      publish({ ...initialProgress, phase: 'manifest', activeVersion: beforeFetch?.activeVersion ?? null });
       manifest = readManifest(await download('manifest.json', null));
       publish({
         version: manifest.version,
@@ -367,7 +406,7 @@ export function createDictionaryInitializer(
       await activateDictionaryVersion(database, manifest.version);
       return await finishReady(manifest);
     } catch (error) {
-      const activeVersion = await observedActiveVersion();
+      const { activeVersion } = await getAvailability();
       if (error instanceof DictionaryImportSuperseded) {
         if (manifest && activeVersion === manifest.version) {
           return await finishReady(manifest);
@@ -378,7 +417,9 @@ export function createDictionaryInitializer(
 
       const failure = reportError(error);
       publish({ phase: 'failed', activeVersion, error: failure });
-      return { status: 'failed', activeVersion, error: failure };
+      return activeVersion === null
+        ? { status: 'failed', activeVersion, error: failure }
+        : { status: 'ready', activeVersion, updateError: failure };
     }
   }
 
@@ -389,7 +430,7 @@ export function createDictionaryInitializer(
     return inFlight;
   }
 
-  return { initialize, subscribe, getActiveVersion };
+  return { initialize, subscribe, getActiveVersion, getAvailability, subscribeAvailability };
 }
 
 const dictionaryInitializer = createDictionaryInitializer(db);
@@ -397,3 +438,5 @@ const dictionaryInitializer = createDictionaryInitializer(db);
 export const initializeDictionary = dictionaryInitializer.initialize;
 export const subscribeDictionaryImport = dictionaryInitializer.subscribe;
 export const getActiveDictionaryVersion = dictionaryInitializer.getActiveVersion;
+export const getDictionaryAvailability = dictionaryInitializer.getAvailability;
+export const subscribeDictionaryAvailability = dictionaryInitializer.subscribeAvailability;

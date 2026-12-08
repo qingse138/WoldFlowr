@@ -1,6 +1,8 @@
+import type { Table } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
-import { getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
-import type { CustomWord, DictionaryEntry, WordId, WordNote } from '../types';
+import { prepareCaseKeySearch } from '../lib/word-case-prefixes';
+import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
+import type { CustomWord, DictionaryEntry, LearningSession, WordId, WordNote } from '../types';
 
 export interface WordDetails {
   wordId: WordId;
@@ -10,8 +12,12 @@ export interface WordDetails {
   note: WordNote | null;
 }
 
+export function wordContentTables(db: WordFlowDatabase) {
+  return [db.dictionaryImports, db.dictionary, db.customWords];
+}
+
 export function wordDetailTables(db: WordFlowDatabase) {
-  return [db.dictionaryImports, db.dictionary, db.customWords, db.wordNotes];
+  return [...wordContentTables(db), db.wordNotes];
 }
 
 export function wordIdentityTables(db: WordFlowDatabase) {
@@ -19,6 +25,16 @@ export function wordIdentityTables(db: WordFlowDatabase) {
     ...wordDetailTables(db), db.wordbookMembers, db.recallCards, db.spellingCards,
     db.recallReviews, db.spellingReviews, db.learningSessions,
   ];
+}
+
+export function isImportPlaceholder(word: CustomWord): boolean {
+  // The importer only writes the four required fields. Save writes the optional
+  // fields, including intentionally empty content, so it survives JSON backup.
+  return !word.translation.trim() && !['definition', 'phonetic', 'partOfSpeech'].some((key) => Object.hasOwn(word, key));
+}
+
+export function visibleCustomWord(dictionary: DictionaryEntry | undefined | null, custom: CustomWord | undefined) {
+  return custom && !(dictionary && isImportPlaceholder(custom)) ? custom : null;
 }
 
 function withoutVersion({ version: _version, ...entry }: DictionaryEntry & { version: string }): DictionaryEntry {
@@ -44,39 +60,101 @@ export async function readWordDetails(db: WordFlowDatabase, ids: readonly WordId
       wordId,
       word: dictionary?.word ?? customRows[index]?.word ?? getWordSpelling(wordId),
       dictionary,
-      custom: customRows[index] ?? null,
+      custom: visibleCustomWord(dictionary, customRows[index]),
       note: notes[index] ?? null,
     };
   });
 }
 
+export async function prepareWordCandidates(words: readonly string[]) {
+  const keys = [...new Set(words.map(normalizeWordForMatch))].filter(Boolean);
+  const { ascii, prefixes } = await prepareCaseKeySearch(keys);
+  return { keys, ascii: ascii.map(createWordId), prefixes: prefixes.map(createWordId) };
+}
+
+type MatchRequest = Awaited<ReturnType<typeof prepareWordCandidates>>;
+
+function identityIndexes(db: WordFlowDatabase): Table[] {
+  // Dexie exposes a virtual wordId index over [wordId+reviewedAt].
+  return [db.wordbookMembers, db.wordNotes, db.recallCards, db.spellingCards, db.recallReviews, db.spellingReviews];
+}
+
+function activeSessions(db: WordFlowDatabase) {
+  return db.learningSessions.where('[mode+scope+status]').anyOf(
+    ['recall', 'wordbook', 'active'], ['recall', 'allWordbooks', 'active'],
+    ['spelling', 'wordbook', 'active'], ['spelling', 'allWordbooks', 'active'],
+  );
+}
+
+function sessionWordIds(session: LearningSession): Iterable<WordId> {
+  return session.mode === 'recall' ? session.queue.map(({ wordId }) => wordId) : session.queue;
+}
+
+async function readIndexedReferences(db: WordFlowDatabase, ids: WordId[]): Promise<Set<WordId>> {
+  const found = new Set<WordId>();
+  if (!ids.length) return found;
+  await Promise.all(identityIndexes(db).map((table) => table.where('wordId').anyOf(ids)
+    .eachUniqueKey((id) => found.add(id as WordId))));
+  return found;
+}
+
+export async function readSavedWordIds(db: WordFlowDatabase, ids: WordId[]): Promise<Set<WordId>> {
+  const found = await readIndexedReferences(db, ids);
+  const remaining = new Set(ids.filter((id) => !found.has(id)));
+  if (!remaining.size) return found;
+  await activeSessions(db).each((session) => {
+    for (const id of sessionWordIds(session)) {
+      if (remaining.has(id)) found.add(id);
+    }
+  });
+  return found;
+}
+
+/** Guard explicit deletion against all references, including completed session queues. */
+export async function hasCustomWordReferences(db: WordFlowDatabase, id: WordId): Promise<boolean> {
+  if ((await readIndexedReferences(db, [id])).has(id)) return true;
+  const session = await db.learningSessions.filter((entry) => {
+    for (const wordId of sessionWordIds(entry)) {
+      if (wordId === id) return true;
+    }
+    return false;
+  }).first();
+  return session !== undefined;
+}
+
+/** Fast path for operations that can only accept an exact dictionary or custom match. */
+export async function readExactContentIds(db: WordFlowDatabase, ids: WordId[]): Promise<Set<WordId>> {
+  if (!ids.length) return new Set();
+  const version = (await db.dictionaryImports.get('builtin'))?.activeVersion;
+  const [builtin, custom] = await Promise.all([
+    version ? db.dictionary.bulkGet(ids.map((id) => [version, id])) : [],
+    db.customWords.bulkGet(ids),
+  ]);
+  return new Set([...builtin, ...custom].flatMap((entry) => entry ? [entry.id] : []));
+}
+
 /** Read in a caller-owned transaction that includes wordIdentityTables. */
-export async function readWordCandidates(db: WordFlowDatabase, words: readonly string[]): Promise<Map<string, WordId[]>> {
-  const matches = new Map(words.map((word) => [normalizeWordForMatch(word), new Set<WordId>()]));
-  if (!matches.size) return new Map();
+export async function readWordCandidates(
+  db: WordFlowDatabase, { keys, ascii, prefixes }: MatchRequest,
+): Promise<Map<string, WordId[]>> {
+  if (!keys.length) return new Map();
+  const matches = new Map(keys.map((key) => [key, new Set<WordId>()]));
 
   const addIdentity = (id: WordId) => {
     matches.get(normalizeWordForMatch(getWordSpelling(id)))?.add(id);
   };
   const version = (await db.dictionaryImports.get('builtin'))?.activeVersion;
-  const matchKeys = [...matches.keys()];
   await Promise.all([
     version ? db.dictionary.where('[version+normalizedWord]')
-      .anyOf(matchKeys.map((key) => [version, key]))
+      .anyOf(keys.map((key) => [version, key]))
       .eachPrimaryKey((key) => addIdentity((key as [string, WordId])[1])) : undefined,
-    db.customWords.where('normalizedWord').anyOf(matchKeys).eachPrimaryKey((key) => addIdentity(key as WordId)),
-    db.wordbookMembers.orderBy('wordId').eachUniqueKey((key) => addIdentity(key as WordId)),
-    db.wordNotes.toCollection().eachPrimaryKey(addIdentity),
-    db.recallCards.toCollection().eachPrimaryKey(addIdentity),
-    db.spellingCards.toCollection().eachPrimaryKey(addIdentity),
-    db.recallReviews.orderBy('[wordId+reviewedAt]').eachUniqueKey((key) => addIdentity((key as [WordId, number])[0])),
-    db.spellingReviews.orderBy('[wordId+reviewedAt]').eachUniqueKey((key) => addIdentity((key as [WordId, number])[0])),
-    db.learningSessions.each((session) => {
-      if (session.mode === 'recall') {
-        for (const item of session.queue) addIdentity(item.wordId);
-      } else {
-        for (const id of session.queue) addIdentity(id);
-      }
+    db.customWords.where('normalizedWord').anyOf(keys).eachPrimaryKey((key) => addIdentity(key as WordId)),
+    ...identityIndexes(db).flatMap((table) => [
+      ascii.length ? table.where('wordId').anyOfIgnoreCase(ascii).eachUniqueKey((id) => addIdentity(id as WordId)) : undefined,
+      prefixes.length ? table.where('wordId').startsWithAnyOf(prefixes).eachUniqueKey((id) => addIdentity(id as WordId)) : undefined,
+    ]),
+    activeSessions(db).each((session) => {
+      for (const id of sessionWordIds(session)) addIdentity(id);
     }),
   ]);
 
