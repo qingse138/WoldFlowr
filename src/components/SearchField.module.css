@@ -30,6 +30,18 @@
   background: transparent;
   color: var(--text);
   outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.input:focus-visible {
+  outline: none;
+}
+
+.input::-webkit-search-cancel-button,
+.input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  display: none;
 }
 
 .input::placeholder {

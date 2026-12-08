@@ -17,13 +17,12 @@
   font-weight: 600;
   color: var(--text-2);
   text-align: center;
-  transition: background-color 140ms ease, color 140ms ease;
 }
 
 .selected {
-  background: var(--surface);
+  background: var(--segment-active);
   color: var(--primary);
-  box-shadow: 0 1px 3px rgba(16, 40, 38, 0.08);
+  box-shadow: 0 1px 3px rgba(16, 40, 38, 0.12);
 }
 
 .option:disabled {

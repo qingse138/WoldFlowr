@@ -95,6 +95,14 @@ export function WordbookDetailPage() {
   const [batchBusy, setBatchBusy] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const loadBookAndPage = useCallback(async (id: string) => {
     const seq = ++loadSeqRef.current;
@@ -263,6 +271,7 @@ export function WordbookDetailPage() {
     try {
       await deleteWordbook(book.id);
       await refresh();
+      if (!aliveRef.current) return;
       setDeleteBookOpen(false);
       showToast(`已删除「${book.name}」`);
       void navigate('/books', { replace: true });
@@ -443,27 +452,28 @@ export function WordbookDetailPage() {
           </Card>
         )}
 
-        <div className={styles.actionRow}>
-          <Button
-            fullWidth
-            onClick={() => void navigate(bookImportPath(book.id))}
-          >
-            导入单词
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={totalItems === 0}
-            onClick={() => {
-              if (selectMode) {
-                exitSelectMode();
-              } else {
-                setSelectMode(true);
-              }
-            }}
-          >
-            {selectMode ? '完成' : '选择'}
-          </Button>
-        </div>
+        {totalItems > 0 && (
+          <div className={styles.actionRow}>
+            <Button
+              fullWidth
+              onClick={() => void navigate(bookImportPath(book.id))}
+            >
+              导入单词
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                if (selectMode) {
+                  exitSelectMode();
+                } else {
+                  setSelectMode(true);
+                }
+              }}
+            >
+              {selectMode ? '完成' : '选择'}
+            </Button>
+          </div>
+        )}
 
         {totalItems > 0 && (
           <SearchField

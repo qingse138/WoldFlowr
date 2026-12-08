@@ -10,7 +10,6 @@
   height: 100%;
   border-radius: var(--radius-pill);
   background: var(--gradient);
-  transition: width 150ms ease;
 }
 
 .indeterminate {

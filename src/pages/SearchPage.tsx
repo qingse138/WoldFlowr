@@ -218,23 +218,33 @@ export function SearchPage() {
     [active, addingId, showToast],
   );
 
-  const dedupedFuzzyHits = useMemo(() => {
-    const seen = new Set<WordId>();
+  const exactIds = useMemo(() => {
+    const ids = new Set<WordId>();
     if (exact?.kind === 'matched') {
-      seen.add(exact.entry.wordId);
+      ids.add(exact.entry.wordId);
     } else if (exact?.kind === 'ambiguous') {
-      exact.candidates.forEach((candidate) => seen.add(candidate.wordId));
+      exact.candidates.forEach((candidate) => ids.add(candidate.wordId));
     }
-    prefixHits.forEach((hit) => seen.add(hit.wordId));
+    return ids;
+  }, [exact]);
+
+  const dedupedPrefixHits = useMemo(
+    () => prefixHits.filter((hit) => !exactIds.has(hit.wordId)),
+    [prefixHits, exactIds],
+  );
+
+  const dedupedFuzzyHits = useMemo(() => {
+    const seen = new Set<WordId>(exactIds);
+    dedupedPrefixHits.forEach((hit) => seen.add(hit.wordId));
     return fuzzyHits.filter((hit) => !seen.has(hit.wordId));
-  }, [exact, prefixHits, fuzzyHits]);
+  }, [exactIds, dedupedPrefixHits, fuzzyHits]);
 
   const hasExact = exact !== null && exact.kind !== 'missing';
   const settled = Boolean(trimmedQuery) && resultsFor === trimmedQuery;
   const nothingFound =
     settled &&
     !hasExact &&
-    prefixHits.length === 0 &&
+    dedupedPrefixHits.length === 0 &&
     dedupedFuzzyHits.length === 0 &&
     !fuzzyError &&
     !searchError;
@@ -322,11 +332,11 @@ export function SearchPage() {
           </section>
         )}
 
-        {trimmedQuery && prefixHits.length > 0 && (
+        {trimmedQuery && dedupedPrefixHits.length > 0 && (
           <section className={styles.section} aria-label="前缀匹配">
             <h2 className={styles.sectionTitle}>以“{trimmedQuery}”开头</h2>
             <div className={styles.listCard}>
-              {prefixHits.map((hit) => (
+              {dedupedPrefixHits.map((hit) => (
                 <HitRow
                   key={hit.wordId}
                   wordId={hit.wordId}

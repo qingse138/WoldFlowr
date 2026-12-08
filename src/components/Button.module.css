@@ -10,7 +10,7 @@
   font-weight: 600;
   line-height: 1.25;
   white-space: nowrap;
-  transition: background-color 140ms ease, opacity 140ms ease, color 140ms ease;
+  transition: opacity 120ms ease;
 }
 
 .button:disabled {
