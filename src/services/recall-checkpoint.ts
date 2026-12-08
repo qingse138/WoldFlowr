@@ -1,7 +1,8 @@
 import type { WordFlowDatabase } from '../db/database';
 import { consolidationGap } from '../lib/recall-policy';
 import type { AppSettings, LearningSession, RecallCard, RecallRating, WordId } from '../types';
-import { readRecallDay, type RecallItem } from './recall-queue';
+import { readRecallDay } from './daily-recall-plan';
+import type { RecallItem } from './recall-queue';
 
 export type RecallSession = Extract<LearningSession, { mode: 'recall' }>;
 
@@ -55,8 +56,8 @@ export async function reconcile(database: WordFlowDatabase, session: RecallSessi
       });
     }
   }
-  const { targets, completed, done } = await readRecallDay(database, settings, at);
-  const budget = { new: targets.newWordTarget - completed.new, review: targets.reviewTarget - completed.review };
+  const { plan, done } = await readRecallDay(database, settings, at);
+  const budget = { ...plan.remaining };
   const pending = remaining.filter((row, i) => {
     if (!local[i] && !(row.task === 'review' && crossBookMembers.has(row.wordId))) return false;
     const repeat = seen.has(row.wordId);
