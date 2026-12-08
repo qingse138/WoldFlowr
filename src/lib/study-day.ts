@@ -1,0 +1,18 @@
+import type { StudyDate } from '../types';
+import { now } from './clock.ts';
+
+export const defaultBoundaryMinutes = 4 * 60;
+
+/** Date resolves a missing local boundary forward and a repeated boundary to its first occurrence. */
+export function studyDateAt(instant = now(), boundaryMinutes = defaultBoundaryMinutes): StudyDate {
+  if (!Number.isFinite(instant.getTime()) || !Number.isInteger(boundaryMinutes) ||
+      boundaryMinutes < 0 || boundaryMinutes >= 1440) {
+    throw new RangeError('Invalid study day or boundary.');
+  }
+  const boundary = new Date(instant);
+  boundary.setHours(Math.floor(boundaryMinutes / 60), boundaryMinutes % 60, 0, 0);
+  const day = new Date(instant);
+  if (instant < boundary) day.setDate(day.getDate() - 1);
+  return [String(day.getFullYear()).padStart(4, '0'), String(day.getMonth() + 1).padStart(2, '0'),
+    String(day.getDate()).padStart(2, '0')].join('-');
+}
