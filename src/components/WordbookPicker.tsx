@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { useWordbooks } from '../hooks/useWordbooks';
 import { createWordbook } from '../services/wordbooks';
 import type { Wordbook, WordbookId } from '../types';
@@ -36,6 +36,12 @@ export function WordbookPicker({
   const [creating, setCreating] = useState(false);
   const [selectingId, setSelectingId] = useState<WordbookId | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      void refresh();
+    }
+  }, [open, refresh]);
 
   const visibleBooks = excludeId ? books.filter((book) => book.id !== excludeId) : books;
 
