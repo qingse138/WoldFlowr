@@ -1,10 +1,29 @@
 # WordFlow 阶段 2 核心开发交接
 
-2026 年 12 月 8 日。阶段 1 已通过用户验收，PR #3 已合并（`fb78772`）。本次准备包含依赖锁定、兼容性验证和交接。阶段 2A 由 Astra 接手，需求依据 [SPEC 第四至六、八、十三节](../SPEC.md) 和 [公共接口约定](../INTERFACES.md)。
+2026 年 12 月 8 日。核心服务 2A 和 2B 随 `codex/phase2-core` 的草稿 [PR #4](https://github.com/qingse138/WoldFlowr/pull/4) 交付。需求依据 [SPEC 第四至六、八至十、十三节](../SPEC.md) 和 [公共接口约定](../INTERFACES.md)。
+
+## 2B 学习服务交接
+
+| 接入位置 | 服务入口 | 界面处理 |
+| --- | --- | --- |
+| 首页 | `getHomeLearningData`、`updateDailyRecallPlan` | 显示当前本进度及全局计划。实际候选数取 `available`，继续按钮取 `action` 和 `continuation`。编辑时传入页面显示的 `studyDate`，跨日时重新读取。 |
+| 普通学习 | `startRecallSession(bookId)`、`getRecallSession`、`resumeRecallSession`、`rateRecall` | 优先恢复当前本与范围的普通会话。最后一个词待巩固时提供明确的继续操作。页面可见期间累计本次展示用时，在评分时提交。 |
+| 指定学习与提前复习 | `startSelectedRecallSession(bookId, ids)`、`startRecallSession(bookId, earlyWords)` | 指定词根据卡片自动归类；提前入口接受已学习且未到期的选择。两者在评分历史中带来源，普通预算保持独立。按会话 ID 恢复。 |
+| 词表与详情 | `listLearningWords`、`getWordDetails`、`getWordLearningHistory` | 将关键词、排序、筛选、分页一起传给词表服务。详情按精确标识分页读取背诵和拼写流水。已熟练用 FSRS `review`；待复习用精确到期时间。 |
+| 批量操作 | `copyWordbookWords`、`moveWordbookWords`、`removeWordbookWords`、`previewRecallReset`、`resetWordRecall` | 删除词表成员时只移出当前本。重置确认框说明会清除受影响各本共享的背诵排程和未评分项，使用原预览提交明确确认。历史、个人内容和拼写数据保留。 |
+| 总结 | `getRecallSessionSummary` | 新学与复习按词去重、评分分布按提交次数；提前复习是实际复习的子集。会话时长以实际已提交前台时间累计，每次展示上限 60 秒。跨日会话显示整段会话时长和当前学习日计划。 |
+| 学习设置 | `getSettings`、`updateSettings` | 使用已有的保持率、日界线与跨本复习字段。已保存的学习日沿用原归属，保持率参与下次调度。 |
+
+应用数据仍用 Dexie v1 和既有持久化类型。会话来源通过服务返回的 `source` 使用，界面将会话 ID 当作不透明字符串。正常首页替换原有学习卡片和重复的导入入口，词本详情继续提供导入，尚无词本时继续引导创建。下一阶段由用户确认后开始界面实现。批量加入拼写练习和拼写状态重置随拼写阶段评审。
+
+### 2B 验证
+
+- 保留 2A 的 175 项测试，补充 18 项业务回归，全套 193 项通过。覆盖并发更新部分目标、跨日编辑、额度为零时选词、状态读取、跨页筛选排序、历史分页、重置预览失效与事务回滚。生产构建通过，主 JS 约 501 kB，沿用既有体积提示。
+- WebKit 27.2 上的 3 项原有生产构建界面测试通过，覆盖含离线恢复的阶段 1 流程。既有双标签页与 IndexedDB 冒烟通过。2B 服务另用生产格式模块验证跨标签页首页、词表、零日额度的指定词评分及确认式重置，重置后的历史与原日计划完成量均可读取。真机验证、前端实际前台计时交互和 PWA 离线启动随各自阶段完成。
 
 ## 2A 实施与验收
 
-学习算法、队列、会话及原子评分已实现。下方依赖调查、待确认事项及顺序为准备阶段记录。接手时以本节及 [背诵服务契约](../INTERFACES.md) 为准。
+学习算法、队列、会话及原子评分已实现。下方依赖调查、待确认事项及顺序保留准备阶段记录。接入以 2B 交接和 [背诵服务契约](../INTERFACES.md) 为准。
 
 | 模块 | 已实现的行为 |
 | --- | --- |
