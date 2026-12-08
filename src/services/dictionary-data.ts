@@ -43,19 +43,32 @@ function withoutVersion({ version: _version, ...entry }: DictionaryEntry & { ver
   return entry;
 }
 
+async function readWordContent(db: WordFlowDatabase, ids: readonly WordId[]) {
+  const version = (await db.dictionaryImports.get('builtin'))?.activeVersion;
+  return Promise.all([
+    version ? db.dictionary.bulkGet(ids.map((id) => [version, id])) : [], db.customWords.bulkGet([...ids]),
+  ]);
+}
+
+function firstTranslationLine(text: string | undefined): string {
+  return text?.match(/\S[^\r\n]*/u)?.[0].trim() ?? '';
+}
+
+/** Read only the translation used in a list, under the caller's word-content transaction. */
+export async function readBriefWordTranslations(db: WordFlowDatabase, ids: readonly WordId[]): Promise<string[]> {
+  if (!ids.length) return [];
+  const [dictionaryRows, customRows] = await readWordContent(db, ids);
+  return ids.map((_, index) => firstTranslationLine(customRows[index]?.translation) ||
+    firstTranslationLine(dictionaryRows[index]?.translation));
+}
+
 /** Read in a caller-owned transaction that includes wordDetailTables. */
 export async function readWordDetails(db: WordFlowDatabase, ids: readonly WordId[]): Promise<WordDetails[]> {
   if (!ids.length) return [];
-
-  const version = (await db.dictionaryImports.get('builtin'))?.activeVersion;
-  const keys = [...ids];
-  const [dictionaryRows, customRows, notes] = await Promise.all([
-    version ? db.dictionary.bulkGet(keys.map((id) => [version, id])) : [],
-    db.customWords.bulkGet(keys),
-    db.wordNotes.bulkGet(keys),
+  const [[dictionaryRows, customRows], notes] = await Promise.all([
+    readWordContent(db, ids), db.wordNotes.bulkGet([...ids]),
   ]);
-
-  return keys.map((wordId, index) => {
+  return ids.map((wordId, index) => {
     const stored = dictionaryRows[index];
     const dictionary = stored ? withoutVersion(stored) : null;
     return {

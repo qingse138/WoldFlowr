@@ -1,6 +1,7 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
+import { hasLearnedRecall } from '../lib/recall-policy';
 import { createWordId, getWordSpelling } from '../lib/word-identity';
 import type {
   RecallCard, SpellingCard, Wordbook, WordbookId, WordbookMember, WordId,
@@ -11,7 +12,7 @@ import {
 } from './dictionary-data';
 import { readAppSettings } from './settings';
 import {
-  appendWordbookMembers, orderedWordbookMembers, requireWordbook, WordbookError,
+  appendWordbookMembers, orderedWordbookMembers, readWordbookRecallCards, requireWordbook, WordbookError,
 } from './wordbook-data';
 
 export { WordbookError } from './wordbook-data';
@@ -172,12 +173,12 @@ export function createWordbookService(database: WordFlowDatabase) {
   async function getWordbookStats(id: WordbookId): Promise<WordbookStats> {
     return database.transaction('r', [wordbooks, wordbookMembers, recallCards, spellingCards], async () => {
       await requireWordbook(database, id);
-      const keys = await orderedWordbookMembers(database, id).primaryKeys();
-      const ids = keys.map(([, wordId]) => wordId);
-      const [recall, spelling] = await Promise.all([recallCards.bulkGet(ids), spellingCards.bulkGet(ids)]);
-      const learned = recall.filter((card) => card && card.firstLearnedAt !== null).length;
+      const { wordIds, cards } = await readWordbookRecallCards(database, id);
+      const spelling = await spellingCards.bulkGet(wordIds);
+      const learned = cards.filter(hasLearnedRecall).length;
       const practiced = spelling.filter((card) => card && card.status !== 'unpracticed').length;
-      return { total: ids.length, learned, unlearned: ids.length - learned, practiced, unpracticed: ids.length - practiced };
+      const total = wordIds.length;
+      return { total, learned, unlearned: total - learned, practiced, unpracticed: total - practiced };
     });
   }
 

@@ -1,5 +1,7 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { defaultRetention, validRetention } from '../lib/recall-policy';
+import { defaultBoundaryMinutes } from '../lib/study-day';
 import type { AppSettings } from '../types';
 
 const defaultSettings: Readonly<AppSettings> = Object.freeze({
@@ -7,8 +9,8 @@ const defaultSettings: Readonly<AppSettings> = Object.freeze({
   activeWordbookId: null,
   reviewAcrossWordbooks: false,
   defaultDailyTargets: null,
-  desiredRetention: 0.9,
-  dayBoundaryMinutes: 4 * 60,
+  desiredRetention: defaultRetention,
+  dayBoundaryMinutes: defaultBoundaryMinutes,
   pronunciation: 'en-GB',
   theme: 'system',
   backupReminderDays: 7,
@@ -56,7 +58,7 @@ function isDailyTargets(value: unknown): boolean {
 const validators = {
   reviewAcrossWordbooks: (value: unknown) => typeof value === 'boolean',
   defaultDailyTargets: isDailyTargets,
-  desiredRetention: (value: unknown) => typeof value === 'number' && value >= 0.8 && value <= 0.95,
+  desiredRetention: validRetention,
   dayBoundaryMinutes: (value: unknown) => isIntegerInRange(value, 0, 24 * 60 - 1),
   pronunciation: (value: unknown) => value === 'en-GB' || value === 'en-US',
   theme: (value: unknown) => value === 'light' || value === 'dark' || value === 'system',

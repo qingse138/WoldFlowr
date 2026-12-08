@@ -26,6 +26,12 @@ export function orderedWordbookMembers(database: WordFlowDatabase, wordbookId: W
     .between([wordbookId, Dexie.minKey], [wordbookId, Dexie.maxKey], true, true);
 }
 
+export async function readWordbookRecallCards(database: WordFlowDatabase, wordbookId: WordbookId) {
+  const keys = await orderedWordbookMembers(database, wordbookId).primaryKeys();
+  const wordIds = keys.map(([, wordId]) => wordId);
+  return { wordIds, cards: await database.recallCards.bulkGet(wordIds) };
+}
+
 /** Caller owns the write transaction, validates the book and excludes existing members. */
 export async function appendWordbookMembers(
   database: WordFlowDatabase,

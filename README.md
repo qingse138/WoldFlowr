@@ -62,6 +62,7 @@ npm run build:dict
 | 依赖 | 授权 |
 | --- | --- |
 | React、React DOM、React Router | MIT |
+| `ts-fsrs` | MIT |
 | Vite、`@vitejs/plugin-react`、Vitest | MIT |
 | `@types/node`、`@types/react`、`@types/react-dom` | MIT |
 | `@testing-library/react`、`@testing-library/dom`、`@testing-library/user-event`、`jsdom` | MIT |
