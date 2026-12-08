@@ -75,7 +75,7 @@
     height: 30px;
     border-radius: 9px;
     background: var(--gradient);
-    color: var(--on-primary);
+    color: var(--on-gradient);
     font-size: 15px;
     font-weight: 700;
     display: inline-flex;

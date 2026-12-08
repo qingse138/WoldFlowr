@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -30,9 +31,8 @@ import { WordbookPicker } from '../components/WordbookPicker';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { getWordSpelling } from '../lib/word-identity';
 import {
-  deleteCustomWord,
-  DictionaryError,
   getWordDetails,
   lookupWord,
   saveCustomWord,
@@ -45,17 +45,14 @@ import {
   parseWordImport,
   parseWordImportFile,
   previewWordImportCsvFile,
+  removeUnmatchedImportWord,
   WordImportError,
   type WordImportCsvPreview,
   type WordImportFileOptions,
   type WordImportResult,
 } from '../services/word-import';
-import {
-  getWordbook,
-  removeWordbookWords,
-  WordbookError,
-} from '../services/wordbooks';
-import type { Wordbook, WordId } from '../types';
+import { getWordbook } from '../services/wordbooks';
+import type { CustomWord, Wordbook, WordbookId, WordId } from '../types';
 import styles from './ImportPage.module.css';
 
 type ImportTab = 'manual' | 'paste' | 'file';
@@ -66,6 +63,7 @@ type CsvDelimiterChoice = ',' | ';' | '\t';
 interface AmbiguousGroup {
   input: string;
   wordIds: WordId[];
+  count: number;
 }
 
 interface UnmatchedEntry {
@@ -73,9 +71,12 @@ interface UnmatchedEntry {
   wordId: WordId;
   translation: string;
   edited: boolean;
+  hasExistingCustom: boolean;
 }
 
 interface ActiveResultState {
+  bookId: WordbookId;
+  bookName: string;
   counts: WordImportResult['counts'];
   ambiguous: AmbiguousGroup[];
   unmatched: UnmatchedEntry[];
@@ -116,30 +117,42 @@ function toCsvHeaderOption(choice: CsvHeaderChoice): boolean | undefined {
   return undefined;
 }
 
-function buildResultState(res: WordImportResult): ActiveResultState {
-  const ambiguousMap = new Map<string, WordId[]>();
+function groupAmbiguousItems(items: WordImportResult['items']): AmbiguousGroup[] {
+  const groups = new Map<string, AmbiguousGroup>();
+  for (const item of items) {
+    if (item.status !== 'ambiguous') continue;
+    const group = groups.get(item.input);
+    if (group) {
+      group.count += 1;
+    } else {
+      groups.set(item.input, { input: item.input, wordIds: item.wordIds, count: 1 });
+    }
+  }
+  return [...groups.values()];
+}
+
+function buildResultState(res: WordImportResult, book: Wordbook): ActiveResultState {
   const unmatchedMap = new Map<WordId, UnmatchedEntry>();
 
   for (const item of res.items) {
-    if (item.status === 'ambiguous') {
-      if (!ambiguousMap.has(item.input)) {
-        ambiguousMap.set(item.input, item.wordIds);
-      }
-    } else if (item.status === 'unmatched') {
+    if (item.status === 'unmatched') {
       if (!unmatchedMap.has(item.wordId)) {
         unmatchedMap.set(item.wordId, {
           input: item.input,
           wordId: item.wordId,
           translation: '',
           edited: false,
+          hasExistingCustom: false,
         });
       }
     }
   }
 
   return {
+    bookId: book.id,
+    bookName: book.name,
     counts: { ...res.counts },
-    ambiguous: [...ambiguousMap.entries()].map(([input, wordIds]) => ({ input, wordIds })),
+    ambiguous: groupAmbiguousItems(res.items),
     unmatched: [...unmatchedMap.values()],
   };
 }
@@ -163,7 +176,7 @@ export function ImportPage() {
 
   const [targetBook, setTargetBook] = useState<Wordbook | null>(null);
   const [bookLoading, setBookLoading] = useState(true);
-  const [bookNotFound, setBookNotFound] = useState(false);
+  const [bookLoadError, setBookLoadError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
   const [tab, setTab] = useState<ImportTab>('manual');
@@ -186,50 +199,74 @@ export function ImportPage() {
 
   const [importing, setImporting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const submittingRef = useRef(false);
+  const operationLockRef = useRef<symbol | null>(null);
 
   const [result, setResult] = useState<ActiveResultState | null>(null);
   const [candidateDetails, setCandidateDetails] = useState<Record<WordId, WordDetails>>({});
-  const [selections, setSelections] = useState<Record<string, WordId>>({});
+  const [selections, setSelections] = useState(new Map<string, WordId | null>());
   const [resolvingAmbiguous, setResolvingAmbiguous] = useState(false);
   const [ambiguousError, setAmbiguousError] = useState<string | null>(null);
 
   const [visibleUnmatchedLimit, setVisibleUnmatchedLimit] = useState(RESULT_BATCH_SIZE);
+  const [openingEditorId, setOpeningEditorId] = useState<WordId | null>(null);
   const [editingWordId, setEditingWordId] = useState<WordId | null>(null);
-  const [editWordSpelling, setEditWordSpelling] = useState('');
   const [editTranslation, setEditTranslation] = useState('');
   const [editPhonetic, setEditPhonetic] = useState('');
   const [editDefinition, setEditDefinition] = useState('');
   const [editPartOfSpeech, setEditPartOfSpeech] = useState('');
+  const [editSnapshot, setEditSnapshot] = useState<CustomWord | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
   const [savingUnmatched, setSavingUnmatched] = useState(false);
   const [pendingDeleteItem, setPendingDeleteItem] = useState<UnmatchedEntry | null>(null);
   const [deletingUnmatched, setDeletingUnmatched] = useState(false);
+  const hydratedUnmatchedRef = useRef<Set<WordId>>(new Set());
 
-  useEffect(() => {
+  const aliveRef = useRef(true);
+  const pageEpochRef = useRef(0);
+
+  useLayoutEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    pageEpochRef.current += 1;
+    operationLockRef.current = null;
+    hydratedUnmatchedRef.current = new Set();
+
+    setImporting(false);
+    setSubmitError(null);
+    setResult(null);
+    setSelections(new Map());
+    setResolvingAmbiguous(false);
+    setAmbiguousError(null);
+    setOpeningEditorId(null);
+    setEditingWordId(null);
+    setSavingUnmatched(false);
+    setPendingDeleteItem(null);
+    setDeletingUnmatched(false);
+    setPickerOpen(false);
+    setTargetBook(null);
+    setBookLoadError(null);
+
     if (!bookId) {
-      setBookNotFound(true);
       setBookLoading(false);
       return;
     }
+    const epoch = pageEpochRef.current;
     let alive = true;
     setBookLoading(true);
-    setBookNotFound(false);
     void getWordbook(bookId).then(
       (found) => {
-        if (!alive) return;
-        if (!found) {
-          setBookNotFound(true);
-          setTargetBook(null);
-        } else {
-          setTargetBook(found);
-        }
+        if (!alive || !aliveRef.current || epoch !== pageEpochRef.current) return;
+        setTargetBook(found);
         setBookLoading(false);
       },
       (err: unknown) => {
-        if (!alive) return;
-        if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
-          setBookNotFound(true);
-        }
+        if (!alive || !aliveRef.current || epoch !== pageEpochRef.current) return;
+        setBookLoadError(describeError(err));
         setBookLoading(false);
       },
     );
@@ -312,42 +349,96 @@ export function ImportPage() {
     );
   }, [selectedFile, encoding, csvHeaderChoice, csvDelimiter, userCsvColumn]);
 
-  // Load candidate details for ambiguous items
+  const ambiguousGroups = result?.ambiguous;
   useEffect(() => {
-    if (!result || result.ambiguous.length === 0) return;
-    const idsToLoad = new Set<WordId>();
-    for (const group of result.ambiguous) {
-      for (const id of group.wordIds) {
-        if (!candidateDetails[id]) {
-          idsToLoad.add(id);
-        }
-      }
-    }
-    if (idsToLoad.size === 0) return;
-
+    setCandidateDetails({});
+    if (!ambiguousGroups?.length) return;
+    const idsToLoad = new Set(ambiguousGroups.flatMap((group) => group.wordIds));
     let alive = true;
-    void Promise.all(
+    void Promise.allSettled(
       [...idsToLoad].map(async (id) => {
         const detail = await getWordDetails(id);
         return detail ? ([id, detail] as const) : null;
       }),
     ).then((loaded) => {
       if (!alive) return;
-      setCandidateDetails((prev) => {
-        const next = { ...prev };
-        for (const pair of loaded) {
-          if (pair) {
-            next[pair[0]] = pair[1];
-          }
+      setCandidateDetails(Object.fromEntries(loaded.flatMap((item) =>
+        item.status === 'fulfilled' && item.value ? [item.value] : [],
+      )));
+    });
+
+    return () => {
+      alive = false;
+    };
+  }, [ambiguousGroups, view.activeVersion]);
+
+  // Hydrate existing personal translations for unmatched items so pre-existing custom words show their saved meaning
+  useEffect(() => {
+    if (!result || result.unmatched.length === 0) return;
+    const pendingIds = result.unmatched
+      .slice(0, visibleUnmatchedLimit)
+      .filter((entry) => !entry.edited && !hydratedUnmatchedRef.current.has(entry.wordId))
+      .map((entry) => entry.wordId);
+    if (pendingIds.length === 0) return;
+
+    const epoch = pageEpochRef.current;
+    const boundBookId = result.bookId;
+    let alive = true;
+
+    void Promise.all(
+      pendingIds.map(async (id) => {
+        try {
+          const detail = await getWordDetails(id);
+          return detail ? ([id, detail] as const) : null;
+        } catch {
+          return null;
         }
-        return next;
+      }),
+    ).then((loaded) => {
+      if (!alive || !aliveRef.current || epoch !== pageEpochRef.current) return;
+      pendingIds.forEach((id) => hydratedUnmatchedRef.current.add(id));
+      const customMap = new Map<WordId, { translation: string; hasExisting: boolean }>();
+      for (const pair of loaded) {
+        if (!pair) continue;
+        const custom = pair[1].custom;
+        const hasExisting = Boolean(
+          custom &&
+            (custom.translation.trim() ||
+              custom.definition?.trim() ||
+              custom.phonetic?.trim() ||
+              custom.partOfSpeech?.trim()),
+        );
+        if (hasExisting && custom) {
+          customMap.set(pair[0], {
+            translation: custom.translation,
+            hasExisting: true,
+          });
+        }
+      }
+      if (customMap.size === 0) return;
+
+      setResult((prev) => {
+        if (!prev || prev.bookId !== boundBookId) return prev;
+        return {
+          ...prev,
+          unmatched: prev.unmatched.map((item) => {
+            if (item.edited) return item;
+            const found = customMap.get(item.wordId);
+            if (!found) return item;
+            return {
+              ...item,
+              translation: found.translation,
+              hasExistingCustom: found.hasExisting,
+            };
+          }),
+        };
       });
     });
 
     return () => {
       alive = false;
     };
-  }, [result, candidateDetails]);
+  }, [result, visibleUnmatchedLimit]);
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const picked = event.target.files?.[0] ?? null;
@@ -363,7 +454,7 @@ export function ImportPage() {
   const activeCsvColumn = userCsvColumn ?? csvPreview?.selectedColumn ?? null;
 
   const canSubmit = useMemo(() => {
-    if (importing || !targetBook) return false;
+    if (importing || !targetBook || targetBook.id !== bookId) return false;
     if (tab === 'manual') {
       return manualText.trim().length > 0;
     }
@@ -388,6 +479,7 @@ export function ImportPage() {
   }, [
     importing,
     targetBook,
+    bookId,
     tab,
     manualText,
     pasteText,
@@ -407,23 +499,29 @@ export function ImportPage() {
     return fileWords?.length ?? 0;
   }, [tab, manualText, pastePreview.words.length, fileWords]);
 
+  const unmatchedBusy = openingEditorId !== null || savingUnmatched || deletingUnmatched;
+  const anyAsyncBusy = importing || resolvingAmbiguous || unmatchedBusy;
+
   const handleImportSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!targetBook || submittingRef.current || !canSubmit) return;
+    if (!targetBook || operationLockRef.current !== null || !canSubmit) return;
 
-    submittingRef.current = true;
+    const boundBook = targetBook;
+    const epoch = pageEpochRef.current;
+    const token = Symbol('import-submit');
+    operationLockRef.current = token;
     setImporting(true);
     setSubmitError(null);
 
     try {
       let importRes: WordImportResult;
       if (tab === 'manual') {
-        importRes = await importWordInput(targetBook.id, {
+        importRes = await importWordInput(boundBook.id, {
           format: 'manual',
           text: manualText,
         });
       } else if (tab === 'paste') {
-        importRes = await importWordInput(targetBook.id, {
+        importRes = await importWordInput(boundBook.id, {
           format: 'paste',
           text: pasteText,
         });
@@ -434,57 +532,83 @@ export function ImportPage() {
         };
         if (selectedFileExt === 'csv') {
           if (activeCsvColumn === null) {
-            setSubmitError('无法自动确定单词列，请选择单词所在的列');
+            if (aliveRef.current && epoch === pageEpochRef.current) {
+              setSubmitError('无法自动确定单词列，请选择单词所在的列');
+            }
             return;
           }
           options.csvDelimiter = csvDelimiter;
           options.csvHeader = toCsvHeaderOption(csvHeaderChoice);
           options.csvWordColumn = activeCsvColumn;
         }
-        importRes = await importWordFile(targetBook.id, selectedFile, options);
+        importRes = await importWordFile(boundBook.id, selectedFile, options);
       }
 
-      await refresh();
-      setResult(buildResultState(importRes));
-      setSelections({});
+      try {
+        await refresh();
+      } catch {
+        // Ignore non-fatal sidebar/list refresh failure after committed import
+      }
+      if (!aliveRef.current || epoch !== pageEpochRef.current) return;
+
+      hydratedUnmatchedRef.current = new Set();
+      setResult(buildResultState(importRes, boundBook));
+      setSelections(new Map());
       setAmbiguousError(null);
+      setOpeningEditorId(null);
       setEditingWordId(null);
+      setPendingDeleteItem(null);
       setVisibleUnmatchedLimit(RESULT_BATCH_SIZE);
     } catch (err: unknown) {
-      setSubmitError(describeImportFileError(err, selectedFileExt));
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        setSubmitError(describeImportFileError(err, selectedFileExt));
+      }
     } finally {
-      submittingRef.current = false;
-      setImporting(false);
+      if (operationLockRef.current === token) {
+        operationLockRef.current = null;
+      }
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        setImporting(false);
+      }
     }
   };
 
   const handleResolveAmbiguous = async () => {
-    if (!targetBook || !result || resolvingAmbiguous) return;
-    const chosenGroups = result.ambiguous.filter((group) => selections[group.input]);
+    if (!result || operationLockRef.current !== null || pendingDeleteItem) return;
+    const chosenGroups = result.ambiguous.filter((group) => selections.has(group.input));
     if (chosenGroups.length === 0) return;
 
+    const boundBookId = result.bookId;
+    const epoch = pageEpochRef.current;
+    const token = Symbol('resolve-ambiguous');
+    operationLockRef.current = token;
     setResolvingAmbiguous(true);
     setAmbiguousError(null);
     const chosenMap = new Map<string, WordId>();
-    const chosenInputs: string[] = [];
-    for (const group of chosenGroups) {
-      const picked = selections[group.input];
-      if (picked) {
-        chosenMap.set(group.input, picked);
-        chosenInputs.push(group.input);
-      }
+    const chosenInputs = chosenGroups.flatMap(({ input, count }) => Array<string>(count).fill(input));
+    for (const { input } of chosenGroups) {
+      const picked = selections.get(input);
+      if (picked) chosenMap.set(input, picked);
     }
 
     try {
-      const resolvedRes = await importWords(targetBook.id, chosenInputs, {
+      const resolvedRes = await importWords(boundBookId, chosenInputs, {
         selections: chosenMap,
       });
-      await refresh();
+      try {
+        await refresh();
+      } catch {
+        // Non-fatal wordbook list refresh
+      }
+      if (!aliveRef.current || epoch !== pageEpochRef.current) return;
 
       setResult((prev) => {
-        if (!prev) return prev;
+        if (!prev || prev.bookId !== boundBookId) return prev;
         const resolvedInputs = new Set(chosenInputs);
-        const remainingAmbiguous = prev.ambiguous.filter((g) => !resolvedInputs.has(g.input));
+        const remainingAmbiguous = [
+          ...prev.ambiguous.filter((group) => !resolvedInputs.has(group.input)),
+          ...groupAmbiguousItems(resolvedRes.items),
+        ];
         const existingUnmatchedIds = new Set(prev.unmatched.map((u) => u.wordId));
         const appendedUnmatched: UnmatchedEntry[] = [];
         for (const item of resolvedRes.items) {
@@ -495,17 +619,19 @@ export function ImportPage() {
               wordId: item.wordId,
               translation: '',
               edited: false,
+              hasExistingCustom: false,
             });
           }
         }
         return {
+          ...prev,
           counts: {
             total: prev.counts.total,
             added: prev.counts.added + resolvedRes.counts.added,
             matched: prev.counts.matched + resolvedRes.counts.matched,
             unmatched: prev.counts.unmatched + resolvedRes.counts.unmatched,
             duplicate: prev.counts.duplicate + resolvedRes.counts.duplicate,
-            ambiguous: remainingAmbiguous.length,
+            ambiguous: remainingAmbiguous.reduce((count, group) => count + group.count, 0),
           },
           ambiguous: remainingAmbiguous,
           unmatched: [...prev.unmatched, ...appendedUnmatched],
@@ -513,72 +639,121 @@ export function ImportPage() {
       });
 
       setSelections((prev) => {
-        const next = { ...prev };
-        chosenInputs.forEach((key) => delete next[key]);
+        const next = new Map(prev);
+        chosenGroups.forEach(({ input }) => next.delete(input));
         return next;
       });
-      showToast(`已处理 ${chosenInputs.length} 个歧义词`);
+      const processed = chosenInputs.length - resolvedRes.counts.ambiguous;
+      if (processed > 0) showToast(`已处理 ${processed} 个歧义词`);
     } catch (err: unknown) {
+      if (!aliveRef.current || epoch !== pageEpochRef.current) return;
       if (err instanceof WordImportError && err.code === 'invalid-selection') {
-        const refreshedGroups: AmbiguousGroup[] = [];
-        for (const group of result.ambiguous) {
-          const lookup = await lookupWord(group.input);
-          if (lookup.kind === 'ambiguous') {
-            refreshedGroups.push({
-              input: group.input,
-              wordIds: lookup.candidates.map((c) => c.wordId),
-            });
-          } else if (lookup.kind === 'matched') {
-            refreshedGroups.push({
-              input: group.input,
-              wordIds: [lookup.entry.wordId],
-            });
+        try {
+          const refreshedGroups = await Promise.all(result.ambiguous.map(async (group) => {
+            const lookup = await lookupWord(group.input);
+            const wordIds = lookup.kind === 'matched'
+              ? [lookup.entry.wordId]
+              : lookup.kind === 'ambiguous'
+                ? lookup.candidates.map((candidate) => candidate.wordId)
+                : [];
+            return { ...group, wordIds };
+          }));
+          if (!aliveRef.current || epoch !== pageEpochRef.current) return;
+          setResult((prev) =>
+            prev && prev.bookId === boundBookId ? { ...prev, ambiguous: refreshedGroups } : prev,
+          );
+          setSelections(new Map());
+          setAmbiguousError('候选已变化，请重新选择');
+        } catch (lookupError) {
+          if (aliveRef.current && epoch === pageEpochRef.current) {
+            setAmbiguousError(describeError(lookupError));
           }
         }
-        setResult((prev) => (prev ? { ...prev, ambiguous: refreshedGroups } : prev));
-        setSelections({});
-        setAmbiguousError('候选已变化，请重新选择');
       } else {
         setAmbiguousError(describeError(err));
       }
     } finally {
-      setResolvingAmbiguous(false);
+      if (operationLockRef.current === token) {
+        operationLockRef.current = null;
+      }
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        setResolvingAmbiguous(false);
+      }
     }
   };
 
   const openUnmatchedEditor = async (entry: UnmatchedEntry) => {
+    if (operationLockRef.current !== null || pendingDeleteItem) return;
+    const epoch = pageEpochRef.current;
+    const token = Symbol('open-unmatched-editor');
+    operationLockRef.current = token;
+    setOpeningEditorId(entry.wordId);
     try {
       const details = await getWordDetails(entry.wordId);
+      if (!aliveRef.current || epoch !== pageEpochRef.current) return;
+      if (!details) {
+        showToast('该词条已被移出，请重新打开单词本查看');
+        return;
+      }
       setEditingWordId(entry.wordId);
-      setEditWordSpelling(details?.word ?? entry.input);
-      setEditTranslation(details?.custom?.translation ?? entry.translation ?? '');
-      setEditPhonetic(details?.custom?.phonetic ?? '');
-      setEditDefinition(details?.custom?.definition ?? '');
-      setEditPartOfSpeech(details?.custom?.partOfSpeech ?? '');
+      setEditSnapshot(details.custom);
+      setEditError(null);
+      setEditTranslation(details.custom?.translation ?? '');
+      setEditPhonetic(details.custom?.phonetic ?? '');
+      setEditDefinition(details.custom?.definition ?? '');
+      setEditPartOfSpeech(details.custom?.partOfSpeech ?? '');
     } catch (err: unknown) {
-      showToast(describeError(err));
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        showToast(describeError(err));
+      }
+    } finally {
+      if (operationLockRef.current === token) {
+        operationLockRef.current = null;
+      }
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        setOpeningEditorId(null);
+      }
     }
   };
 
   const handleSaveUnmatchedEdit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!editingWordId || !editWordSpelling || savingUnmatched) return;
+    if (!result || !editingWordId || operationLockRef.current !== null || pendingDeleteItem) {
+      return;
+    }
+    const boundBookId = result.bookId;
+    const targetWordId = editingWordId;
+    const epoch = pageEpochRef.current;
+    const token = Symbol('save-unmatched-edit');
+    operationLockRef.current = token;
     setSavingUnmatched(true);
+    setEditError(null);
     try {
       const saved = await saveCustomWord({
-        word: editWordSpelling,
+        word: getWordSpelling(targetWordId),
         translation: editTranslation,
         phonetic: editPhonetic,
         definition: editDefinition,
         partOfSpeech: editPartOfSpeech,
-      });
+      }, editSnapshot);
+      if (!aliveRef.current || epoch !== pageEpochRef.current) return;
       setResult((prev) =>
-        prev
+        prev && prev.bookId === boundBookId
           ? {
               ...prev,
               unmatched: prev.unmatched.map((item) =>
-                item.wordId === editingWordId
-                  ? { ...item, translation: saved.translation, edited: true }
+                item.wordId === targetWordId
+                  ? {
+                      ...item,
+                      translation: saved.translation,
+                      edited: true,
+                      hasExistingCustom: Boolean(
+                        saved.translation.trim() ||
+                          saved.definition?.trim() ||
+                          saved.phonetic?.trim() ||
+                          saved.partOfSpeech?.trim(),
+                      ),
+                    }
                   : item,
               ),
             }
@@ -587,46 +762,37 @@ export function ImportPage() {
       setEditingWordId(null);
       showToast('已保存释义');
     } catch (err: unknown) {
-      showToast(describeError(err));
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        setEditError(describeError(err));
+      }
     } finally {
-      setSavingUnmatched(false);
+      if (operationLockRef.current === token) {
+        operationLockRef.current = null;
+      }
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        setSavingUnmatched(false);
+      }
     }
   };
 
   const handleConfirmDeleteUnmatched = async () => {
-    if (!targetBook || !pendingDeleteItem || deletingUnmatched) return;
-    setDeletingUnmatched(true);
+    if (!result || !pendingDeleteItem || operationLockRef.current !== null) return;
+    const boundBookId = result.bookId;
+    const boundBookName = result.bookName;
     const item = pendingDeleteItem;
+    const epoch = pageEpochRef.current;
+    const token = Symbol('delete-unmatched');
+    operationLockRef.current = token;
+    setDeletingUnmatched(true);
+
     try {
-      await removeWordbookWords(targetBook.id, [item.wordId]);
-      const latest = await getWordDetails(item.wordId);
-      const custom = latest?.custom;
-      const hasCustomContent = Boolean(
-        custom &&
-          (custom.translation.trim() ||
-            custom.definition?.trim() ||
-            custom.phonetic?.trim() ||
-            custom.partOfSpeech?.trim()),
-      );
-      const hasNote = Boolean(latest?.note);
-
-      if (!latest?.dictionary && !hasCustomContent && !hasNote) {
-        try {
-          await deleteCustomWord(item.wordId);
-          showToast(`已删除未匹配词「${item.input}」`);
-        } catch (err: unknown) {
-          if (err instanceof DictionaryError && err.code === 'WORD_IN_USE') {
-            showToast('已从本单词本移出；该词仍被其他单词本或记录使用，已保留词条');
-          } else {
-            throw err;
-          }
-        }
-      } else {
-        showToast('已从本单词本移出，已有释义或笔记已保留');
+      await removeUnmatchedImportWord(boundBookId, item.wordId);
+      if (!aliveRef.current || epoch !== pageEpochRef.current) {
+        void refresh();
+        return;
       }
-
       setResult((prev) =>
-        prev
+        prev && prev.bookId === boundBookId
           ? {
               ...prev,
               counts: {
@@ -638,21 +804,31 @@ export function ImportPage() {
             }
           : prev,
       );
-      if (editingWordId === item.wordId) {
-        setEditingWordId(null);
-      }
+      if (editingWordId === item.wordId) setEditingWordId(null);
       setPendingDeleteItem(null);
-      await refresh();
+      showToast(`已从「${boundBookName}」移出「${item.input}」`);
+      void refresh();
     } catch (err: unknown) {
-      showToast(describeError(err));
-      setPendingDeleteItem(null);
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        showToast(describeError(err));
+      }
     } finally {
-      setDeletingUnmatched(false);
+      if (operationLockRef.current === token) {
+        operationLockRef.current = null;
+      }
+      if (aliveRef.current && epoch === pageEpochRef.current) {
+        setDeletingUnmatched(false);
+      }
     }
   };
 
   const resetForMoreImport = () => {
+    if (operationLockRef.current !== null || pendingDeleteItem) return;
+    pageEpochRef.current += 1;
+    hydratedUnmatchedRef.current = new Set();
     setResult(null);
+    setSelections(new Map());
+    setAmbiguousError(null);
     setManualText('');
     setPasteText('');
     setSelectedFile(null);
@@ -661,7 +837,9 @@ export function ImportPage() {
     setFileError(null);
     setSubmitError(null);
     setUserCsvColumn(undefined);
+    setOpeningEditorId(null);
     setEditingWordId(null);
+    setPendingDeleteItem(null);
   };
 
   if (bookLoading) {
@@ -678,14 +856,14 @@ export function ImportPage() {
     );
   }
 
-  if (bookNotFound || !targetBook) {
+  if (!targetBook || targetBook.id !== bookId) {
     return (
       <>
         <NavBar title="导入单词" fallbackPath="/books" />
         <div className={styles.page}>
           <EmptyState
             icon="book"
-            title="找不到目标单词本"
+            title={bookLoadError ?? '找不到目标单词本'}
             actions={
               <Button variant="secondary" onClick={() => void navigate('/books', { replace: true })}>
                 返回单词本列表
@@ -698,31 +876,43 @@ export function ImportPage() {
   }
 
   const chosenAmbiguousCount = result
-    ? result.ambiguous.filter((group) => Boolean(selections[group.input])).length
+    ? result.ambiguous.filter((group) => selections.has(group.input)).length
     : 0;
+
+  const displayedBookId = result ? result.bookId : targetBook.id;
+  const displayedBookName = result ? result.bookName : targetBook.name;
+  const canSwitchTargetBook = result === null && !anyAsyncBusy;
 
   return (
     <>
-      <NavBar title="导入单词" fallbackPath={bookPath(targetBook.id)} />
+      <NavBar title="导入单词" fallbackPath={bookPath(displayedBookId)} />
 
       <div className={styles.page}>
         <button
           type="button"
           className={styles.targetBtn}
-          disabled={importing}
-          aria-label={`选择目标单词本，当前为 ${targetBook.name}`}
-          onClick={() => setPickerOpen(true)}
+          disabled={!canSwitchTargetBook}
+          aria-label={
+            result
+              ? `本次导入目标单词本：${displayedBookName}（点击继续导入后可切换）`
+              : `选择目标单词本，当前为 ${displayedBookName}`
+          }
+          onClick={() => {
+            if (canSwitchTargetBook) {
+              setPickerOpen(true);
+            }
+          }}
         >
           <span className={styles.targetLeft}>
-            <span className={styles.targetLabel}>导入到</span>
-            <span className={styles.targetName}>{targetBook.name}</span>
+            <span className={styles.targetLabel}>{result ? '已导入到' : '导入到'}</span>
+            <span className={styles.targetName}>{displayedBookName}</span>
           </span>
-          <Icon name="chevronDown" size={18} />
+          {canSwitchTargetBook && <Icon name="chevronDown" size={18} />}
         </button>
 
         {!view.checking && !view.localReady && (
           <InlineMessage tone="warning">
-            离线词典尚未就绪，导入的单词会暂记为未匹配，待词典完成后自动匹配。
+            离线词典尚未就绪，导入时会暂记为未匹配。词典就绪后会显示同拼写的内置释义。
           </InlineMessage>
         )}
 
@@ -759,10 +949,17 @@ export function ImportPage() {
               </div>
 
               <div className={styles.resultActions}>
-                <Button onClick={() => void navigate(bookPath(targetBook.id))}>
+                <Button
+                  disabled={anyAsyncBusy}
+                  onClick={() => void navigate(bookPath(result.bookId))}
+                >
                   查看单词本
                 </Button>
-                <Button variant="secondary" onClick={resetForMoreImport}>
+                <Button
+                  variant="secondary"
+                  disabled={anyAsyncBusy}
+                  onClick={resetForMoreImport}
+                >
                   继续导入
                 </Button>
               </div>
@@ -780,29 +977,33 @@ export function ImportPage() {
 
                 <div className={styles.itemList}>
                   {result.ambiguous.map((group) => (
-                    <div key={group.input} className={styles.itemBox}>
+                    <div
+                      key={group.input}
+                      role="group"
+                      aria-label={`歧义输入 ${group.input}`}
+                      className={styles.itemBox}
+                    >
                       <span className={styles.itemWord}>输入：{group.input}</span>
                       <div className={styles.radioList} role="radiogroup" aria-label={`选择 ${group.input} 的词条`}>
-                        {group.wordIds.map((candidateId) => {
-                          const detail = candidateDetails[candidateId];
-                          const checked = selections[group.input] === candidateId;
+                        {(group.wordIds.length ? group.wordIds : [null]).map((candidateId) => {
+                          const detail = candidateId ? candidateDetails[candidateId] : null;
+                          const checked = selections.get(group.input) === candidateId;
                           return (
-                            <label key={candidateId} className={styles.radioOption}>
+                            <label key={candidateId ?? group.input} className={styles.radioOption}>
                               <input
                                 type="radio"
                                 name={`ambiguous-${group.input}`}
                                 checked={checked}
-                                disabled={resolvingAmbiguous}
+                                disabled={anyAsyncBusy}
                                 onChange={() =>
-                                  setSelections((prev) => ({
-                                    ...prev,
-                                    [group.input]: candidateId,
-                                  }))
+                                  setSelections((prev) => new Map(prev).set(group.input, candidateId))
                                 }
                               />
                               <span className={styles.radioContent}>
                                 <span className={styles.radioWord}>
-                                  <span>{detail?.word ?? candidateId.replace(/^word:v1:/, '')}</span>
+                                  <span>
+                                    {candidateId ? detail?.word ?? getWordSpelling(candidateId) : '按输入拼写导入'}
+                                  </span>
                                   {detail?.custom && <Tag tone="primary">自定义</Tag>}
                                 </span>
                                 {detail && briefTranslation(detail) && (
@@ -822,7 +1023,7 @@ export function ImportPage() {
                 <Button
                   fullWidth
                   busy={resolvingAmbiguous}
-                  disabled={chosenAmbiguousCount === 0}
+                  disabled={chosenAmbiguousCount === 0 || anyAsyncBusy}
                   onClick={() => void handleResolveAmbiguous()}
                 >
                   加入所选（{chosenAmbiguousCount}）
@@ -836,22 +1037,32 @@ export function ImportPage() {
                   未匹配词条（{result.unmatched.length}）
                 </h2>
                 <p className={styles.previewMeta}>
-                  以下单词未在内置词典中收录，可补充自定义释义或移出：
+                  以下单词在导入时未匹配词典，可补充自定义释义或移出。
                 </p>
 
                 <div className={styles.itemList}>
                   {result.unmatched.slice(0, visibleUnmatchedLimit).map((entry) => {
                     const isEditing = editingWordId === entry.wordId;
+                    const isOpeningThis = openingEditorId === entry.wordId;
                     return (
-                      <div key={entry.wordId} className={styles.itemBox}>
+                      <div
+                        key={entry.wordId}
+                        role="group"
+                        aria-label={`未匹配词条 ${entry.input}`}
+                        className={styles.itemBox}
+                      >
                         <div className={styles.itemHead}>
                           <div>
                             <span className={styles.itemWord}>{entry.input}</span>
-                            {entry.edited && (
+                            {entry.edited ? (
                               <span style={{ marginLeft: 8 }}>
                                 <Tag tone="primary">已补充释义</Tag>
                               </span>
-                            )}
+                            ) : entry.hasExistingCustom ? (
+                              <span style={{ marginLeft: 8 }}>
+                                <Tag tone="primary">已有自定义释义</Tag>
+                              </span>
+                            ) : null}
                             {entry.translation && (
                               <p className={styles.radioMeaning}>{entry.translation}</p>
                             )}
@@ -860,6 +1071,8 @@ export function ImportPage() {
                             <Button
                               variant="secondary"
                               compact
+                              busy={isOpeningThis}
+                              disabled={anyAsyncBusy}
                               onClick={() => {
                                 if (isEditing) {
                                   setEditingWordId(null);
@@ -873,7 +1086,12 @@ export function ImportPage() {
                             <Button
                               variant="dangerTint"
                               compact
-                              onClick={() => setPendingDeleteItem(entry)}
+                              disabled={anyAsyncBusy}
+                              onClick={() => {
+                                if (operationLockRef.current === null) {
+                                  setPendingDeleteItem(entry);
+                                }
+                              }}
                             >
                               删除
                             </Button>
@@ -885,35 +1103,41 @@ export function ImportPage() {
                             className={styles.inlineEditor}
                             onSubmit={(e) => void handleSaveUnmatchedEdit(e)}
                           >
+                            {editError && <InlineMessage tone="error">{editError}</InlineMessage>}
                             <TextArea
                               label="中文释义"
                               placeholder="输入中文释义"
                               value={editTranslation}
                               onChange={(e) => setEditTranslation(e.target.value)}
-                              disabled={savingUnmatched}
+                              disabled={anyAsyncBusy}
                             />
                             <TextField
                               label="音标（选填）"
                               placeholder="例如：ə'bændən"
                               value={editPhonetic}
                               onChange={(e) => setEditPhonetic(e.target.value)}
-                              disabled={savingUnmatched}
+                              disabled={anyAsyncBusy}
                             />
                             <TextArea
                               label="英文释义（选填）"
                               placeholder="输入英文解释"
                               value={editDefinition}
                               onChange={(e) => setEditDefinition(e.target.value)}
-                              disabled={savingUnmatched}
+                              disabled={anyAsyncBusy}
                             />
                             <div className={styles.itemBtns}>
-                              <Button type="submit" compact busy={savingUnmatched}>
+                              <Button
+                                type="submit"
+                                compact
+                                busy={savingUnmatched}
+                                disabled={anyAsyncBusy && !savingUnmatched}
+                              >
                                 保存释义
                               </Button>
                               <Button
                                 variant="secondary"
                                 compact
-                                disabled={savingUnmatched}
+                                disabled={anyAsyncBusy}
                                 onClick={() => setEditingWordId(null)}
                               >
                                 取消
@@ -1032,18 +1256,25 @@ export function ImportPage() {
                       <label htmlFor="import-encoding" className={styles.fieldLabel}>
                         文件编码
                       </label>
-                      <select
-                        id="import-encoding"
-                        className={styles.select}
-                        value={encoding}
-                        disabled={importing}
-                        onChange={(e) => setEncoding(e.target.value as EncodingChoice)}
-                      >
-                        <option value="auto">自动（UTF-8，自动识别 UTF-16 BOM）</option>
-                        <option value="gb18030">GB18030（旧版 Excel 中文 CSV）</option>
-                        <option value="utf-16le">UTF-16LE</option>
-                        <option value="utf-16be">UTF-16BE</option>
-                      </select>
+                      <div className={styles.selectWrap}>
+                        <select
+                          id="import-encoding"
+                          className={styles.select}
+                          value={encoding}
+                          disabled={importing}
+                          onChange={(e) => setEncoding(e.target.value as EncodingChoice)}
+                        >
+                          <option value="auto">自动（UTF-8 / UTF-16）</option>
+                          <option value="gb18030">GB18030（中文 CSV）</option>
+                          <option value="utf-16le">UTF-16LE</option>
+                          <option value="utf-16be">UTF-16BE</option>
+                        </select>
+                        <Icon
+                          name="chevronDown"
+                          size={18}
+                          className={styles.selectChevron}
+                        />
+                      </div>
                     </div>
 
                     {selectedFile && selectedFileExt === 'csv' && (
@@ -1230,11 +1461,11 @@ export function ImportPage() {
       </div>
 
       <WordbookPicker
-        open={pickerOpen}
+        open={pickerOpen && canSwitchTargetBook}
         title="选择导入目标单词本"
         selectedId={targetBook.id}
         onSelect={(picked) => {
-          setTargetBook(picked);
+          if (!canSwitchTargetBook || operationLockRef.current !== null) return;
           void navigate(bookImportPath(picked.id), { replace: true });
         }}
         onClose={() => setPickerOpen(false)}
@@ -1243,12 +1474,16 @@ export function ImportPage() {
       <ConfirmDialog
         open={pendingDeleteItem !== null}
         title={pendingDeleteItem ? `删除未匹配词「${pendingDeleteItem.input}」？` : ''}
-        description={`将从「${targetBook.name}」移出该词；若该词没有自定义释义、笔记或其他引用，也将同时清理空白占位。`}
+        description={`将从「${displayedBookName}」移出该词。没有个人内容和其他引用的导入占位也会清理。`}
         confirmLabel="删除"
         danger
         busy={deletingUnmatched}
         onConfirm={() => void handleConfirmDeleteUnmatched()}
-        onCancel={() => setPendingDeleteItem(null)}
+        onCancel={() => {
+          if (!deletingUnmatched) {
+            setPendingDeleteItem(null);
+          }
+        }}
       />
     </>
   );

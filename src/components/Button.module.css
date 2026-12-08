@@ -28,7 +28,7 @@
 
 .primary {
   background: var(--gradient);
-  color: var(--on-primary);
+  color: var(--on-gradient);
 }
 
 .primary:hover:not(:disabled) {
@@ -36,7 +36,7 @@
 }
 
 .primary:active:not(:disabled) {
-  background: var(--primary-pressed);
+  background: #115e59;
 }
 
 .secondary {
@@ -59,7 +59,7 @@
 
 .danger {
   background: var(--danger);
-  color: #ffffff;
+  color: var(--on-danger);
 }
 
 .danger:active:not(:disabled) {

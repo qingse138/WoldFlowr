@@ -89,4 +89,19 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     await user.click(screen.getByRole('button', { name: '检查更新' }));
     expect(dictionaryInitMock.initializeDictionary.mock.calls.length).toBe(beforeCalls + 1);
   });
+
+  it('P3-3：当前浏览器不支持 Web Speech API 时禁用试听按钮', async () => {
+    const origSynth = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+    delete (window as { speechSynthesis?: unknown }).speechSynthesis;
+    try {
+      renderApp('/settings');
+      expect(await screen.findByText('当前浏览器不支持语音朗读')).toBeTruthy();
+      const previewBtn = screen.getByRole('button', { name: '试听' }) as HTMLButtonElement;
+      expect(previewBtn.disabled).toBe(true);
+    } finally {
+      if (origSynth) {
+        Object.defineProperty(window, 'speechSynthesis', origSynth);
+      }
+    }
+  });
 });

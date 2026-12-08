@@ -7,20 +7,22 @@
   --tabbar-bg: rgba(255, 255, 255, 0.88);
   --text: #10201e;
   --text-2: #5b6b69;
-  --text-3: #8a9997;
+  --text-3: #627270;
   --separator: rgba(16, 48, 44, 0.1);
   --border-subtle: rgba(16, 48, 44, 0.08);
   --card-border: 1px solid rgba(16, 48, 44, 0.05);
 
-  --primary: #0d9488;
-  --primary-pressed: #0f766e;
+  --primary: #0f766e;
+  --primary-pressed: #115e59;
   --primary-tint: #e3f4f1;
   --on-primary: #ffffff;
-  --gradient: linear-gradient(135deg, #14b8a6 0%, #0d9488 100%);
+  --on-gradient: #ffffff;
+  --gradient: linear-gradient(135deg, #0f766e 0%, #115e59 100%);
 
-  --danger: #e5484d;
-  --danger-pressed: #c9373c;
+  --danger: #b91c1c;
+  --danger-pressed: #991b1b;
   --danger-tint: rgba(229, 72, 77, 0.12);
+  --on-danger: #ffffff;
   --warning: #c2410c;
   --warning-tint: #fff1e6;
 
@@ -73,7 +75,7 @@
     --tabbar-bg: rgba(20, 29, 28, 0.9);
     --text: #e6efee;
     --text-2: #9fb1ae;
-    --text-3: #6f817e;
+    --text-3: #829592;
     --separator: rgba(255, 255, 255, 0.08);
     --border-subtle: rgba(255, 255, 255, 0.08);
     --card-border: 1px solid rgba(255, 255, 255, 0.08);
@@ -81,12 +83,12 @@
     --primary: #2dd4bf;
     --primary-pressed: #14b8a6;
     --primary-tint: rgba(45, 212, 191, 0.14);
-    --on-primary: #ffffff;
-    --gradient: linear-gradient(135deg, #14b8a6 0%, #0f766e 100%);
+    --on-primary: #0b1211;
 
     --danger: #f87171;
     --danger-pressed: #ef4444;
     --danger-tint: rgba(248, 113, 113, 0.16);
+    --on-danger: #0b1211;
     --warning: #fb923c;
     --warning-tint: rgba(251, 146, 60, 0.16);
 
@@ -105,7 +107,7 @@
   --tabbar-bg: rgba(20, 29, 28, 0.9);
   --text: #e6efee;
   --text-2: #9fb1ae;
-  --text-3: #6f817e;
+  --text-3: #829592;
   --separator: rgba(255, 255, 255, 0.08);
   --border-subtle: rgba(255, 255, 255, 0.08);
   --card-border: 1px solid rgba(255, 255, 255, 0.08);
@@ -113,12 +115,12 @@
   --primary: #2dd4bf;
   --primary-pressed: #14b8a6;
   --primary-tint: rgba(45, 212, 191, 0.14);
-  --on-primary: #ffffff;
-  --gradient: linear-gradient(135deg, #14b8a6 0%, #0f766e 100%);
+  --on-primary: #0b1211;
 
   --danger: #f87171;
   --danger-pressed: #ef4444;
   --danger-tint: rgba(248, 113, 113, 0.16);
+  --on-danger: #0b1211;
   --warning: #fb923c;
   --warning-tint: rgba(251, 146, 60, 0.16);
 

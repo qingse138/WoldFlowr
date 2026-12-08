@@ -6,7 +6,8 @@ import { wordDistanceWithinTwo } from '../lib/word-distance';
 import { createWordId, getWordSpelling, matchWordId, normalizeWordForMatch } from '../lib/word-identity';
 import type { CustomWord, WordId, WordNote } from '../types';
 import {
-  hasCustomWordReferences, prepareWordCandidates, readSavedWordIds, readWordCandidates, readWordDetails,
+  hasCustomWordReferences, isImportPlaceholder, prepareWordCandidates, readSavedWordIds,
+  readWordCandidates, readWordDetails,
   wordDetailTables, wordIdentityTables,
 } from './dictionary-data';
 import type { WordDetails } from './dictionary-data';
@@ -14,7 +15,7 @@ import type { WordDetails } from './dictionary-data';
 export type { WordDetails } from './dictionary-data';
 
 export class DictionaryError extends Error {
-  constructor(readonly code: 'INVALID_INPUT' | 'VERSION_CHANGED' | 'WORD_IN_USE', message: string) {
+  constructor(readonly code: 'INVALID_INPUT' | 'VERSION_CHANGED' | 'WORD_IN_USE' | 'CUSTOM_WORD_CHANGED', message: string) {
     super(message);
     this.name = 'DictionaryError';
   }
@@ -267,7 +268,7 @@ export function createDictionaryService(database: WordFlowDatabase) {
     throw new DictionaryError('VERSION_CHANGED', 'The dictionary changed during search. Please retry.');
   }
 
-  async function saveCustomWord(input: CustomWordInput): Promise<CustomWord> {
+  async function saveCustomWord(input: CustomWordInput, expected?: CustomWord | null): Promise<CustomWord> {
     const word = cleanWord(input.word);
     if (typeof input.translation !== 'string' ||
       [input.definition, input.phonetic, input.partOfSpeech].some((value) => value !== undefined && typeof value !== 'string')) {
@@ -280,7 +281,26 @@ export function createDictionaryService(database: WordFlowDatabase) {
       phonetic: input.phonetic?.trim() ?? '',
       partOfSpeech: input.partOfSpeech?.trim() ?? '',
     };
-    await database.customWords.put(entry);
+    if (expected === undefined) {
+      await database.customWords.put(entry);
+      return entry;
+    }
+
+    await database.transaction('rw', database.customWords, async () => {
+      const current = await database.customWords.get(entry.id);
+      // The details view hides import placeholders when a matching dictionary entry exists.
+      const unchanged = expected === null
+        ? !current || isImportPlaceholder(current)
+        : current && current.id === expected.id && current.word === expected.word &&
+          current.normalizedWord === expected.normalizedWord && current.translation === expected.translation &&
+          current.definition === expected.definition && current.phonetic === expected.phonetic &&
+          current.partOfSpeech === expected.partOfSpeech &&
+          isImportPlaceholder(current) === isImportPlaceholder(expected);
+      if (!unchanged) {
+        throw new DictionaryError('CUSTOM_WORD_CHANGED', 'The custom word changed after it was opened for editing.');
+      }
+      await database.customWords.put(entry);
+    });
     return entry;
   }
 
@@ -310,13 +330,37 @@ export function createDictionaryService(database: WordFlowDatabase) {
       examples: input.examples.map((text) => text.trim()).filter(Boolean),
       updatedAt: now().getTime(),
     };
+    if (!note.text && note.examples.length === 0) {
+      throw new DictionaryError('INVALID_INPUT', 'A note needs text or at least one example sentence.');
+    }
     await database.wordNotes.put(note);
     return note;
   }
 
-  async function deleteWordNote(wordId: WordId): Promise<void> {
+  function deleteWordNote(wordId: WordId): Promise<void>;
+  function deleteWordNote(wordId: WordId, expected: WordNote): Promise<boolean>;
+  async function deleteWordNote(wordId: WordId, expected?: WordNote): Promise<void | boolean> {
     validateWordId(wordId);
-    await database.wordNotes.delete(wordId);
+    if (!expected) {
+      await database.wordNotes.delete(wordId);
+      return;
+    }
+
+    if (expected.wordId !== wordId) {
+      throw new DictionaryError('INVALID_INPUT', 'The note does not match the word identity.');
+    }
+
+    return database.transaction('rw', database.wordNotes, async () => {
+      const current = await database.wordNotes.get(wordId);
+      if (!current) return true;
+      if (current.updatedAt !== expected.updatedAt || current.text !== expected.text ||
+        current.examples.length !== expected.examples.length ||
+        current.examples.some((example, index) => example !== expected.examples[index])) {
+        return false;
+      }
+      await database.wordNotes.delete(wordId);
+      return true;
+    });
   }
 
   return {

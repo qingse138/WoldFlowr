@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import {
@@ -34,6 +34,7 @@ export function SettingsPage() {
   const speech = useSpeech();
   const { showToast } = useToast();
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   const currentTheme = settings?.theme ?? 'system';
   const currentAccent: Accent = settings?.pronunciation ?? 'en-GB';
@@ -41,19 +42,22 @@ export function SettingsPage() {
   const accentLabel = currentAccent === 'en-GB' ? '英音' : '美音';
 
   const handleThemeChange = async (theme: AppSettings['theme']) => {
-    if (saving || theme === settings?.theme) return;
+    if (saving || savingRef.current || theme === settings?.theme) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       await update({ theme });
     } catch (err: unknown) {
       showToast(describeError(err));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const handleAccentChange = async (pronunciation: Accent) => {
-    if (saving || pronunciation === settings?.pronunciation) return;
+    if (saving || savingRef.current || pronunciation === settings?.pronunciation) return;
+    savingRef.current = true;
     setSaving(true);
     speech.clearError();
     try {
@@ -61,6 +65,7 @@ export function SettingsPage() {
     } catch (err: unknown) {
       showToast(describeError(err));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -138,6 +143,7 @@ export function SettingsPage() {
             <Button
               variant="secondary"
               compact
+              disabled={!speech.supported}
               onClick={() => {
                 speech.speak('Hello, WordFlow', currentAccent);
               }}

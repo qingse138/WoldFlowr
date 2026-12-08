@@ -22,6 +22,10 @@
   text-align: left;
 }
 
+.targetBtn:disabled {
+  cursor: default;
+}
+
 .targetLeft {
   display: flex;
   align-items: baseline;
@@ -95,15 +99,34 @@
   color: var(--text-2);
 }
 
+.selectWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
 .select {
   width: 100%;
   min-height: var(--touch);
-  padding: 8px 12px;
+  padding: 8px 38px 8px 12px;
   font-size: 16px;
   color: var(--text);
   background: var(--surface-2);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-control);
+  -webkit-appearance: none;
+  appearance: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.selectChevron {
+  position: absolute;
+  right: 12px;
+  color: var(--text-2);
+  pointer-events: none;
 }
 
 .previewMeta {

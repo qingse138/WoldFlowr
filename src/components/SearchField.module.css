@@ -7,8 +7,8 @@
   background: var(--surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-control);
-  padding: 0 6px 0 12px;
-  gap: 8px;
+  padding: 0 2px 0 12px;
+  gap: 6px;
   transition: border-color 140ms ease;
 }
 
@@ -52,8 +52,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 36px;
-  min-height: 36px;
+  min-width: var(--touch);
+  min-height: var(--touch);
   border-radius: var(--radius-pill);
   color: var(--text-3);
   flex-shrink: 0;

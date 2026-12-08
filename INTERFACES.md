@@ -56,18 +56,20 @@ lookupWord(word: string): Promise<WordLookupResult>
 getWordDetails(wordId: WordId): Promise<WordDetails | null>
 searchWordsByPrefix(prefix: string, options?: WordSearchOptions): Promise<WordSearchHit[]>
 searchWordsFuzzy(word: string, options?: WordSearchOptions): Promise<FuzzyWordSearchHit[]>
-saveCustomWord(input: CustomWordInput): Promise<CustomWord>
+saveCustomWord(input: CustomWordInput, expected?: CustomWord | null): Promise<CustomWord>
 deleteCustomWord(wordId: WordId): Promise<boolean>
 saveWordNote(wordId: WordId, input: WordNoteInput): Promise<WordNote>
 deleteWordNote(wordId: WordId): Promise<void>
+deleteWordNote(wordId: WordId, expected: WordNote): Promise<boolean>
 ```
 
 - `lookupWord` 优先返回精确拼写，随后尝试唯一的大小写候选。多个候选时以 `kind: 'ambiguous'` 返回所有候选，界面应让用户选择具体的 `wordId`。已保存的成员、学习数据及个人内容中的标识也参与匹配。
 - `getWordDetails` 按精确 `WordId` 查找。词典版本更新后，仍有本地记录的词可以只返回原拼写和现存个人内容。未知标识返回 `null`。词典释义和个人释义分别返回，词性为空、例句缺失或短语缺失时可隐藏相应栏目。
 - 前缀和模糊结果默认 20 条，上限可设为 1–50。前缀匹配使用小写规范键，按规范键再按 `WordId` 排序。空前缀或超过 256 个 UTF-16 单元时返回空数组。模糊查询适用于 3–48 个 Unicode 码点，按 Levenshtein 编辑距离（含 0、1、2）、规范键和 `WordId` 排序。内置词典的检索键按有效版本缓存，按词长缩小候选范围并分段让出主线程。
 - `saveCustomWord` 按精确拼写创建或整条替换同标识的个人内容，缺省的可选文本字段保存为空字符串。大小写或拼写改变会产生不同的标识。搜索摘要优先采用非空的个人释义和音标。未匹配词会生成空白占位。同标识的内置词可用后，占位在详情中显示为 `custom: null`，摘要中显示为 `isCustom: false`。用户保存过的个人内容仍独立呈现。
-- `deleteCustomWord` 显式删除该标识的个人词条，成功返回 `true`，原先不存在返回 `false`。有同标识的有效内置词可供回退时，只移除个人词条。若只存在个人词条，且成员、笔记、背诵或拼写卡片和流水、任意会话队列仍引用它，则返回 `WORD_IN_USE`。可先移除导入错误的成员，再删除已无引用的占位。
-- `saveWordNote` 整条更新笔记和例句，以 `updatedAt` 记录更新时间。例句会去掉首尾空白和空行。空内容可保存，`deleteWordNote` 显式删除且可重复调用。
+- 编辑既有词条时可将打开表单时的 `WordDetails.custom` 作为 `expected`。服务在同一事务内比较并保存。`null` 表示当前只允许没有个人记录或仅有导入空白占位。已变更则拒绝写入并返回 `CUSTOM_WORD_CHANGED`，应保留草稿并提示用户重新核对词条。省略 `expected` 时沿用原有的整条写入行为。
+- `deleteCustomWord` 显式删除该标识的个人词条，成功返回 `true`，原先不存在返回 `false`。有同标识的有效内置词可供回退时，只移除个人词条。若只存在个人词条，且成员、笔记、背诵或拼写卡片和流水、任意会话队列仍引用它，则返回 `WORD_IN_USE`。导入结果页的占位清理使用 `removeUnmatchedImportWord`。
+- `saveWordNote` 整条更新笔记和例句，以 `updatedAt` 记录更新时间。正文和例句会去掉首尾空白，空例句会过滤，两者均为空时返回 `INVALID_INPUT`。清空已有笔记时用 `deleteWordNote(wordId, expected)`，在同一事务内核对打开编辑或确认窗时的笔记快照。已删除或原记录已不存在返回 `true`，内容已变更返回 `false`，保留现有记录。省略快照时沿用直接删除行为。
 - `DictionaryError.code` 为 `INVALID_INPUT` 时应修正输入，为 `VERSION_CHANGED` 时可重试，为 `WORD_IN_USE` 时应向用户说明仍存在引用。读写数据库异常通过 Promise 拒绝传递。
 
 ```ts
@@ -233,12 +235,14 @@ previewWordImportCsvFile(file: File, options?: WordImportFileOptions): Promise<W
 importWordInput(wordbookId: WordbookId, input: WordImportInput, options?: WordImportOptions): Promise<WordImportResult>
 importWordFile(wordbookId: WordbookId, file: File, options?: WordImportFileOptions & WordImportOptions): Promise<WordImportResult>
 importWords(wordbookId: WordbookId, spellings: readonly string[], options?: WordImportOptions): Promise<WordImportResult>
+removeUnmatchedImportWord(wordbookId: WordbookId, wordId: WordId): Promise<{ removed: boolean; placeholderDeleted: boolean }>
 ```
 
 - 手动输入把整项视为一个拼写。粘贴和 TXT 使用换行、空格、英文及全角逗号和分号分隔。CSV 支持标准引号和转义，默认逗号分隔，可通过 `csvDelimiter` 选择分号或制表符。
 - CSV 预览返回列信息和前 10 条非空数据行，`rowCount` 是表头之外的非空记录数，`words` 是已选列的全部清理后拼写。自动选列适用于单列，或有唯一可识别单词表头的文件，例如 `Word`、`Headword`、`Vocabulary`、`英文单词` 和 `英語詞彙`。多列且无法唯一确定时，`selectedColumn` 和 `words` 为 `null`，界面可传入从 0 开始的 `csvWordColumn`。设置 `csvHeader: false` 可保留首行数据，设置 `true` 则明确首个非空记录为表头。
 - JSON 可使用 `["apple", {"word":"pear"}]` 或 `{"words":["apple"]}`。只读取拼写字段。文件依据扩展名识别 TXT、CSV、JSON。默认使用严格 UTF-8，并识别 UTF-16 BOM。旧版 Excel CSV 可显式选择 `encoding: 'gb18030'`。XLSX 文件先另存为 CSV。
-- 清理空白并进行 NFC 规范化后开始匹配。已有精确拼写优先，其次是唯一的大小写候选。初次保存的未匹配词沿用输入拼写并生成空释义自定义词条。可通过 `saveCustomWord` 编辑释义，或通过 `removeWordbookWords` 移除该成员。已有个人释义会保留。
+- 清理空白并进行 NFC 规范化后开始匹配。已有精确拼写优先，其次是唯一的大小写候选。初次保存的未匹配词沿用输入拼写并生成空释义自定义占位。可通过 `saveCustomWord` 编辑释义。
+- `removeUnmatchedImportWord` 接收原导入目标本和结果中的未匹配 `wordId`。在同一写事务内移出该成员，仅清理能识别为导入生成的空白占位，并要求没有其他成员、笔记、背诵或拼写卡片及流水、任意会话队列引用。显式保存过的自定义词即使释义为空也保留。没有成员时两项均为 `false`，已移出但保留词条时只有 `removed` 为 `true`。目标本已删除时抛出 `WordbookError`。事务失败时本次成员移出和占位清理一起回滚。
 - `items` 与清理后的输入一一对应。新增数量 `added = matched + unmatched`，`total = added + duplicate + ambiguous`。多候选项暂不写入，其他项同一事务提交；用户选择后可仅重提歧义项。选择以 `item.input` 为键，提交时重新验证候选。
 - `WordImportError.code` 为 `invalid-input`、`unsupported-format`、`invalid-encoding`、`invalid-selection` 或 `csv-column-required`。缺少单词列时可指定列后重新导入。单词本已删除时返回 `WordbookError`。解析失败时没有写入；失效候选或事务异常导致当次导入回滚。
 

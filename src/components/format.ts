@@ -28,8 +28,8 @@ export function splitLines(text: string): string[] {
 }
 
 export function briefTranslation(detail: WordDetails): string {
-  const raw = detail.dictionary?.translation || detail.custom?.translation || '';
-  return splitLines(raw)[0] ?? '';
+  return splitLines(detail.custom?.translation ?? '')[0] ??
+    splitLines(detail.dictionary?.translation ?? '')[0] ?? '';
 }
 
 export function formatCount(count: number): string {
@@ -92,6 +92,8 @@ export function describeError(error: unknown): string {
         return '词典刚更新，请重试';
       case 'WORD_IN_USE':
         return '无法删除：该词仍被单词本、笔记或学习记录使用。请先从相关单词本移出并删除笔记。';
+      case 'CUSTOM_WORD_CHANGED':
+        return '释义已在其他页面变更。请复制当前输入，再重新打开编辑。';
     }
   }
 

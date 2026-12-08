@@ -165,13 +165,13 @@
 }
 
 .heroBtnGhost {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(0, 0, 0, 0.12);
   color: #ffffff;
   border: 1px solid rgba(255, 255, 255, 0.28);
 }
 
 .heroBtnGhost:active {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(0, 0, 0, 0.22);
 }
 
 .createForm {

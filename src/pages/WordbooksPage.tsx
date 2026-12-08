@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
@@ -30,6 +30,7 @@ export function WordbooksPage() {
   const [newName, setNewName] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
 
   useEffect(() => {
     if (books.length === 0) {
@@ -70,8 +71,9 @@ export function WordbooksPage() {
       setCreateError('请输入单词本名称');
       return;
     }
-    if (creating) return;
+    if (creating || creatingRef.current) return;
 
+    creatingRef.current = true;
     setCreating(true);
     setCreateError(null);
     try {
@@ -83,6 +85,7 @@ export function WordbooksPage() {
     } catch (err: unknown) {
       setCreateError(describeError(err));
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   };

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useWordbooks } from '../hooks/useWordbooks';
 import { createWordbook } from '../services/wordbooks';
 import type { Wordbook, WordbookId } from '../types';
@@ -36,6 +36,7 @@ export function WordbookPicker({
   const [creating, setCreating] = useState(false);
   const [selectingId, setSelectingId] = useState<WordbookId | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const busyRef = useRef(false);
 
   useEffect(() => {
     if (open) {
@@ -46,9 +47,10 @@ export function WordbookPicker({
   const visibleBooks = excludeId ? books.filter((book) => book.id !== excludeId) : books;
 
   const handleSelect = async (book: Wordbook) => {
-    if (selectingId || creating) {
+    if (selectingId || creating || busyRef.current) {
       return;
     }
+    busyRef.current = true;
     setSelectingId(book.id);
     setError(null);
     try {
@@ -57,6 +59,7 @@ export function WordbookPicker({
     } catch (err: unknown) {
       setError(describeError(err));
     } finally {
+      busyRef.current = false;
       setSelectingId(null);
     }
   };
@@ -68,9 +71,10 @@ export function WordbookPicker({
       setError('请输入单词本名称');
       return;
     }
-    if (creating || selectingId) {
+    if (creating || selectingId || busyRef.current) {
       return;
     }
+    busyRef.current = true;
     setCreating(true);
     setError(null);
     try {
@@ -82,6 +86,7 @@ export function WordbookPicker({
     } catch (err: unknown) {
       setError(describeError(err));
     } finally {
+      busyRef.current = false;
       setCreating(false);
     }
   };

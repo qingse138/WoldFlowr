@@ -1,19 +1,6 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { buildRealDictFixture, installFixtureDictRoutes } from './dict-fixture';
-
-const SCREENSHOT_DIR = join(process.cwd(), 'docs', 'screenshots', 'phase1-ui');
-mkdirSync(SCREENSHOT_DIR, { recursive: true });
-
-function shotPath(name: string): string {
-  return join(SCREENSHOT_DIR, name);
-}
-
-async function cleanShot(page: Page, name: string) {
-  await expect(page.locator('[aria-live="polite"]')).toHaveCount(0, { timeout: 5_000 });
-  await page.screenshot({ path: shotPath(name) });
-}
+import { screenshotPath } from './screenshots';
 
 async function assertLayoutInvariants(page: Page, options: { isSecondary: boolean; width: number }) {
   const metrics = await page.evaluate(({ isSecondary, width }) => {
@@ -33,13 +20,11 @@ async function assertLayoutInvariants(page: Page, options: { isSecondary: boolea
     });
 
     const smallControls: Array<{ text: string; height: number }> = [];
-    document.querySelectorAll('nav a, header button, [role="option"]').forEach((el) => {
+    document.querySelectorAll('nav a, header button, [role="option"], [aria-label="清除搜索"]').forEach((el) => {
       const rect = el.getBoundingClientRect();
       if (rect.width <= 1 || rect.height <= 1) return;
       const style = window.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden') return;
-      // Ignore small clear icon button inside search field (36px)
-      if (el.getAttribute('aria-label') === '清除搜索') return;
       if (rect.height < 43.5) {
         smallControls.push({
           text: (el.textContent || el.getAttribute('aria-label') || '').trim(),
@@ -78,10 +63,34 @@ async function assertLayoutInvariants(page: Page, options: { isSecondary: boolea
   ).toEqual([]);
 }
 
-test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度布局验证', async ({ page }) => {
+async function assertEncodingLabelFits(encoding: Locator) {
+  const { availableWidth, textWidth } = await encoding.evaluate((element: HTMLSelectElement) => {
+    const style = getComputedStyle(element);
+    const context = document.createElement('canvas').getContext('2d');
+    if (!context) throw new Error('Unable to measure the selected encoding label');
+    context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const text = element.selectedOptions[0].label;
+    return {
+      availableWidth: element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+      textWidth: context.measureText(text).width,
+    };
+  });
+  expect(availableWidth).toBeGreaterThanOrEqual(textWidth);
+}
+
+test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度布局验证', async ({ page }, testInfo) => {
+  const cleanShot = async (page: Page, filename: string) => {
+    await expect(page.locator('[aria-live="polite"]')).toHaveCount(0, { timeout: 5_000 });
+    await page.screenshot({ path: screenshotPath(testInfo, filename) });
+  };
   const fixture = buildRealDictFixture();
   const pageErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  // Exercise the unsupported-browser state even on systems with local voices installed.
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'speechSynthesis', { value: undefined });
+  });
 
   let releaseShard2: () => void = () => {};
   const shard2Gate = new Promise<void>((resolve) => {
@@ -165,17 +174,17 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await cleanShot(page, '390-import-result-light.png');
 
   // Edit unmatched zzqxw
-  const zzCard = page.locator('[class*="itemBox"]', { hasText: 'zzqxw' });
+  const zzCard = page.getByRole('group', { name: '未匹配词条 zzqxw' });
   await zzCard.getByRole('button', { name: '编辑释义' }).click();
   await zzCard.getByLabel('中文释义').fill('测试自定义未匹配释义');
   await zzCard.getByRole('button', { name: '保存释义' }).click();
   await expect(zzCard.getByText('已补充释义')).toBeVisible();
 
   // Delete unmatched delme
-  const delCard = page.locator('[class*="itemBox"]', { hasText: 'delme' });
+  const delCard = page.getByRole('group', { name: '未匹配词条 delme' });
   await delCard.getByRole('button', { name: '删除' }).click();
   await page.getByRole('dialog').getByRole('button', { name: '删除' }).click();
-  await expect(page.locator('[class*="itemBox"]', { hasText: 'delme' })).toHaveCount(0);
+  await expect(page.getByRole('group', { name: '未匹配词条 delme' })).toHaveCount(0);
 
   // Create custom word "Abc" to trigger case ambiguity with builtin "ABC"
   await page.goto('#/custom/new?word=Abc');
@@ -199,7 +208,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await expect(page.getByText(/待选择的大小写歧义/)).toHaveCount(0);
 
   // 4. Multi-column CSV file preview & column selection
-  await page.getByRole('button', { name: '继续导入' }).click();
+  await page.getByRole('button', { name: '继续导入', exact: true }).click();
   await page.getByRole('radio', { name: '文件' }).click();
   const csvBuffer = Buffer.from(
     '序号,目标列,备注\n1,apple,水果\n2,study,学习\n3,dictionary,词典\n',
@@ -223,18 +232,15 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await page.goto('#/word/word%3Av1%3Aabandon');
   await expect(page.getByRole('heading', { level: 1, name: 'abandon' })).toBeVisible();
   await page.getByRole('button', { name: '添加笔记' }).click();
-  await page.getByLabel('笔记').fill('词根 bandon 表示控制，a- 离开 → 放弃');
+  await page.getByRole('textbox', { name: '笔记', exact: true }).fill('词根 bandon 表示控制，a- 离开 → 放弃');
   await page.getByLabel('我的例句（每行一句）').fill('Never abandon your dream.');
   await page.getByRole('button', { name: '保存笔记' }).click();
   await expect(page.getByText('Never abandon your dream.')).toBeVisible();
 
-  // Trigger pronunciation (user click)
-  await page.getByRole('button', { name: '英音朗读 abandon' }).click();
-  // On Windows WebKit, local English voices are typically unavailable; if unavailable expect explicit prompt
-  const voiceNotice = page.locator('[role="status"]').filter({ hasText: /本地语音|不支持语音朗读/ });
-  if ((await voiceNotice.count()) > 0) {
-    await expect(voiceNotice.first()).toBeVisible();
-  }
+  await expect(page.getByRole('button', { name: '英音朗读 abandon' })).toBeDisabled();
+  await expect(page.getByRole('status').filter({
+    hasText: /本地语音|不支持语音朗读/,
+  })).toBeVisible();
   await cleanShot(page, '390-detail-light.png');
 
   // 6. Home light screenshot with populated wordbook
@@ -371,6 +377,13 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
     });
     await expect(page.getByRole('table', { name: 'CSV 数据预览' })).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: true, width: vp.width });
+    if (vp.width === 375) {
+      const encoding = page.getByRole('combobox', { name: '文件编码' });
+      await assertEncodingLabelFits(encoding);
+      await encoding.selectOption('gb18030');
+      await expect(encoding).toHaveValue('gb18030');
+      await assertEncodingLabelFits(encoding);
+    }
     if (vp.width === 1440) {
       await cleanShot(page, '1440-import-csv-light.png');
     }
@@ -390,4 +403,117 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await cleanShot(page, '1440-settings-dark.png');
 
   expect(pageErrors).toEqual([]);
+});
+
+async function createBook(page: Page, name: string) {
+  await page.goto('#/books');
+  await page.getByLabel('新建单词本', { exact: true }).click();
+  await page.getByLabel('单词本名称').fill(name);
+  await page.getByRole('button', { name: '创建单词本' }).click();
+  await page.getByRole('button', { name: new RegExp(`^${name}`) }).click();
+  await expect(page).toHaveURL(/#\/books\/[^/]+$/);
+  return new URL(page.url()).hash;
+}
+
+async function pasteWords(page: Page, words: string) {
+  await page.getByRole('radio', { name: '批量粘贴' }).click();
+  await page.getByLabel('粘贴单词列表').fill(words);
+  await page.getByRole('button', { name: '开始导入' }).click();
+  await expect(page.getByRole('heading', { name: '导入结果' })).toBeVisible();
+}
+
+test('导入歧义和未匹配词删除始终作用于原始单词本', async ({ page }) => {
+  await installFixtureDictRoutes(page, buildRealDictFixture());
+  await page.goto('');
+  await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
+
+  const originalBook = await createBook(page, '原始目标本');
+  const otherBook = await createBook(page, '其他单词本');
+  const unmatched = 'wordflowsharedunknown';
+  const freshPlaceholder = 'wordflowunreferencedunknown';
+  await page.goto(`${otherBook}/import`);
+  await pasteWords(page, unmatched);
+
+  await page.goto('#/custom/new?word=Abc');
+  await page.getByLabel('中文释义（选填）').fill('自定义缩写');
+  await page.getByRole('button', { name: '创建词条' }).click();
+  await page.getByRole('button', { name: '继续创建「Abc」' }).click();
+  await expect(page.getByRole('heading', { name: 'Abc', exact: true })).toBeVisible();
+
+  await page.goto(`${originalBook}/import`);
+  await pasteWords(page, `abc\n${unmatched}\n${freshPlaceholder}`);
+  await expect(page.getByRole('button', { name: /本次导入目标单词本：原始目标本/ })).toBeDisabled();
+  const ambiguity = page.getByRole('group', { name: '歧义输入 abc' });
+  await ambiguity.getByRole('radio', { name: /^ABC\b/ }).click();
+  await page.getByRole('button', { name: '加入所选（1）' }).click();
+  await expect(ambiguity).toHaveCount(0);
+
+  for (const word of [unmatched, freshPlaceholder]) {
+    const unmatchedRow = page.getByRole('group', { name: `未匹配词条 ${word}` });
+    await unmatchedRow.getByRole('button', { name: '删除' }).click();
+    const remove = page.getByRole('dialog', { name: `删除未匹配词「${word}」？` });
+    await expect(remove.getByText(/原始目标本/)).toBeVisible();
+    await remove.getByRole('button', { name: '删除', exact: true }).click();
+    await expect(unmatchedRow).toHaveCount(0);
+  }
+  expect(await countIndexedDbRecords(page, 'customWords', `word:v1:${unmatched}`)).toBe(1);
+  expect(await countIndexedDbRecords(page, 'customWords', `word:v1:${freshPlaceholder}`)).toBe(0);
+
+  await page.getByRole('button', { name: '查看单词本' }).click();
+  await expect(page).toHaveURL((url) => url.hash === originalBook);
+  await expect(page.getByText('ABC', { exact: true })).toBeVisible();
+  await expect(page.getByText(unmatched, { exact: true })).toHaveCount(0);
+  await page.goto(otherBook);
+  await expect(page.getByText(unmatched, { exact: true })).toBeVisible();
+  await expect(page.getByText('ABC', { exact: true })).toHaveCount(0);
+});
+
+async function countIndexedDbRecords(
+  page: Page,
+  table: 'customWords' | 'wordNotes',
+  wordId: string,
+  insertLegacyNote = false,
+): Promise<number> {
+  return page.evaluate(({ table, wordId, insertLegacyNote }) => {
+    return new Promise<number>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const transaction = db.transaction(table, insertLegacyNote ? 'readwrite' : 'readonly');
+        const store = transaction.objectStore(table);
+        if (insertLegacyNote) store.put({ wordId, text: '', examples: [], updatedAt: 1 });
+        const count = store.count(wordId);
+        transaction.oncomplete = () => {
+          db.close();
+          resolve(count.result);
+        };
+        transaction.onabort = () => {
+          db.close();
+          reject(transaction.error);
+        };
+      };
+    });
+  }, { table, wordId, insertLegacyNote });
+}
+
+test('空白笔记保存无数据库引用，旧空白记录可从详情清理', async ({ page }) => {
+  await installFixtureDictRoutes(page, buildRealDictFixture());
+  await page.goto('');
+  await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
+  await page.goto('#/word/word%3Av1%3Aabandon');
+  const note = page.getByRole('region', { name: '我的笔记' });
+  await note.getByRole('button', { name: '添加笔记' }).click();
+  await note.getByLabel('笔记', { exact: true }).fill('  \n ');
+  await note.getByRole('button', { name: '保存笔记' }).click();
+  await expect(note.getByRole('button', { name: '添加笔记' })).toBeVisible();
+  const wordId = 'word:v1:abandon';
+  expect(await countIndexedDbRecords(page, 'wordNotes', wordId)).toBe(0);
+
+  expect(await countIndexedDbRecords(page, 'wordNotes', wordId, true)).toBe(1);
+  await page.reload();
+  await note.getByRole('button', { name: '清理空白笔记' }).click();
+  await page.getByRole('dialog', { name: '删除笔记' }).getByRole('button', { name: '删除', exact: true }).click();
+  await expect(note.getByText(/还没有笔记/)).toBeVisible();
+  expect(await countIndexedDbRecords(page, 'wordNotes', wordId)).toBe(0);
 });

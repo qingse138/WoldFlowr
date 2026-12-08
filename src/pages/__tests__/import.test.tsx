@@ -1,21 +1,37 @@
 // @vitest-environment jsdom
-import { cleanup, screen, within } from '@testing-library/react';
+import { act, cleanup, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bookImportPath } from '../../components/format';
 import { db } from '../../db/instance';
 import { saveCustomWord } from '../../services/dictionary';
-import { createWordbook, listWordbookWords } from '../../services/wordbooks';
+import { addWordbookWords, createWordbook, listWordbookWords } from '../../services/wordbooks';
 import { renderApp, resetDb, seedDictionary } from './helpers';
 import { dictionaryInitController } from './mock-dictionary-init';
 
 const importInterceptor = vi.hoisted(() => ({
   onImportInput: null as null | ((...args: unknown[]) => Promise<unknown>),
+  onSaveCustomWord: null as null | ((...args: unknown[]) => Promise<unknown>),
 }));
 
 vi.mock('../../services/dictionary-init', async () => {
   const mod = await import('./mock-dictionary-init');
   return mod.dictionaryInitMock;
+});
+
+vi.mock('../../services/dictionary', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../services/dictionary')>();
+  return {
+    ...actual,
+    saveCustomWord: (...args: Parameters<typeof actual.saveCustomWord>) => {
+      if (importInterceptor.onSaveCustomWord) {
+        return importInterceptor.onSaveCustomWord(...args) as ReturnType<
+          typeof actual.saveCustomWord
+        >;
+      }
+      return actual.saveCustomWord(...args);
+    },
+  };
 });
 
 vi.mock('../../services/word-import', async (importOriginal) => {
@@ -50,11 +66,13 @@ describe('多格式单词导入流程', () => {
     await resetDb();
     dictionaryInitController.reset();
     importInterceptor.onImportInput = null;
+    importInterceptor.onSaveCustomWord = null;
   });
 
   afterEach(() => {
     cleanup();
     importInterceptor.onImportInput = null;
+    importInterceptor.onSaveCustomWord = null;
   });
 
   it('支持手动单个、批量粘贴、TXT、CSV、JSON 五种导入方式并展示真实计数', async () => {
@@ -226,30 +244,198 @@ describe('多格式单词导入流程', () => {
     });
 
     // 2. Edit unmatched word "keepword"
-    const keepHeading = screen.getByText('keepword').closest('[class*="itemBox"]') as HTMLElement;
-    await user.click(within(keepHeading).getByRole('button', { name: '编辑释义' }));
-    await user.type(within(keepHeading).getByLabelText('中文释义'), '保留词释义');
-    await user.click(within(keepHeading).getByRole('button', { name: '保存释义' }));
+    const keepGroup = screen.getByRole('group', { name: '未匹配词条 keepword' });
+    await user.click(within(keepGroup).getByRole('button', { name: '编辑释义' }));
+    await user.type(await within(keepGroup).findByLabelText('中文释义'), '保留词释义');
+    await user.click(within(keepGroup).getByRole('button', { name: '保存释义' }));
 
     await vi.waitFor(async () => {
       const saved = await db.customWords.get('word:v1:keepword');
       expect(saved?.translation).toBe('保留词释义');
     });
 
-    // 3. Delete empty unmatched placeholder "delword" -> removed from book AND customWords cleaned
-    const delHeading = screen.getByText('delword').closest('[class*="itemBox"]') as HTMLElement;
-    await user.click(within(delHeading).getByRole('button', { name: '删除' }));
+    // 3. Delete unmatched "delword" and its unreferenced import placeholder.
+    const delGroup = screen.getByRole('group', { name: '未匹配词条 delword' });
+    await user.click(within(delGroup).getByRole('button', { name: '删除' }));
     const confirm = await screen.findByRole('dialog', { name: '删除未匹配词「delword」？' });
     await user.click(within(confirm).getByRole('button', { name: '删除' }));
 
     await vi.waitFor(async () => {
-      expect(await db.customWords.get('word:v1:delword')).toBeUndefined();
       const words = await listWordbookWords(book.id);
       const ids = words.items.map((item) => item.detail.wordId);
       expect(ids).toContain('word:v1:Abc');
       expect(ids).toContain('word:v1:keepword');
       expect(ids).not.toContain('word:v1:delword');
+      expect(await db.customWords.get('word:v1:delword')).toBeUndefined();
     });
+  });
+
+  it('P1-1：导入结果绑定原始目标单词本，结果页禁止切换目标本，路由切换时清理旧结果并丢弃过期异步响应', async () => {
+    const user = userEvent.setup();
+    const version = await seedDictionary([{ word: 'ABC', translation: 'n. 字母表' }]);
+    await saveCustomWord({ word: 'Abc', translation: '自定义缩写' });
+    dictionaryInitController.reset({
+      availability: { status: 'available', activeVersion: version },
+    });
+
+    const bookA = await createWordbook('词本甲');
+    const bookB = await createWordbook('词本乙');
+
+    renderApp(bookImportPath(bookA.id));
+
+    await user.click(await screen.findByRole('radio', { name: '批量粘贴' }));
+    await user.type(screen.getByLabelText('粘贴单词列表'), 'abc\nonlyinbooka');
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+
+    expect(await screen.findByText('导入结果')).toBeTruthy();
+
+    // Target wordbook switcher MUST be locked/disabled while import result is displayed
+    const lockedSwitcher = screen.getByRole('button', {
+      name: /本次导入目标单词本：词本甲/,
+    }) as HTMLButtonElement;
+    expect(lockedSwitcher.disabled).toBe(true);
+
+    // Resolve ambiguous "abc" -> writes strictly to bookA, never bookB
+    const ambGroup = screen.getByRole('radiogroup', { name: '选择 abc 的词条' });
+    await user.click(await within(ambGroup).findByRole('radio', { name: /ABC/ }));
+    await user.click(screen.getByRole('button', { name: '加入所选（1）' }));
+    await vi.waitFor(() => {
+      expect(screen.queryByText(/待选择的大小写歧义/)).toBeNull();
+    });
+    expect((await listWordbookWords(bookA.id)).total).toBe(2);
+    expect((await listWordbookWords(bookB.id)).total).toBe(0);
+
+    // Delete unmatched "onlyinbooka" -> removes strictly from bookA
+    const unmatchedGroup = screen.getByRole('group', { name: '未匹配词条 onlyinbooka' });
+    await user.click(within(unmatchedGroup).getByRole('button', { name: '删除' }));
+    const confirm = await screen.findByRole('dialog', { name: '删除未匹配词「onlyinbooka」？' });
+    expect(within(confirm).getByText(/将从「词本甲」移出该词/)).toBeTruthy();
+    await user.click(within(confirm).getByRole('button', { name: '删除' }));
+
+    await vi.waitFor(async () => {
+      const wordsA = await listWordbookWords(bookA.id);
+      expect(wordsA.items.map((w) => w.detail.wordId)).toEqual(['word:v1:ABC']);
+      expect((await listWordbookWords(bookB.id)).total).toBe(0);
+    });
+
+    // Click "继续导入" -> switcher unlocks, switch to bookB, and verify stale async response on bookA cannot pollute bookB
+    await user.click(screen.getByRole('button', { name: '继续导入' }));
+    const unlockedSwitcher = screen.getByRole('button', {
+      name: '选择目标单词本，当前为 词本甲',
+    }) as HTMLButtonElement;
+    expect(unlockedSwitcher.disabled).toBe(false);
+
+    let resolveSlowImport!: (value: unknown) => void;
+    importInterceptor.onImportInput = () =>
+      new Promise((resolve) => {
+        resolveSlowImport = resolve;
+      });
+
+    await user.click(screen.getByRole('radio', { name: '单个' }));
+    await user.type(screen.getByLabelText('单词'), 'slowword');
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    // Switcher is disabled during in-flight import
+    expect(
+      (screen.getByRole('button', { name: '选择目标单词本，当前为 词本甲' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Navigate away via main navigation -> Wordbooks -> bookB -> Import while slow import is still pending
+    const mainNav = screen.getByRole('navigation', { name: '主导航' });
+    await user.click(within(mainNav).getByRole('link', { name: '单词本' }));
+    await user.click(await screen.findByRole('button', { name: /^词本乙/ }));
+    await user.click(await screen.findByRole('button', { name: '导入单词' }));
+    expect(
+      await screen.findByRole('button', { name: '选择目标单词本，当前为 词本乙' }),
+    ).toBeTruthy();
+
+    // Resolve stale bookA import now -> must NOT render result on bookB's import page
+    await act(async () => {
+      resolveSlowImport({
+        counts: { total: 1, added: 1, matched: 0, unmatched: 1, duplicate: 0, ambiguous: 0 },
+        items: [{ input: 'slowword', wordId: 'word:v1:slowword', status: 'unmatched' }],
+      });
+    });
+    expect(screen.queryByText('导入结果')).toBeNull();
+    expect(screen.getByRole('button', { name: '开始导入' })).toBeTruthy();
+  });
+
+  it('P2-1 & P3-2：未匹配词展示既有个人释义、编辑与删除同步互斥，且跨标签页并发保存的释义在移出成员时绝不丢失', async () => {
+    const user = userEvent.setup();
+    await saveCustomWord({
+      word: 'precustom',
+      translation: '用户既有个人释义',
+    });
+    const otherBook = await createWordbook('其他单词本');
+    const sharedCustom = await saveCustomWord({
+      word: 'sharedterm',
+      translation: '',
+    });
+    await addWordbookWords(otherBook.id, [sharedCustom.id]);
+
+    const targetBook = await createWordbook('当前导入本');
+    renderApp(bookImportPath(targetBook.id));
+
+    await user.click(await screen.findByRole('radio', { name: '批量粘贴' }));
+    await user.type(screen.getByLabelText('粘贴单词列表'), 'precustom\nsharedterm\ncrosstabword');
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+
+    // Pre-existing custom word shows its saved translation & badge
+    const preGroup = await screen.findByRole('group', { name: '未匹配词条 precustom' });
+    await vi.waitFor(() => {
+      expect(within(preGroup).getByText('已有自定义释义')).toBeTruthy();
+      expect(within(preGroup).getByText('用户既有个人释义')).toBeTruthy();
+    });
+
+    // Synchronous mutex: while saving an inline edit, Delete / Edit / Continue buttons are disabled
+    let resolveSave!: (value: unknown) => void;
+    importInterceptor.onSaveCustomWord = () =>
+      new Promise((resolve) => {
+        resolveSave = resolve;
+      });
+
+    const raceGroup = screen.getByRole('group', { name: '未匹配词条 crosstabword' });
+    await user.click(within(raceGroup).getByRole('button', { name: '编辑释义' }));
+    await user.type(await within(raceGroup).findByLabelText('中文释义'), '行内编辑中');
+    await user.click(within(raceGroup).getByRole('button', { name: '保存释义' }));
+
+    expect(
+      (within(raceGroup).getByRole('button', { name: '删除' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: '继续导入' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    importInterceptor.onSaveCustomWord = null;
+    await act(async () => {
+      const actualSaved = await saveCustomWord({
+        word: 'crosstabword',
+        translation: '行内编辑完成',
+      });
+      resolveSave(actualSaved);
+    });
+    expect(await within(raceGroup).findByText('已补充释义')).toBeTruthy();
+
+    // Simulate another tab saving a brand-new translation right before user confirms deletion on ImportPage
+    await user.click(within(raceGroup).getByRole('button', { name: '删除' }));
+    const dialog = await screen.findByRole('dialog', { name: '删除未匹配词「crosstabword」？' });
+    await saveCustomWord({
+      word: 'crosstabword',
+      translation: '跨标签页并发写入的重要释义',
+    });
+    await user.click(within(dialog).getByRole('button', { name: '删除' }));
+
+    await vi.waitFor(() => {
+      expect(screen.queryByRole('group', { name: '未匹配词条 crosstabword' })).toBeNull();
+    });
+
+    // Member removed from targetBook, counts updated, cross-tab custom translation & otherBook member 100% preserved
+    const remainingTarget = await listWordbookWords(targetBook.id);
+    expect(remainingTarget.items.map((i) => i.detail.wordId)).not.toContain('word:v1:crosstabword');
+    expect((await db.customWords.get('word:v1:crosstabword'))?.translation).toBe(
+      '跨标签页并发写入的重要释义',
+    );
+    expect((await listWordbookWords(otherBook.id)).total).toBe(1);
   });
 
   it('导入进行中防重复提交：连续点击只触发一次业务导入', async () => {
@@ -279,5 +465,81 @@ describe('多格式单词导入流程', () => {
       items: [{ input: 'hello', wordId: 'word:v1:hello', status: 'unmatched' }],
     });
     expect(await screen.findByText('导入结果')).toBeTruthy();
+  });
+
+  it('并发编辑保留其他页面已保存的释义和当前行内草稿', async () => {
+    const user = userEvent.setup();
+    const book = await createWordbook('并发编辑本');
+    renderApp(bookImportPath(book.id));
+    await user.type(await screen.findByLabelText('单词'), 'sharedword');
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    const group = await screen.findByRole('group', { name: '未匹配词条 sharedword' });
+    await user.click(within(group).getByRole('button', { name: '编辑释义' }));
+    const definition = (await within(group).findByLabelText('英文释义（选填）')) as HTMLTextAreaElement;
+    await user.type(definition, 'A local draft');
+
+    const current = await saveCustomWord({ word: 'sharedword', translation: '另一个页面保存的释义' });
+    await user.click(within(group).getByRole('button', { name: '保存释义' }));
+    expect(await within(group).findByText(/释义已在其他页面变更/)).toBeTruthy();
+    expect(definition.value).toBe('A local draft');
+    expect(await db.customWords.get(current.id)).toEqual(current);
+  });
+
+  it('占位清理事务失败后保留结果和成员，可从确认窗重试', async () => {
+    const user = userEvent.setup();
+    const book = await createWordbook('重试移出本');
+    renderApp(bookImportPath(book.id));
+    await user.type(await screen.findByLabelText('单词'), 'retryremove');
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    const row = await screen.findByRole('group', { name: '未匹配词条 retryremove' });
+    await user.click(within(row).getByRole('button', { name: '删除' }));
+    const dialog = await screen.findByRole('dialog', { name: '删除未匹配词「retryremove」？' });
+    const confirm = within(dialog).getByRole('button', { name: '删除' });
+    const deletePlaceholder = vi.spyOn(db.customWords, 'delete')
+      .mockRejectedValueOnce(new Error('占位清理失败'));
+
+    try {
+      await user.click(confirm);
+      expect(await screen.findByText('操作失败，请稍后重试')).toBeTruthy();
+      expect(screen.getByRole('group', { name: '未匹配词条 retryremove' })).toBeTruthy();
+      expect((await listWordbookWords(book.id)).total).toBe(1);
+    } finally {
+      deletePlaceholder.mockRestore();
+    }
+
+    await user.click(confirm);
+    await vi.waitFor(() => {
+      expect(screen.queryByRole('group', { name: '未匹配词条 retryremove' })).toBeNull();
+    });
+    expect((await listWordbookWords(book.id)).total).toBe(0);
+  });
+
+  it('词典更新移除歧义候选后可按原拼写导入，并保留重复项的真实计数', async () => {
+    const user = userEvent.setup();
+    const version = await seedDictionary([{ word: 'CONSTRUCTOR' }, { word: 'Constructor' }]);
+    dictionaryInitController.reset({
+      availability: { status: 'available', activeVersion: version },
+    });
+    const book = await createWordbook('候选更新本');
+    renderApp(bookImportPath(book.id));
+
+    await user.click(await screen.findByRole('radio', { name: '批量粘贴' }));
+    await user.type(screen.getByLabelText('粘贴单词列表'), 'constructor\nconstructor');
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    const group = await screen.findByRole('radiogroup', { name: '选择 constructor 的词条' });
+    expect((screen.getByRole('button', { name: '加入所选（0）' }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(within(group).getByRole('radio', { name: /CONSTRUCTOR/ }));
+
+    await seedDictionary([{ word: 'apple' }]);
+    await user.click(screen.getByRole('button', { name: '加入所选（1）' }));
+    expect(await screen.findByText('候选已变化，请重新选择')).toBeTruthy();
+    await user.click(within(group).getByRole('radio', { name: '按输入拼写导入' }));
+    await user.click(screen.getByRole('button', { name: '加入所选（1）' }));
+
+    expect(await screen.findByRole('group', { name: '未匹配词条 constructor' })).toBeTruthy();
+    expect(screen.queryByText(/待选择的大小写歧义/)).toBeNull();
+    const duplicateCount = screen.getByText('重复跳过').parentElement!;
+    expect(within(duplicateCount).getByText('1')).toBeTruthy();
+    expect((await listWordbookWords(book.id)).total).toBe(1);
   });
 });

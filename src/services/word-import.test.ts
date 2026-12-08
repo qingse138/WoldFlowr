@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WordFlowDatabase } from '../db/database';
 import { createWordId, normalizeWordForMatch } from '../lib/word-identity';
+import type { FsrsCardState, LearningSession } from '../types';
+import { createDictionaryService } from './dictionary';
 import {
   createWordImportService,
   parseWordImport,
@@ -147,12 +149,8 @@ describe('transactional word import', () => {
   let imports: ReturnType<typeof createWordImportService>;
   let bookId: string;
 
-  beforeEach(async () => {
-    db = new WordFlowDatabase('word-import-service-test');
-    imports = createWordImportService(db);
-    ({ id: bookId } = await createWordbookService(db).createWordbook('A'));
-    await db.dictionaryImports.put({ id: 'builtin', activeVersion: 'fixture', pending: null });
-    await db.dictionary.bulkAdd(['US', 'us', 'NASA'].map((word) => ({
+  function seedDictionaryWords(words: string[]) {
+    return db.dictionary.bulkAdd(words.map((word) => ({
       version: 'fixture',
       id: createWordId(word),
       normalizedWord: normalizeWordForMatch(word),
@@ -166,6 +164,14 @@ describe('transactional word import', () => {
       collins: 0,
       oxford: false,
     })));
+  }
+
+  beforeEach(async () => {
+    db = new WordFlowDatabase('word-import-service-test');
+    imports = createWordImportService(db);
+    ({ id: bookId } = await createWordbookService(db).createWordbook('A'));
+    await db.dictionaryImports.put({ id: 'builtin', activeVersion: 'fixture', pending: null });
+    await seedDictionaryWords(['US', 'us', 'NASA']);
   });
 
   afterEach(async () => {
@@ -248,6 +254,171 @@ describe('transactional word import', () => {
     expect(await db.customWords.count()).toBe(0);
     expect(await db.wordbookMembers.count()).toBe(0);
     await expect(imports.importWords(bookId, ['missing', 'NASA'])).resolves.toMatchObject({ counts: { added: 2 } });
+  });
+
+  it('cleans an unreferenced placeholder only when removing the specified membership', async () => {
+    const wordId = createWordId('typo');
+    const other = await createWordbookService(db).createWordbook('B');
+    await imports.importWords(bookId, ['typo']);
+
+    await expect(imports.removeUnmatchedImportWord('deleted-book', wordId)).rejects.toMatchObject({
+      code: 'wordbook-not-found',
+    });
+    await expect(imports.removeUnmatchedImportWord(other.id, wordId)).resolves.toEqual({
+      removed: false, placeholderDeleted: false,
+    });
+    expect(await db.wordbookMembers.get([bookId, wordId])).toBeDefined();
+    expect(await db.customWords.get(wordId)).toBeDefined();
+
+    await expect(imports.removeUnmatchedImportWord(bookId, wordId)).resolves.toEqual({
+      removed: true, placeholderDeleted: true,
+    });
+    expect(await db.wordbookMembers.count()).toBe(0);
+    await expect(createDictionaryService(db).lookupWord('typo')).resolves.toEqual({ kind: 'missing' });
+    await expect(imports.removeUnmatchedImportWord(bookId, wordId)).resolves.toEqual({
+      removed: false, placeholderDeleted: false,
+    });
+  });
+
+  it('preserves another book membership and its placeholder even when a built-in entry exists', async () => {
+    const wordId = createWordId('shared');
+    const other = await createWordbookService(db).createWordbook('B');
+    await imports.importWords(bookId, ['shared']);
+    await imports.importWords(other.id, ['shared']);
+    await seedDictionaryWords(['shared']);
+
+    await expect(imports.removeUnmatchedImportWord(bookId, wordId)).resolves.toEqual({
+      removed: true, placeholderDeleted: false,
+    });
+    expect(await db.wordbookMembers.get([bookId, wordId])).toBeUndefined();
+    expect(await db.wordbookMembers.get([other.id, wordId])).toBeDefined();
+    expect(await db.customWords.get(wordId)).toBeDefined();
+  });
+
+  it.each(['', 'user meaning'])('preserves an explicitly saved custom entry with translation %j', async (translation) => {
+    const wordId = createWordId('edited');
+    const dictionary = createDictionaryService(db);
+    await imports.importWords(bookId, ['edited']);
+    const userContent = await dictionary.saveCustomWord({ word: 'edited', translation });
+
+    await expect(imports.removeUnmatchedImportWord(bookId, wordId)).resolves.toEqual({
+      removed: true, placeholderDeleted: false,
+    });
+    expect(await db.wordbookMembers.count()).toBe(0);
+    expect(await db.customWords.get(wordId)).toEqual(userContent);
+  });
+
+  it('preserves an empty explicit save written by the initial phase 1A service', async () => {
+    const wordId = createWordId('legacy');
+    const legacy = {
+      id: wordId, word: 'legacy', normalizedWord: 'legacy', translation: '',
+      definition: undefined, phonetic: undefined, partOfSpeech: undefined,
+    };
+    await db.customWords.put(legacy);
+    await imports.importWords(bookId, ['legacy']);
+
+    await expect(imports.removeUnmatchedImportWord(bookId, wordId)).resolves.toEqual({
+      removed: true, placeholderDeleted: false,
+    });
+    expect(await db.customWords.get(wordId)).toStrictEqual(legacy);
+  });
+
+  const referencedWordId = createWordId('referenced');
+  const fsrs: FsrsCardState = {
+    state: 'review', dueAt: 0, lastReviewAt: null, stability: 0, difficulty: 0,
+    elapsedDays: 0, scheduledDays: 0, learningSteps: 0, reps: 0, lapses: 0,
+  };
+  const review = {
+    id: 'review', wordId: referencedWordId, sessionId: 'session', studyDate: '2026-12-08', reviewedAt: 15, rating: 'Good',
+  } as const;
+  const session = { id: 'session', studyDate: '2026-12-08', scope: 'wordbook', position: 0,
+    startedAt: 10, updatedAt: 20, activeDurationMs: 0 } as const;
+  const references = {
+    'legacy blank note': () => db.wordNotes.add({ wordId: referencedWordId, text: ' ', examples: [], updatedAt: 10 }),
+    'recall card': () => db.recallCards.add({
+      wordId: referencedWordId, fsrs, firstLearnedAt: 10, learningCount: 1, reviewCount: 0,
+    }),
+    'spelling card': () => db.spellingCards.add({
+      wordId: referencedWordId, fsrs, status: 'correct', consecutiveFirstTryWithoutHints: 1,
+    }),
+    'recall review': () => db.recallReviews.add({ ...review, task: 'review' }),
+    'spelling review': () => db.spellingReviews.add(review),
+    'active recall session': () => db.learningSessions.add({
+      ...session, mode: 'recall', status: 'active', completedAt: null, wordbookId: bookId,
+      queue: [{ wordId: referencedWordId, task: 'new' }],
+    }),
+    'completed spelling session': () => {
+      const completedSession: LearningSession = {
+        ...session, mode: 'spelling', status: 'completed', completedAt: 20, wordbookId: bookId,
+        spellingMode: 'dictation', queue: [referencedWordId],
+      };
+      return db.learningSessions.add(completedSession);
+    },
+  };
+
+  it.each(Object.entries(references))('retains a placeholder referenced by a %s', async (_name, writeReference) => {
+    await imports.importWords(bookId, ['referenced']);
+    await seedDictionaryWords(['referenced']);
+    await writeReference();
+
+    await expect(imports.removeUnmatchedImportWord(bookId, referencedWordId)).resolves.toEqual({
+      removed: true, placeholderDeleted: false,
+    });
+    expect(await db.wordbookMembers.count()).toBe(0);
+    expect(await db.customWords.get(referencedWordId)).toBeDefined();
+  });
+
+  it('rolls back membership removal if cleanup fails and safely retries', async () => {
+    const wordId = createWordId('retry');
+    await imports.importWords(bookId, ['retry']);
+    vi.spyOn(db.customWords, 'delete').mockRejectedValueOnce(new Error('cannot delete placeholder'));
+
+    await expect(imports.removeUnmatchedImportWord(bookId, wordId)).rejects.toThrow('cannot delete placeholder');
+    expect(await db.wordbookMembers.get([bookId, wordId])).toBeDefined();
+    expect(await db.customWords.get(wordId)).toBeDefined();
+    await expect(imports.removeUnmatchedImportWord(bookId, wordId)).resolves.toEqual({
+      removed: true, placeholderDeleted: true,
+    });
+  });
+
+  it('preserves a custom edit saved concurrently through another database connection', async () => {
+    const wordId = createWordId('concurrent');
+    const other = new WordFlowDatabase(db.name);
+    try {
+      await imports.importWords(bookId, ['concurrent']);
+      await other.open();
+
+      const [saved, removed] = await Promise.all([
+        createDictionaryService(other).saveCustomWord({ word: 'concurrent', translation: 'added in another tab' }),
+        imports.removeUnmatchedImportWord(bookId, wordId),
+      ]);
+      expect(removed.removed).toBe(true);
+      expect(await db.customWords.get(wordId)).toEqual(saved);
+      expect(await db.wordbookMembers.count()).toBe(0);
+    } finally {
+      other.close();
+    }
+  });
+
+  it('serializes cleanup with a concurrent addition to another book', async () => {
+    const wordId = createWordId('shared-later');
+    const other = new WordFlowDatabase(db.name);
+    try {
+      await imports.importWords(bookId, ['shared-later']);
+      const wordbooks = createWordbookService(other);
+      const { id } = await wordbooks.createWordbook('B');
+
+      const [removed, added] = await Promise.allSettled([
+        imports.removeUnmatchedImportWord(bookId, wordId),
+        wordbooks.addWordbookWords(id, [wordId]),
+      ]);
+      const otherMemberExists = added.status === 'fulfilled';
+      expect(removed).toEqual({ status: 'fulfilled', value: { removed: true, placeholderDeleted: !otherMemberExists } });
+      expect(Boolean(await db.customWords.get(wordId))).toBe(otherMemberExists);
+      expect(Boolean(await db.wordbookMembers.get([id, wordId]))).toBe(otherMemberExists);
+    } finally {
+      other.close();
+    }
   });
 
   it('commits only the selected CSV word column and makes no writes when column choice is required', async () => {

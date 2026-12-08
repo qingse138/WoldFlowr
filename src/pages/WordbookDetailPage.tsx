@@ -24,6 +24,7 @@ import { TextField } from '../components/TextField';
 import { useToast } from '../components/Toast';
 import { WordbookPicker } from '../components/WordbookPicker';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useWordbooks } from '../hooks/useWordbooks';
 import {
   copyWordbook,
@@ -55,7 +56,12 @@ function isUnmatchedItem(item: WordbookWordItem): boolean {
 
 export function WordbookDetailPage() {
   const { bookId } = useParams();
+  return <WordbookDetail key={bookId} bookId={bookId} />;
+}
+
+function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   const navigate = useNavigate();
+  const { view } = useDictionaryStatus();
   const { active, refresh, selectActive } = useWordbooks();
   const { showToast } = useToast();
 
@@ -68,6 +74,7 @@ export function WordbookDetailPage() {
   const [items, setItems] = useState<WordbookWordItem[]>([]);
   const [totalItems, setTotalItems] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebouncedValue(searchQuery, 250);
@@ -95,7 +102,17 @@ export function WordbookDetailPage() {
   const [batchBusy, setBatchBusy] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const moreSeqRef = useRef(0);
+  const loadingMoreLockRef = useRef<symbol | null>(null);
+  const refreshingRef = useRef(false);
+  const renamingRef = useRef(false);
+  const copyingBookRef = useRef(false);
+  const deletingBookRef = useRef(false);
+  const batchBusyRef = useRef(false);
   const aliveRef = useRef(true);
+  const activeVersionRef = useRef<string | null>(view.activeVersion);
+  activeVersionRef.current = view.activeVersion;
+  const loadedVersionRef = useRef<{ bookId: string; version: string | null } | null>(null);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -106,30 +123,35 @@ export function WordbookDetailPage() {
 
   const loadBookAndPage = useCallback(async (id: string) => {
     const seq = ++loadSeqRef.current;
+    moreSeqRef.current += 1;
+    loadingMoreLockRef.current = null;
+    setLoadingMore(false);
     setLoading(true);
     setNotFound(false);
     setError(null);
     try {
       const found = await getWordbook(id);
-      if (seq !== loadSeqRef.current) return;
+      if (!aliveRef.current || seq !== loadSeqRef.current) return;
       if (!found) {
         setBook(null);
         setNotFound(true);
         setLoading(false);
         return;
       }
+      const versionAtFetch = activeVersionRef.current;
       const [bookStats, firstPage] = await Promise.all([
         getWordbookStats(id),
         listWordbookWords(id, { offset: 0, limit: PAGE_SIZE }),
       ]);
-      if (seq !== loadSeqRef.current) return;
+      if (!aliveRef.current || seq !== loadSeqRef.current) return;
+      loadedVersionRef.current = { bookId: id, version: versionAtFetch };
       setBook(found);
       setStats(bookStats);
       setItems(firstPage.items);
       setTotalItems(firstPage.total);
       setLoading(false);
     } catch (err: unknown) {
-      if (seq !== loadSeqRef.current) return;
+      if (!aliveRef.current || seq !== loadSeqRef.current) return;
       if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
         setBook(null);
         setNotFound(true);
@@ -141,9 +163,6 @@ export function WordbookDetailPage() {
   }, []);
 
   useEffect(() => {
-    setSelectMode(false);
-    setSelectedIds(new Set());
-    setSearchQuery('');
     if (!bookId) {
       setNotFound(true);
       setLoading(false);
@@ -152,9 +171,89 @@ export function WordbookDetailPage() {
     void loadBookAndPage(bookId);
   }, [bookId, loadBookAndPage]);
 
+  // Refresh the loaded prefix before allowing another page to be appended.
+  useEffect(() => {
+    if (
+      !bookId ||
+      !book ||
+      book.id !== bookId ||
+      loading ||
+      loadingMore ||
+      loadingMoreLockRef.current !== null ||
+      batchBusy ||
+      deletingBook
+    ) {
+      setRefreshing(false);
+      return;
+    }
+    const last = loadedVersionRef.current;
+    if (!last || last.bookId !== bookId || last.version === view.activeVersion) {
+      setRefreshing(false);
+      return;
+    }
+
+    const seq = ++loadSeqRef.current;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    let active = true;
+    const targetBookId = bookId;
+    const targetVersion = view.activeVersion;
+    const desiredCount = Math.max(PAGE_SIZE, items.length);
+
+    const runSilentRefresh = async () => {
+      const reloaded: WordbookWordItem[] = [];
+      let total = 0;
+      let offset = 0;
+      while (offset < desiredCount) {
+        const batchLimit = Math.min(SEARCH_BATCH_SIZE, desiredCount - offset);
+        const page = await listWordbookWords(targetBookId, { offset, limit: batchLimit });
+        if (!active || seq !== loadSeqRef.current) {
+          return;
+        }
+        total = page.total;
+        reloaded.push(...page.items);
+        offset += page.items.length;
+        if (page.items.length === 0 || offset >= total) {
+          break;
+        }
+      }
+      if (!active || seq !== loadSeqRef.current) {
+        return;
+      }
+      loadedVersionRef.current = { bookId: targetBookId, version: targetVersion };
+      setItems(reloaded);
+      setTotalItems(total);
+    };
+
+    void runSilentRefresh()
+      .catch(() => {
+        // Keep the loaded page available if a background refresh fails.
+      })
+      .finally(() => {
+        if (active) {
+          refreshingRef.current = false;
+          setRefreshing(false);
+        }
+      });
+
+    return () => {
+      active = false;
+      refreshingRef.current = false;
+    };
+  }, [
+    bookId,
+    book,
+    view.activeVersion,
+    loading,
+    loadingMore,
+    batchBusy,
+    deletingBook,
+    items.length,
+  ]);
+
   useEffect(() => {
     const seq = ++searchSeqRef.current;
-    if (!bookId || !trimmedSearch || !book) {
+    if (!bookId || !trimmedSearch || !book || loading) {
       setSearchLoading(false);
       setSearchMatches([]);
       setSearchMatchTotal(0);
@@ -173,7 +272,7 @@ export function WordbookDetailPage() {
           offset,
           limit: SEARCH_BATCH_SIZE,
         });
-        if (seq !== searchSeqRef.current) return;
+        if (!aliveRef.current || seq !== searchSeqRef.current) return;
         total = page.total;
         for (const item of page.items) {
           const wordMatch = item.detail.word.toLowerCase().includes(qLower);
@@ -186,33 +285,77 @@ export function WordbookDetailPage() {
         if (page.items.length === 0) break;
       } while (offset < total);
 
-      if (seq !== searchSeqRef.current) return;
+      if (!aliveRef.current || seq !== searchSeqRef.current) return;
       setSearchMatchTotal(matched.length);
       setSearchMatches(matched.slice(0, MAX_SEARCH_DISPLAY));
       setSearchLoading(false);
     };
 
     void runSearch().catch((err: unknown) => {
-      if (seq !== searchSeqRef.current) return;
+      if (!aliveRef.current || seq !== searchSeqRef.current) return;
       setError(describeError(err));
       setSearchLoading(false);
     });
-  }, [bookId, book, trimmedSearch, items]);
+  }, [bookId, book, loading, trimmedSearch, view.activeVersion]);
 
   const handleLoadMore = async () => {
-    if (!bookId || loadingMore || items.length >= totalItems) return;
+    if (
+      !bookId ||
+      !book ||
+      book.id !== bookId ||
+      loadingMore ||
+      refreshingRef.current ||
+      loadingMoreLockRef.current !== null ||
+      items.length >= totalItems
+    ) {
+      return;
+    }
+
+    const targetBookId = bookId;
+    const expectedLoadSeq = loadSeqRef.current;
+    const moreSeq = ++moreSeqRef.current;
+    const token = Symbol('load-more');
+    loadingMoreLockRef.current = token;
     setLoadingMore(true);
+    const offset = items.length;
+
     try {
-      const next = await listWordbookWords(bookId, {
-        offset: items.length,
+      const next = await listWordbookWords(targetBookId, {
+        offset,
         limit: PAGE_SIZE,
       });
-      setItems((prev) => [...prev, ...next.items]);
+      if (
+        !aliveRef.current ||
+        loadSeqRef.current !== expectedLoadSeq ||
+        moreSeqRef.current !== moreSeq
+      ) {
+        return;
+      }
+      setItems((prev) => {
+        const seen = new Set(prev.map((entry) => entry.detail.wordId));
+        const uniqueNext = next.items.filter((entry) => !seen.has(entry.detail.wordId));
+        return [...prev, ...uniqueNext];
+      });
       setTotalItems(next.total);
     } catch (err: unknown) {
-      showToast(describeError(err));
+      if (
+        aliveRef.current &&
+        loadSeqRef.current === expectedLoadSeq &&
+        moreSeqRef.current === moreSeq
+      ) {
+        showToast(describeError(err));
+      }
     } finally {
-      setLoadingMore(false);
+      if (loadingMoreLockRef.current === token) {
+        loadingMoreLockRef.current = null;
+      }
+      if (
+        aliveRef.current &&
+        loadSeqRef.current === expectedLoadSeq &&
+        moreSeqRef.current === moreSeq
+      ) {
+        setLoadingMore(false);
+      }
     }
   };
 
@@ -229,57 +372,80 @@ export function WordbookDetailPage() {
 
   const handleRenameSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!book || renaming) return;
+    if (!book || renaming || renamingRef.current) return;
     const trimmed = renameValue.trim();
     if (!trimmed) {
       setRenameError('请输入单词本名称');
       return;
     }
+    renamingRef.current = true;
     setRenaming(true);
     setRenameError(null);
+    const targetBookId = book.id;
     try {
-      const updated = await renameWordbook(book.id, trimmed);
-      setBook(updated);
+      const updated = await renameWordbook(targetBookId, trimmed);
       await refresh();
+      if (!aliveRef.current) return;
+      setBook(updated);
       setRenameOpen(false);
       showToast('已重命名单词本');
     } catch (err: unknown) {
-      setRenameError(describeError(err));
+      if (aliveRef.current) {
+        setRenameError(describeError(err));
+      }
     } finally {
-      setRenaming(false);
+      renamingRef.current = false;
+      if (aliveRef.current) {
+        setRenaming(false);
+      }
     }
   };
 
   const handleCopyBook = async () => {
-    if (!book || copyingBook) return;
+    if (!book || copyingBook || copyingBookRef.current) return;
+    copyingBookRef.current = true;
     setCopyingBook(true);
     setMenuOpen(false);
     try {
       const copied = await copyWordbook(book.id);
       await refresh();
-      showToast(`已复制为「${copied.name}」`);
+      if (aliveRef.current) {
+        showToast(`已复制为「${copied.name}」`);
+      }
     } catch (err: unknown) {
-      showToast(describeError(err));
+      if (aliveRef.current) {
+        showToast(describeError(err));
+      }
     } finally {
-      setCopyingBook(false);
+      copyingBookRef.current = false;
+      if (aliveRef.current) {
+        setCopyingBook(false);
+      }
     }
   };
 
   const handleDeleteBook = async () => {
-    if (!book || deletingBook) return;
+    if (!book || deletingBook || deletingBookRef.current) return;
+    deletingBookRef.current = true;
     setDeletingBook(true);
+    const targetBookName = book.name;
     try {
       await deleteWordbook(book.id);
       await refresh();
       if (!aliveRef.current) return;
       setDeleteBookOpen(false);
-      showToast(`已删除「${book.name}」`);
+      showToast(`已删除「${targetBookName}」`);
       void navigate('/books', { replace: true });
     } catch (err: unknown) {
-      showToast(describeError(err));
-      setDeleteBookOpen(false);
+      if (aliveRef.current) {
+        showToast(describeError(err));
+        setDeleteBookOpen(false);
+      }
     } finally {
-      setDeletingBook(false);
+      deletingBookRef.current = false;
+      if (aliveRef.current) {
+        setDeletingBook(false);
+      }
     }
   };
 
@@ -315,7 +481,7 @@ export function WordbookDetailPage() {
   };
 
   const handleTransferTargetPicked = async (destination: Wordbook) => {
-    if (!book || selectedIds.size === 0) return;
+    if (!book || selectedIds.size === 0 || batchBusy || batchBusyRef.current) return;
 
     if (transferMode === 'move') {
       setPendingMoveTarget(destination);
@@ -323,60 +489,103 @@ export function WordbookDetailPage() {
     }
 
     if (transferMode === 'copy') {
+      batchBusyRef.current = true;
       setBatchBusy(true);
+      const sourceBookId = book.id;
       try {
-        const res = await copyWordbookWords(book.id, destination.id, [...selectedIds]);
-        showToast(
-          res.alreadyInDestination > 0
-            ? `已复制 ${res.added} 个，${res.alreadyInDestination} 个已存在`
-            : `已复制 ${res.added} 个单词到「${destination.name}」`,
-        );
-        exitSelectMode();
-        await Promise.all([loadBookAndPage(book.id), refresh()]);
+        const res = await copyWordbookWords(sourceBookId, destination.id, [...selectedIds]);
+        if (aliveRef.current) {
+          showToast(
+            res.alreadyInDestination > 0
+              ? `已复制 ${res.added} 个，${res.alreadyInDestination} 个已存在`
+              : `已复制 ${res.added} 个单词到「${destination.name}」`,
+          );
+        }
+        if (aliveRef.current) {
+          exitSelectMode();
+          await Promise.all([loadBookAndPage(sourceBookId), refresh()]);
+        } else {
+          await refresh();
+        }
       } catch (err: unknown) {
-        showToast(describeError(err));
+        if (aliveRef.current) {
+          showToast(describeError(err));
+        }
       } finally {
-        setBatchBusy(false);
+        batchBusyRef.current = false;
+        if (aliveRef.current) {
+          setBatchBusy(false);
+        }
       }
     }
   };
 
   const handleConfirmMove = async () => {
-    if (!book || !pendingMoveTarget || selectedIds.size === 0 || batchBusy) return;
+    if (!book || !pendingMoveTarget || selectedIds.size === 0 || batchBusy || batchBusyRef.current) {
+      return;
+    }
+    batchBusyRef.current = true;
     setBatchBusy(true);
+    const sourceBookId = book.id;
+    const destBook = pendingMoveTarget;
     try {
-      const res = await moveWordbookWords(book.id, pendingMoveTarget.id, [...selectedIds]);
-      const parts = [`已移动 ${res.added} 个到「${pendingMoveTarget.name}」`];
+      const res = await moveWordbookWords(sourceBookId, destBook.id, [...selectedIds]);
+      const parts = [`已移动 ${res.added} 个到「${destBook.name}」`];
       if (res.alreadyInDestination > 0) {
         parts.push(`${res.alreadyInDestination} 个目标本已存在`);
       }
       parts.push(`已从本单词本移出 ${res.removed} 个`);
-      showToast(parts.join('，'));
-      setPendingMoveTarget(null);
-      exitSelectMode();
-      await Promise.all([loadBookAndPage(book.id), refresh()]);
+      if (aliveRef.current) {
+        showToast(parts.join('，'));
+      }
+      if (aliveRef.current) {
+        setPendingMoveTarget(null);
+        exitSelectMode();
+        await Promise.all([loadBookAndPage(sourceBookId), refresh()]);
+      } else {
+        await refresh();
+      }
     } catch (err: unknown) {
-      showToast(describeError(err));
-      setPendingMoveTarget(null);
+      if (aliveRef.current) {
+        showToast(describeError(err));
+        setPendingMoveTarget(null);
+      }
     } finally {
-      setBatchBusy(false);
+      batchBusyRef.current = false;
+      if (aliveRef.current) {
+        setBatchBusy(false);
+      }
     }
   };
 
   const handleConfirmRemove = async () => {
-    if (!book || selectedIds.size === 0 || batchBusy) return;
+    if (!book || selectedIds.size === 0 || batchBusy || batchBusyRef.current) return;
+    batchBusyRef.current = true;
     setBatchBusy(true);
+    const sourceBookId = book.id;
+    const sourceBookName = book.name;
     try {
-      const res = await removeWordbookWords(book.id, [...selectedIds]);
-      setRemoveConfirmOpen(false);
-      showToast(`已从「${book.name}」移出 ${res.removed} 个单词`);
-      exitSelectMode();
-      await Promise.all([loadBookAndPage(book.id), refresh()]);
+      const res = await removeWordbookWords(sourceBookId, [...selectedIds]);
+      if (aliveRef.current) {
+        showToast(`已从「${sourceBookName}」移出 ${res.removed} 个单词`);
+      }
+      if (aliveRef.current) {
+        setRemoveConfirmOpen(false);
+        exitSelectMode();
+        await Promise.all([loadBookAndPage(sourceBookId), refresh()]);
+      } else {
+        await refresh();
+      }
     } catch (err: unknown) {
-      showToast(describeError(err));
-      setRemoveConfirmOpen(false);
+      if (aliveRef.current) {
+        showToast(describeError(err));
+        setRemoveConfirmOpen(false);
+      }
     } finally {
-      setBatchBusy(false);
+      batchBusyRef.current = false;
+      if (aliveRef.current) {
+        setBatchBusy(false);
+      }
     }
   };
 
@@ -585,7 +794,7 @@ export function WordbookDetailPage() {
           <div className={styles.loadMoreWrap}>
             <Button
               variant="secondary"
-              busy={loadingMore}
+              busy={loadingMore || refreshing}
               onClick={() => void handleLoadMore()}
             >
               加载更多（已显示 {formatCount(items.length)} / {formatCount(totalItems)}）

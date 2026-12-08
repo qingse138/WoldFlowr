@@ -183,4 +183,87 @@ describe('查词页面：精确、前缀、模糊、竞态与歧义', () => {
     expect(await screen.findByRole('heading', { name: '新建自定义词条' })).toBeTruthy();
     expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('zzqxw');
   });
+
+  it('P2-2：词典初始化期间进入查词页，词典激活及版本升级后自动重查且旧版本慢结果不覆盖新版本', async () => {
+    const user = userEvent.setup();
+    dictionaryInitController.reset({
+      availability: { status: 'unavailable', activeVersion: null },
+    });
+
+    renderApp('/search');
+    const input = await screen.findByLabelText('查词输入框');
+    await user.type(input, 'abandon');
+
+    expect(
+      await screen.findByText('离线词典尚未就绪，目前只能搜索自定义词条。'),
+    ).toBeTruthy();
+    expect(await screen.findByText('词典中没有找到 “abandon”')).toBeTruthy();
+
+    // Activate v1 while user stays on /search without touching input
+    const v1 = await seedDictionary([
+      { word: 'abandon', translation: 'vt. 第一版释义' },
+      { word: 'abandoned', translation: 'adj. 第一版前缀词' },
+    ]);
+
+    let resolveV1Prefix!: (hits: WordSearchHit[]) => void;
+    let interceptCount = 0;
+    prefixInterceptor.override = (prefix: string) => {
+      interceptCount += 1;
+      if (interceptCount === 1 && prefix === 'abandon') {
+        return new Promise<WordSearchHit[]>((resolve) => {
+          resolveV1Prefix = resolve;
+        });
+      }
+      return Promise.resolve([
+        {
+          wordId: 'word:v1:abandoned',
+          word: 'abandoned',
+          translation: 'adj. 第二版最新前缀词',
+          phonetic: '',
+          isCustom: false,
+        },
+      ]);
+    };
+
+    act(() => {
+      dictionaryInitController.emitAvailability({
+        status: 'available',
+        activeVersion: v1,
+      });
+    });
+
+    await vi.waitFor(() => expect(resolveV1Prefix).toBeTypeOf('function'));
+
+    // Before v1 prefix finishes, upgrade to v2
+    const v2 = await seedDictionary([
+      { word: 'abandon', translation: 'vt. 第二版最新释义' },
+      { word: 'abandoned', translation: 'adj. 第二版最新前缀词' },
+    ]);
+    act(() => {
+      dictionaryInitController.emitAvailability({
+        status: 'available',
+        activeVersion: v2,
+      });
+    });
+
+    expect(await screen.findByText('vt. 第二版最新释义')).toBeTruthy();
+    expect(await screen.findByText('adj. 第二版最新前缀词')).toBeTruthy();
+    expect(screen.queryByText('离线词典尚未就绪，目前只能搜索自定义词条。')).toBeNull();
+
+    // Resolve stale v1 prefix response late -> must be discarded
+    await act(async () => {
+      resolveV1Prefix([
+        {
+          wordId: 'word:v1:abandoned',
+          word: 'abandoned',
+          translation: 'adj. 过期的第一版前缀词',
+          phonetic: '',
+          isCustom: false,
+        },
+      ]);
+    });
+
+    expect(screen.getByText('adj. 第二版最新前缀词')).toBeTruthy();
+    expect(screen.queryByText('adj. 过期的第一版前缀词')).toBeNull();
+  });
 });

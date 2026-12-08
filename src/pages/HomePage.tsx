@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -36,6 +36,7 @@ export function HomePage() {
   const [newName, setNewName] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
 
   const activeId = active?.id ?? null;
 
@@ -74,9 +75,10 @@ export function HomePage() {
       setCreateError('请输入单词本名称');
       return;
     }
-    if (creating) {
+    if (creating || creatingRef.current) {
       return;
     }
+    creatingRef.current = true;
     setCreating(true);
     setCreateError(null);
     try {
@@ -88,6 +90,7 @@ export function HomePage() {
     } catch (err: unknown) {
       setCreateError(describeError(err));
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   };

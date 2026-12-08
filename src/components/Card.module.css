@@ -9,7 +9,7 @@
 .hero {
   border-radius: var(--radius-hero);
   background: var(--gradient);
-  color: var(--on-primary);
+  color: var(--on-gradient);
   border: none;
   padding: var(--space-5);
 }

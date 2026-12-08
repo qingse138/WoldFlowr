@@ -98,6 +98,7 @@ export function SearchPage() {
   const [retryNonce, setRetryNonce] = useState(0);
 
   const seqRef = useRef(0);
+  const addingLockRef = useRef(false);
 
   useEffect(() => {
     const seq = ++seqRef.current;
@@ -187,7 +188,7 @@ export function SearchPage() {
         setResultsFor(trimmedQuery);
       }
     });
-  }, [trimmedQuery, retryNonce]);
+  }, [trimmedQuery, retryNonce, view.activeVersion]);
 
   const handleOpenWord = useCallback(
     (wordId: WordId) => {
@@ -198,9 +199,10 @@ export function SearchPage() {
 
   const handleQuickAdd = useCallback(
     async (wordId: WordId) => {
-      if (!active || addingId) {
+      if (!active || addingId || addingLockRef.current) {
         return;
       }
+      addingLockRef.current = true;
       setAddingId(wordId);
       try {
         const result = await addWordbookWords(active.id, [wordId]);
@@ -212,6 +214,7 @@ export function SearchPage() {
       } catch (err: unknown) {
         showToast(describeError(err));
       } finally {
+        addingLockRef.current = false;
         setAddingId(null);
       }
     },

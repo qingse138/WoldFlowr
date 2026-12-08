@@ -3,7 +3,10 @@ import { db } from '../db/instance';
 import { parseCsv } from '../lib/csv';
 import { createWordId, getWordSpelling, matchWordId, normalizeWordForMatch } from '../lib/word-identity';
 import type { WordbookId, WordId } from '../types';
-import { prepareWordCandidates, readExactContentIds, readWordCandidates, wordContentTables, wordIdentityTables } from './dictionary-data';
+import {
+  hasCustomWordReferences, isImportPlaceholder, prepareWordCandidates, readExactContentIds,
+  readWordCandidates, wordContentTables, wordIdentityTables, wordReferenceTables,
+} from './dictionary-data';
 import { appendWordbookMembers, requireWordbook } from './wordbook-data';
 
 export type WordImportFormat = 'manual' | 'paste' | 'txt' | 'csv' | 'json';
@@ -378,7 +381,28 @@ export function createWordImportService(database: WordFlowDatabase) {
     return importWords(wordbookId, await parseWordImportFile(file, options), options);
   }
 
-  return { importWords, importWordInput, importWordFile };
+  async function removeUnmatchedImportWord(wordbookId: WordbookId, wordId: WordId): Promise<{
+    removed: boolean;
+    placeholderDeleted: boolean;
+  }> {
+    const { wordbooks, wordbookMembers, customWords } = database;
+    return database.transaction('rw', [wordbooks, customWords, ...wordReferenceTables(database)], async () => {
+      await requireWordbook(database, wordbookId);
+      const memberKey: [WordbookId, WordId] = [wordbookId, wordId];
+      if (!await wordbookMembers.get(memberKey)) return { removed: false, placeholderDeleted: false };
+
+      await wordbookMembers.delete(memberKey);
+      const custom = await customWords.get(wordId);
+      if (!custom || !isImportPlaceholder(custom) || await hasCustomWordReferences(database, wordId)) {
+        return { removed: true, placeholderDeleted: false };
+      }
+
+      await customWords.delete(wordId);
+      return { removed: true, placeholderDeleted: true };
+    });
+  }
+
+  return { importWords, importWordInput, importWordFile, removeUnmatchedImportWord };
 }
 
-export const { importWords, importWordInput, importWordFile } = createWordImportService(db);
+export const { importWords, importWordInput, importWordFile, removeUnmatchedImportWord } = createWordImportService(db);

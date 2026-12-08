@@ -36,7 +36,8 @@ export async function seedDictionary(
     oxford: item.oxford ?? false,
   }));
 
-  await stageDictionaryVersion(db, undefined, targetVersion, [
+  const beforeFetch = await db.dictionaryImports.get('builtin');
+  await stageDictionaryVersion(db, beforeFetch, targetVersion, [
     { id: 'shard-1', entryCount: entries.length },
   ]);
   await commitDictionaryShard(db, targetVersion, 'shard-1', entries);

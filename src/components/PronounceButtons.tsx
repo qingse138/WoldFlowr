@@ -15,7 +15,13 @@ export function PronounceButtons({
   word: string;
   preferredAccent: Accent;
 }) {
-  const { speakingAccent, error, speak } = useSpeech();
+  const { supported, speakingAccent, error, getLocalVoices, speak } = useSpeech();
+  const unavailableAccents = ACCENTS.filter(({ accent }) => getLocalVoices(accent).length === 0);
+  const unavailable = !supported
+    ? '当前浏览器不支持语音朗读。'
+    : unavailableAccents.length > 0
+      ? `未找到本地${unavailableAccents.map(({ short }) => `${short}音`).join('、')}语音。`
+      : null;
 
   return (
     <div className={styles.wrap}>
@@ -29,6 +35,7 @@ export function PronounceButtons({
               type="button"
               aria-label={`${label} ${word}`}
               aria-pressed={isSpeaking}
+              disabled={!supported}
               className={[
                 styles.pill,
                 isPreferred ? styles.preferred : '',
@@ -46,7 +53,7 @@ export function PronounceButtons({
           );
         })}
       </div>
-      {error && <InlineMessage tone="warning">{error}</InlineMessage>}
+      {(error ?? unavailable) && <InlineMessage tone="warning">{error ?? unavailable}</InlineMessage>}
     </div>
   );
 }

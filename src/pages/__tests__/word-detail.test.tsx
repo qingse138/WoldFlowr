@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, screen, within } from '@testing-library/react';
+import { act, cleanup, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { wordPath } from '../../components/format';
-import { getWordDetails, saveCustomWord } from '../../services/dictionary';
+import { customEditPath, wordPath } from '../../components/format';
+import { db } from '../../db/instance';
+import { getWordDetails, saveCustomWord, saveWordNote } from '../../services/dictionary';
+import { importWordInput } from '../../services/word-import';
 import {
   addWordbookWords,
   createWordbook,
@@ -149,5 +151,162 @@ describe('词条详情页：空字段隐藏、加入单词本、笔记与自定�
     await vi.waitFor(async () => {
       expect(await getWordDetails(saved.id)).toBeNull();
     });
+  });
+
+  it('P1-2：保存空白笔记不创建空记录、清空已有笔记调用 deleteWordNote、遗留空记录可一键清理并正常删除自定义词条', async () => {
+    const user = userEvent.setup();
+    const saved = await saveCustomWord({
+      word: 'ghostnote',
+      translation: '测试空白笔记保护',
+    });
+
+    const view = renderApp(wordPath(saved.id));
+    expect(await screen.findByRole('heading', { level: 1, name: 'ghostnote' })).toBeTruthy();
+
+    // 1. Submitting whitespace-only note & examples must NOT create a WordNote row
+    await user.click(screen.getByRole('button', { name: '添加笔记' }));
+    await user.type(screen.getByLabelText('笔记'), '   ');
+    await user.type(screen.getByLabelText('我的例句（每行一句）'), '  \n   ');
+    await user.click(screen.getByRole('button', { name: '保存笔记' }));
+
+    expect(await db.wordNotes.get(saved.id)).toBeUndefined();
+    expect(screen.getByText('还没有笔记，可以记录助记法或自己的例句。')).toBeTruthy();
+
+    // 2. Save a real note, then edit and clear all fields -> calls deleteWordNote and removes row
+    await user.click(screen.getByRole('button', { name: '添加笔记' }));
+    await user.type(screen.getByLabelText('笔记'), '临时助记');
+    await user.click(screen.getByRole('button', { name: '保存笔记' }));
+    expect((await db.wordNotes.get(saved.id))?.text).toBe('临时助记');
+
+    const noteRegion = screen.getByRole('region', { name: '我的笔记' });
+    await user.click(within(noteRegion).getByRole('button', { name: '编辑' }));
+    await user.clear(within(noteRegion).getByLabelText('笔记'));
+    await user.click(within(noteRegion).getByRole('button', { name: '保存笔记' }));
+
+    await vi.waitFor(async () => {
+      expect(await db.wordNotes.get(saved.id)).toBeUndefined();
+    });
+
+    // 3. Pre-existing blank WordNote row in IndexedDB exposes explicit cleanup button and respects WORD_IN_USE until cleaned
+    await db.wordNotes.put({
+      wordId: saved.id,
+      text: '',
+      examples: [],
+      updatedAt: 1000,
+    });
+    view.unmount();
+
+    renderApp(wordPath(saved.id));
+    expect(
+      await screen.findByText('存在一条空白笔记记录，清理后即可解除对词条的笔记引用。'),
+    ).toBeTruthy();
+
+    // Before cleaning, WORD_IN_USE is still faithfully reported
+    await user.click(screen.getByRole('button', { name: '删除自定义词条' }));
+    let delCustomDialog = await screen.findByRole('dialog', { name: '删除自定义词条' });
+    await user.click(within(delCustomDialog).getByRole('button', { name: '删除' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('无法删除');
+
+    // Clean up the blank note record via the dedicated UI button
+    await user.click(screen.getByRole('button', { name: '清理空白笔记' }));
+    const cleanNoteDialog = await screen.findByRole('dialog', { name: '删除笔记' });
+    await user.click(within(cleanNoteDialog).getByRole('button', { name: '删除' }));
+    await vi.waitFor(async () => {
+      expect(await db.wordNotes.get(saved.id)).toBeUndefined();
+    });
+
+    // Now custom word deletion succeeds cleanly
+    await user.click(screen.getByRole('button', { name: '删除自定义词条' }));
+    delCustomDialog = await screen.findByRole('dialog', { name: '删除自定义词条' });
+    await user.click(within(delCustomDialog).getByRole('button', { name: '删除' }));
+    await vi.waitFor(async () => {
+      expect(await getWordDetails(saved.id)).toBeNull();
+    });
+  });
+
+  it('P2-2：词典版本激活后静默刷新词条详情，且不覆盖用户正在编辑的笔记草稿', async () => {
+    const user = userEvent.setup();
+    dictionaryInitController.reset({
+      availability: { status: 'unavailable', activeVersion: null },
+    });
+
+    const book = await createWordbook('临时词本');
+    await importWordInput(book.id, { format: 'manual', text: 'abandon' });
+
+    renderApp(wordPath('word:v1:abandon'));
+    expect(await screen.findByText('尚未填写自定义释义。')).toBeTruthy();
+
+    // User opens note editor and types an unsaved draft
+    await user.click(screen.getByRole('button', { name: '添加笔记' }));
+    const noteArea = screen.getByLabelText('笔记') as HTMLTextAreaElement;
+    await user.type(noteArea, '正在编辑中的个人助记草稿');
+
+    // Builtin dictionary finishes importing in background
+    const version = await seedDictionary([
+      { word: 'abandon', phonetic: "ə'bændən", translation: 'vt. 放弃, 抛弃' },
+    ]);
+    act(() => {
+      dictionaryInitController.emitAvailability({
+        status: 'available',
+        activeVersion: version,
+      });
+    });
+
+    // Builtin meaning silently appears while user's unsaved note textarea remains intact
+    expect(await screen.findByText('放弃, 抛弃')).toBeTruthy();
+    expect((screen.getByLabelText('笔记') as HTMLTextAreaElement).value).toBe(
+      '正在编辑中的个人助记草稿',
+    );
+  });
+
+  it('确认清理空白笔记时保留其他页面刚写入的内容', async () => {
+    const user = userEvent.setup();
+    const wordId = 'word:v1:retained';
+    await saveCustomWord({ word: 'retained', translation: '保留' });
+    await db.wordNotes.put({ wordId, text: ' ', examples: [' '], updatedAt: 1000 });
+
+    renderApp(wordPath(wordId));
+    await user.click(await screen.findByRole('button', { name: '清理空白笔记' }));
+    const dialog = screen.getByRole('dialog', { name: '删除笔记' });
+
+    const note = await saveWordNote(wordId, { text: '刚写入的个人内容', examples: [] });
+    await user.click(within(dialog).getByRole('button', { name: '删除' }));
+
+    expect(await screen.findByText('笔记已在其他页面修改。请查看最新内容后重新操作。'))
+      .toBeTruthy();
+    expect(screen.getByText(note.text)).toBeTruthy();
+    expect(await db.wordNotes.get(wordId)).toEqual(note);
+  });
+
+  it('词条详情优先显示自定义释义并保留内置释义', async () => {
+    const version = await seedDictionary([{ word: 'meaning', translation: '内置释义内容' }]);
+    dictionaryInitController.reset({ availability: { status: 'available', activeVersion: version } });
+    const saved = await saveCustomWord({ word: 'meaning', translation: '个人释义内容' });
+    renderApp(wordPath(saved.id));
+
+    const custom = await screen.findByText('个人释义内容');
+    const builtin = screen.getByText('内置释义内容');
+    expect(custom.compareDocumentPosition(builtin) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('完整词条编辑遇到其他页面的新内容时保留草稿并阻止覆盖', async () => {
+    const user = userEvent.setup();
+    const saved = await saveCustomWord({ word: 'retain', translation: '原有释义' });
+    renderApp(customEditPath(saved.id));
+
+    const definition = await screen.findByLabelText<HTMLTextAreaElement>('英文释义（选填）');
+    await user.type(definition, 'draft');
+    await saveCustomWord({ word: saved.word, translation: '另一页面保存的最新释义' });
+    await user.click(screen.getByRole('button', { name: '保存修改' }));
+
+    expect(await screen.findByRole('button', { name: '放弃草稿并重新载入' })).toBeTruthy();
+    expect(definition.value).toBe('draft');
+    expect((await getWordDetails(saved.id))?.custom).toMatchObject({
+      translation: '另一页面保存的最新释义', definition: '',
+    });
+
+    await user.click(screen.getByRole('button', { name: '放弃草稿并重新载入' }));
+    expect((await screen.findByLabelText<HTMLTextAreaElement>('中文释义（选填）')).value)
+      .toBe('另一页面保存的最新释义');
   });
 });

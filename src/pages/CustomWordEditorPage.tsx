@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -28,6 +28,10 @@ import styles from './CustomWordEditorPage.module.css';
 
 export function CustomWordEditorPage() {
   const { wordId: rawWordId } = useParams();
+  return <CustomWordEditor key={rawWordId} rawWordId={rawWordId} />;
+}
+
+function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { active, refresh } = useWordbooks();
@@ -48,6 +52,17 @@ export function CustomWordEditorPage() {
   const [conflict, setConflict] = useState<WordLookupResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [editConflict, setEditConflict] = useState(false);
+  const [reload, setReload] = useState(0);
+  const savingRef = useRef(false);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isEditMode) {
@@ -61,6 +76,8 @@ export function CustomWordEditorPage() {
     }
 
     let alive = true;
+    setEditConflict(false);
+    setError(null);
     setLoading(true);
     void getWordDetails(validWordId).then(
       (result) => {
@@ -89,37 +106,43 @@ export function CustomWordEditorPage() {
     return () => {
       alive = false;
     };
-  }, [isEditMode, validWordId]);
+  }, [isEditMode, validWordId, reload]);
 
-  const commitSave = async (spelling: string) => {
+  const commitSave = async (spelling: string, ownsLock = false) => {
+    if (!ownsLock) {
+      if (saving || savingRef.current) return;
+      savingRef.current = true;
+    }
     setSaving(true);
     setError(null);
     try {
-      const saved = await saveCustomWord({
-        word: spelling,
-        phonetic,
-        partOfSpeech,
-        translation,
-        definition,
-      });
+      const saved = await saveCustomWord(
+        { word: spelling, phonetic, partOfSpeech, translation, definition },
+        isEditMode ? editTarget?.custom : undefined,
+      );
 
       if (!isEditMode && addToActive && active) {
         await addWordbookWords(active.id, [saved.id]);
         await refresh();
       }
 
+      if (!aliveRef.current) return;
       showToast(isEditMode ? '已保存修改' : '已创建自定义词条');
       void navigate(wordPath(saved.id), { replace: true });
     } catch (err: unknown) {
-      setError(describeError(err));
+      if (aliveRef.current) {
+        setEditConflict(err instanceof DictionaryError && err.code === 'CUSTOM_WORD_CHANGED');
+        setError(describeError(err));
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (aliveRef.current) setSaving(false);
     }
   };
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || savingRef.current) return;
 
     if (isEditMode) {
       if (!editTarget) return;
@@ -133,23 +156,28 @@ export function CustomWordEditorPage() {
       return;
     }
 
+    savingRef.current = true;
     setError(null);
     setConflict(null);
     setSaving(true);
     try {
       const lookup = await lookupWord(trimmed);
+      if (!aliveRef.current) return;
       if (lookup.kind !== 'missing') {
         setConflict(lookup);
+        savingRef.current = false;
         setSaving(false);
         return;
       }
     } catch (err: unknown) {
+      if (!aliveRef.current) return;
       setError(describeError(err));
+      savingRef.current = false;
       setSaving(false);
       return;
     }
 
-    await commitSave(trimmed);
+    await commitSave(trimmed, true);
   };
 
   if (loading) {
@@ -195,7 +223,18 @@ export function CustomWordEditorPage() {
       />
 
       <div className={styles.page}>
-        {error && <InlineMessage tone="error">{error}</InlineMessage>}
+        {error && (
+          <InlineMessage tone="error">
+            <p>{error}</p>
+            {editConflict && (
+              <div className={styles.conflictActions}>
+                <Button variant="secondary" compact disabled={saving} onClick={() => setReload((n) => n + 1)}>
+                  放弃草稿并重新载入
+                </Button>
+              </div>
+            )}
+          </InlineMessage>
+        )}
 
         {!isEditMode && conflict?.kind === 'matched' && (
           <InlineMessage tone="warning">
