@@ -3,9 +3,19 @@ import type { WordFlowDatabase } from '../db/database';
 import { consolidationGap, dailyRecallScope, hasLearnedRecall, recallSource, selectedRecallTask } from '../lib/recall-policy';
 import type { AppSettings, LearningSession, RecallCard, RecallRating, WordbookId, WordId } from '../types';
 import { readRecallDay } from './daily-recall-plan';
-import type { RecallItem } from './recall-queue';
+import { queueTables, RecallError, type RecallItem } from './recall-queue';
 
 export type RecallSession = Extract<LearningSession, { mode: 'recall' }>;
+
+export function recallSessionTables(database: WordFlowDatabase) {
+  return [...queueTables(database), database.learningSessions];
+}
+
+export async function requireRecallSession(database: WordFlowDatabase, id: string): Promise<RecallSession> {
+  const session = await database.learningSessions.get(id);
+  if (session?.mode !== 'recall') throw new RecallError('session-not-found');
+  return session;
+}
 
 export function findActiveDailyRecall(database: WordFlowDatabase, wordbookId: WordbookId, settings: AppSettings) {
   const prefix = [wordbookId, 'recall', dailyRecallScope(settings), 'active'];

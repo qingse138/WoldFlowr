@@ -8,8 +8,10 @@ import {
 } from '../lib/recall-policy';
 import { studyDateAt } from '../lib/study-day';
 import type { AppSettings, LearningScope, RecallCard, RecallRating, RecallReview, WordbookId, WordId } from '../types';
-import { advance, findActiveDailyRecall, inspectRecallCheckpoint, type RecallSession } from './recall-checkpoint';
-import { checkCurrentBook, queueTables, RecallError, selectRecallQueue, type RecallItem } from './recall-queue';
+import {
+  advance, findActiveDailyRecall, inspectRecallCheckpoint, recallSessionTables, requireRecallSession, type RecallSession,
+} from './recall-checkpoint';
+import { checkCurrentBook, RecallError, selectRecallQueue, type RecallItem } from './recall-queue';
 import { readAppSettings } from './settings';
 
 interface Presentation extends RecallItem {
@@ -38,7 +40,7 @@ function operationId(session: RecallSession, card: RecallCard | undefined, reten
 }
 
 export function createRecallSessionService(database: WordFlowDatabase, clock = now) {
-  const tables = [...queueTables(database), database.learningSessions];
+  const tables = recallSessionTables(database);
 
   async function withScheduler<T>(work: (settings: AppSettings, adapter: FsrsAdapter, at: Date) => Promise<T>) {
     const initial = await readAppSettings(database);
@@ -48,12 +50,6 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
       if (initial.desiredRetention !== settings.desiredRetention) throw new RecallError('settings-changed');
       return work(settings, adapter, clock());
     });
-  }
-
-  async function readSession(id: string) {
-    const session = await database.learningSessions.get(id);
-    if (session?.mode !== 'recall') throw new RecallError('session-not-found');
-    return session;
   }
 
   async function checkpoint(session: RecallSession, settings: AppSettings, at: Date, continueLast: boolean) {
@@ -95,7 +91,7 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
           if (restored.state !== 'completed') return restored;
         }
       }
-      const selection = await selectRecallQueue(database, wordbookId, settings, adapter, at, earlyWords);
+      const selection = await selectRecallQueue(database, wordbookId, settings, adapter, at, { earlyWords });
       return saveSession(wordbookId, selection.scope, selection.items, earlyWords === undefined ? 'daily' : 'earlyReview',
         settings, adapter, at);
     });
@@ -114,12 +110,12 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
   }
 
   function getRecallSession(id: string) {
-    return withScheduler(async (settings, adapter, at) => view(await readSession(id), settings, adapter, at));
+    return withScheduler(async (settings, adapter, at) => view(await requireRecallSession(database, id), settings, adapter, at));
   }
 
   /** A deliberate user action may present a lone consolidation word again after the pause. */
   function resumeRecallSession(id: string) {
-    return withScheduler(async (settings, adapter, at) => view(await readSession(id), settings, adapter, at, true));
+    return withScheduler(async (settings, adapter, at) => view(await requireRecallSession(database, id), settings, adapter, at, true));
   }
 
   async function rateRecall(input: RecallScore): Promise<RecallReview> {
@@ -129,7 +125,7 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
       throw new RecallError('invalid-input');
     }
     return withScheduler(async (settings, adapter, at) => {
-      const session = await readSession(sessionId);
+      const session = await requireRecallSession(database, sessionId);
       const prior = await database.recallReviews.get(key);
       if (prior) {
         if (prior.sessionId === sessionId && prior.rating === rating) return prior;

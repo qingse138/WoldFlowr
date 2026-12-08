@@ -6,7 +6,7 @@ import { dailyRecallScope, hasLearnedRecall, isRecallDue } from '../lib/recall-p
 import type { AppSettings, LearningScope, RecallCard, RecallTask, WordbookId, WordId } from '../types';
 import { readRecallDay, recallDayTables } from './daily-recall-plan';
 import { readAppSettings } from './settings';
-import { orderedWordbookMembers, requireWordbook } from './wordbook-data';
+import { readWordbookRecallCards, requireWordbook } from './wordbook-data';
 
 export interface RecallItem { wordId: WordId; task: RecallTask }
 export interface RecallQueue {
@@ -16,6 +16,12 @@ export interface RecallQueue {
   targets: { newWordTarget: number; reviewTarget: number };
   completed: Record<RecallTask, number>;
   items: RecallItem[];
+}
+
+interface QueueOptions {
+  earlyWords?: readonly WordId[];
+  day?: Awaited<ReturnType<typeof readRecallDay>>;
+  bookRecall?: Awaited<ReturnType<typeof readWordbookRecallCards>>;
 }
 
 export class RecallError extends Error {
@@ -36,8 +42,9 @@ export function queueTables(database: WordFlowDatabase) {
 
 /** Query one consistent snapshot. The caller owns the transaction and has checked the starting book. */
 export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: WordbookId, settings: AppSettings,
-    adapter: FsrsAdapter, at: Date, earlyWords?: readonly WordId[]): Promise<RecallQueue> {
-  const { plan, done } = await readRecallDay(database, settings, at);
+    adapter: FsrsAdapter, at: Date, options: QueueOptions = {}): Promise<RecallQueue> {
+  const { earlyWords } = options;
+  const { plan, done } = options.day ?? await readRecallDay(database, settings, at);
   const { studyDate, targets, completed, remaining } = plan;
   const scope = earlyWords === undefined ? dailyRecallScope(settings) : 'wordbook';
   const result: RecallQueue = { studyDate, wordbookId, scope, targets, completed, items: [] };
@@ -56,12 +63,11 @@ export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: 
 
   const { new: newLimit, review: reviewLimit } = remaining;
   if (!newLimit && !reviewLimit) return result;
-  const members = await orderedWordbookMembers(database, wordbookId).toArray();
-  const cards = await database.recallCards.bulkGet(members.map(row => row.wordId));
-  for (const [i, member] of members.entries()) {
+  const { wordIds, cards } = options.bookRecall ?? await readWordbookRecallCards(database, wordbookId);
+  for (const [i, wordId] of wordIds.entries()) {
     if (result.items.length >= newLimit) break;
-    if (!hasLearnedRecall(cards[i]) && !done.new.has(member.wordId)) {
-      result.items.push({ wordId: member.wordId, task: 'new' });
+    if (!hasLearnedRecall(cards[i]) && !done.new.has(wordId)) {
+      result.items.push({ wordId, task: 'new' });
     }
   }
   if (!reviewLimit) return result;
@@ -96,7 +102,7 @@ export function createRecallQueueService(database: WordFlowDatabase, clock = now
       const settings = await readAppSettings(database);
       if (settings.desiredRetention !== initial.desiredRetention) throw new RecallError('settings-changed');
       await checkCurrentBook(database, settings, wordbookId);
-      return selectRecallQueue(database, wordbookId, settings, adapter, clock(), earlyWords);
+      return selectRecallQueue(database, wordbookId, settings, adapter, clock(), { earlyWords });
     });
   }
   return { getRecallQueue };
