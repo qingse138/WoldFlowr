@@ -10,6 +10,11 @@ function shotPath(name: string): string {
   return join(SCREENSHOT_DIR, name);
 }
 
+async function cleanShot(page: Page, name: string) {
+  await expect(page.locator('[aria-live="polite"]')).toHaveCount(0, { timeout: 5_000 });
+  await page.screenshot({ path: shotPath(name) });
+}
+
 async function assertLayoutInvariants(page: Page, options: { isSecondary: boolean; width: number }) {
   const metrics = await page.evaluate(({ isSecondary, width }) => {
     const scrollWidth = document.documentElement.scrollWidth;
@@ -98,15 +103,15 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await page.goto('');
   await expect(page.getByText('正在准备离线词典')).toBeVisible();
   await expect(page.getByText(/30 \/ 60 词条 · 第 1\/2 片/)).toBeVisible();
-  await page.screenshot({ path: shotPath('390-home-dict-progress.png') });
+  await cleanShot(page, '390-home-dict-progress.png');
 
   releaseShard2();
   await expect(page.getByText('离线词典准备失败')).toBeVisible();
-  await page.screenshot({ path: shotPath('390-home-dict-error.png') });
+  await cleanShot(page, '390-home-dict-error.png');
 
   await page.getByRole('button', { name: '重试' }).click();
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1 · 60 词条/)).toBeVisible();
-  await page.screenshot({ path: shotPath('390-home-empty-light.png') });
+  await cleanShot(page, '390-home-empty-light.png');
 
   // 2. Offline behavior when dictionary already exists locally
   await page.unroute('**/dict/**');
@@ -120,12 +125,12 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   const searchBox = page.getByLabel('查词输入框');
   await searchBox.fill('abandon');
   await expect(page.getByRole('region', { name: '完全匹配' }).getByText(/放弃/)).toBeVisible();
-  await page.screenshot({ path: shotPath('390-search-light.png') });
+  await cleanShot(page, '390-search-light.png');
 
   // Verify settings offline status
   await page.goto('#/settings');
   await expect(page.getByText('更新检查失败（本地词典仍可正常使用）')).toBeVisible();
-  await page.screenshot({ path: shotPath('390-settings-offline-light.png') });
+  await cleanShot(page, '390-settings-offline-light.png');
 
   // Restore healthy fixture route for rest of flows
   await page.unroute('**/dict/**');
@@ -145,7 +150,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await page.getByLabel('单词本名称').fill('阅读生词');
   await page.getByRole('button', { name: '创建单词本' }).click();
   await expect(page.getByRole('button', { name: /^阅读生词.*0 个单词/ })).toBeVisible();
-  await page.screenshot({ path: shotPath('390-wordbooks-light.png') });
+  await cleanShot(page, '390-wordbooks-light.png');
 
   // Paste import into 考研核心
   await page.goto('#/');
@@ -157,7 +162,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await expect(page.getByText('导入结果')).toBeVisible();
   await expect(page.getByText('其中 3 个匹配词典')).toBeVisible();
   await expect(page.getByText('未匹配词条（2）')).toBeVisible();
-  await page.screenshot({ path: shotPath('390-import-result-light.png') });
+  await cleanShot(page, '390-import-result-light.png');
 
   // Edit unmatched zzqxw
   const zzCard = page.locator('[class*="itemBox"]', { hasText: 'zzqxw' });
@@ -188,7 +193,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await page.getByLabel('粘贴单词列表').fill('abc');
   await page.getByRole('button', { name: '开始导入' }).click();
   await expect(page.getByText('待选择的大小写歧义（1）')).toBeVisible();
-  await page.screenshot({ path: shotPath('390-import-ambiguous-light.png') });
+  await cleanShot(page, '390-import-ambiguous-light.png');
   await page.getByRole('radio', { name: /ABC/ }).click();
   await page.getByRole('button', { name: '加入所选（1）' }).click();
   await expect(page.getByText(/待选择的大小写歧义/)).toHaveCount(0);
@@ -210,7 +215,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await page.getByRole('radio', { name: '首行是表头' }).click();
   await page.getByRole('radio', { name: '目标列' }).click();
   await expect(page.getByText(/共 3 行数据 · 识别到 3 个单词/)).toBeVisible();
-  await page.screenshot({ path: shotPath('390-import-csv-preview-light.png') });
+  await cleanShot(page, '390-import-csv-preview-light.png');
   await page.getByRole('button', { name: '开始导入' }).click();
   await expect(page.getByText('其中 3 个匹配词典')).toBeVisible();
 
@@ -230,18 +235,18 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   if ((await voiceNotice.count()) > 0) {
     await expect(voiceNotice.first()).toBeVisible();
   }
-  await page.screenshot({ path: shotPath('390-detail-light.png') });
+  await cleanShot(page, '390-detail-light.png');
 
   // 6. Home light screenshot with populated wordbook
   await page.goto('#/');
   await expect(page.getByLabel('切换当前单词本：考研核心')).toBeVisible();
   await expect(page.getByText(/已学习 \d+ · 未学习 \d+/)).toBeVisible();
-  await page.screenshot({ path: shotPath('390-home-light.png') });
+  await cleanShot(page, '390-home-light.png');
 
   // Wordbook detail + multi-select move + delete confirmation
   await page.getByRole('button', { name: '查看单词' }).click();
   await expect(page.locator('main').getByText('abandon').first()).toBeVisible();
-  await page.screenshot({ path: shotPath('390-wordbook-detail-light.png') });
+  await cleanShot(page, '390-wordbook-detail-light.png');
 
   await page.getByRole('button', { name: '选择' }).click();
   await page.getByRole('checkbox', { name: /ability/ }).click();
@@ -268,7 +273,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   // 7. Dark mode persistence & dark screenshots
   await page.goto('#/settings');
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible();
-  await page.screenshot({ path: shotPath('390-settings-light.png') });
+  await cleanShot(page, '390-settings-light.png');
   await page.getByRole('radio', { name: '深色' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByRole('radio', { name: '深色' })).toHaveAttribute('aria-checked', 'true');
@@ -276,25 +281,25 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible();
   await expect(page.getByRole('radio', { name: '深色' })).toHaveAttribute('aria-checked', 'true');
-  await page.screenshot({ path: shotPath('390-settings-dark.png') });
+  await cleanShot(page, '390-settings-dark.png');
 
   await page.goto('#/');
   await expect(page.getByLabel('切换当前单词本：考研核心')).toBeVisible();
   await expect(page.getByText(/已学习 \d+ · 未学习 \d+/)).toBeVisible();
-  await page.screenshot({ path: shotPath('390-home-dark.png') });
+  await cleanShot(page, '390-home-dark.png');
 
   await page.goto('#/search');
   await page.getByLabel('查词输入框').fill('ab');
   await expect(page.getByText('abandon').first()).toBeVisible();
-  await page.screenshot({ path: shotPath('390-search-dark.png') });
+  await cleanShot(page, '390-search-dark.png');
 
   await page.goto('#/word/word%3Av1%3Aabandon');
   await expect(page.getByRole('heading', { level: 1, name: 'abandon' })).toBeVisible();
-  await page.screenshot({ path: shotPath('390-detail-dark.png') });
+  await cleanShot(page, '390-detail-dark.png');
 
   await page.goto('#/books');
   await expect(page.getByRole('button', { name: /^考研核心.*\d+ 个单词/ })).toBeVisible();
-  await page.screenshot({ path: shotPath('390-wordbooks-dark.png') });
+  await cleanShot(page, '390-wordbooks-dark.png');
 
   // Switch back to light for responsive light-mode screenshots
   await page.goto('#/settings');
@@ -326,7 +331,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
     await expect(page.getByText(/已学习 \d+ · 未学习 \d+/)).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: false, width: vp.width });
     if (vp.width !== 390) {
-      await page.screenshot({ path: shotPath(`${vp.width}-home-light.png`) });
+      await cleanShot(page, `${vp.width}-home-light.png`);
     }
 
     // Search
@@ -340,7 +345,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
     await expect(page.getByRole('heading', { level: 1, name: 'abandon' })).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: true, width: vp.width });
     if (vp.width === 1440) {
-      await page.screenshot({ path: shotPath('1440-detail-light.png') });
+      await cleanShot(page, '1440-detail-light.png');
     }
 
     // Wordbooks list
@@ -353,7 +358,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
     await expect(page.locator('main').getByText('abandon').first()).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: true, width: vp.width });
     if (vp.width === 768) {
-      await page.screenshot({ path: shotPath('768-wordbook-detail-light.png') });
+      await cleanShot(page, '768-wordbook-detail-light.png');
     }
 
     // Import CSV preview
@@ -367,7 +372,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
     await expect(page.getByRole('table', { name: 'CSV 数据预览' })).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: true, width: vp.width });
     if (vp.width === 1440) {
-      await page.screenshot({ path: shotPath('1440-import-csv-light.png') });
+      await cleanShot(page, '1440-import-csv-light.png');
     }
 
     // Settings
@@ -382,7 +387,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await page.getByRole('radio', { name: '深色' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByRole('radio', { name: '深色' })).toHaveAttribute('aria-checked', 'true');
-  await page.screenshot({ path: shotPath('1440-settings-dark.png') });
+  await cleanShot(page, '1440-settings-dark.png');
 
   expect(pageErrors).toEqual([]);
 });
