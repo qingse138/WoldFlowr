@@ -283,6 +283,38 @@ const { theme, pronunciation } = await getSettings()
 const updated = await updateSettings({ theme: 'dark', pronunciation: 'en-US' })
 ```
 
+## 背诵队列与会话（阶段 2A）
+
+从 `src/services/recall-queue.ts` 导入 `getRecallQueue`、`RecallError`，从 `src/services/recall-sessions.ts` 导入以下会话函数及类型。
+
+```ts
+getRecallQueue(wordbookId: WordbookId, earlyWords?: readonly WordId[]): Promise<RecallQueue>
+startRecallSession(wordbookId: WordbookId, earlyWords?: readonly WordId[]): Promise<RecallSessionView | null>
+getRecallSession(id: string): Promise<RecallSessionView>
+resumeRecallSession(id: string): Promise<RecallSessionView>
+rateRecall(input: RecallScore): Promise<RecallReview>
+```
+
+- `RecallQueue` 提供 `wordbookId`、`scope`、`studyDate`、`targets`（新词、复习目标）、`completed`（`new / review / earlyReview` 各自的去重完成量）和 `items: { wordId, task }[]`。目标依次取当天计划、设置默认值、20/100。完成量按设备本地学习日跨本汇总。当天计划的编辑接口留待 2B。
+- 传入当前本的 ID。省略 `earlyWords` 时先取本内新词，再取本内或跨本到期词。传入数组表示用户主动选择当前本中的提前复习词，空数组产生空队列。未来到期、已学习且仍在当前本的所选词才可进入提前复习。普通队列两个额度独立，提前复习使用单独任务类型。
+- `startRecallSession` 优先恢复同起始本、同范围的活跃普通会话，可跨日。主动提前复习创建独立会话，恢复它时传原会话 ID。没有候选可创建时返回 `null`。每次成功评分后调用 `getRecallSession` 读取下一步。页面重新打开也用此函数。
+- `RecallSessionView` 包含持久化的 `session`。仅 `state === 'ready'` 时 `current` 有值，包含 `wordId`、`task`、不透明的 `operationId` 和按 Again、Hard、Good、Easy 排列的 `preview: { rating, fsrs }[]`。预览采用展示时刻，实际调度采用评分时刻。其他状态的 `current` 均为 `null`。
+- `awaiting-continuation` 表示最后一个词仍需巩固。保持界面暂停，用户明确点击「继续巩固」后调用 `resumeRecallSession`。再次评 Again 或 Hard 可再次暂停。`completed` 表示队列已结束。`book-changed`、`scope-changed` 保留断点，切回原词本或原范围后可恢复。`book-deleted` 保留历史，需在现存本内开始其他会话。
+- 评分传入 `{ sessionId, operationId, rating, activeDurationMs? }`。操作标识取自本次展示。可选时长为本次展示实际在前台的毫秒增量，非负安全整数，默认 0。重试使用原标识和评分，返回已提交的同一条流水，时长只累加一次。刷新后得到的相同展示可沿用同一个标识。
+- `RecallError.code` 为 `stale-operation` 时丢弃旧展示，重新读取会话；`settings-changed` 表示调度器准备期间保持率发生变化，重新读取；`book-changed` 表示启动请求的起始本已切换；`session-not-found` 表示未找到对应背诵会话；`invalid-input` 表示评分请求无效。目标本不存在时启动和队列查询抛出既有的 `WordbookError('wordbook-not-found')`。存储失败会使整个评分事务回滚。
+
+```ts
+const view = await startRecallSession(currentBook.id)
+if (view?.state === 'ready') {
+  const request = { sessionId: view.session.id, operationId: view.current.operationId, rating: 'Good' } as const
+  await rateRecall(request)
+  const next = await getRecallSession(view.session.id)
+  renderRecallState(next)
+}
+```
+
 ## 服务测试入口
+
+背诵服务提供 `createRecallQueueService(db, clock?)`、`createRecallSessionService(db, clock?)`。可注入返回 `Date` 的时钟和独立 Dexie 连接。默认服务使用统一 Clock。
 
 应用使用模块直接导出的默认服务。测试可通过 `createDictionaryService(db)`、`createDictionaryInitializer(db, options?)`、`createWordbookService(db)`、`createWordImportService(db)` 和 `createSettingsService(db)` 注入独立数据库。初始化测试工厂的可选设置为 `baseUrl?: string`、`fetch?: (url: string, init: RequestInit) => Promise<Response>`、`retryAttempts?: number`、`retryDelayMs?: number`。测试覆盖见 `src/services/*.test.ts`、`src/db/dictionary-import.test.ts` 及 `scripts/build-dict.test.ts`。

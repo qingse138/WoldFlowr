@@ -5,21 +5,25 @@ import { build } from 'vite';
 
 const bundle = await build({
   configFile: false, logLevel: 'error',
-  build: { write: false, lib: { entry: 'src/lib/fsrs.ts', formats: ['es'] },
-    rolldownOptions: { output: { codeSplitting: false } } },
+  build: { write: false, lib: {
+    entry: { adapter: 'src/lib/fsrs.ts', sessions: 'src/services/recall-sessions.ts', storage: 'src/db/instance.ts' },
+    formats: ['es'], fileName: (_format, entry) => entry + '.js',
+  } },
 });
-const adapterCode = bundle[0].output.find(chunk => chunk.type === 'chunk' && chunk.isEntry).code;
+const modules = new Map(bundle[0].output.filter(chunk => chunk.type === 'chunk').map(chunk => ['/' + chunk.fileName, chunk.code]));
 const browser = await webkit.launch();
 try {
-  const page = await browser.newPage();
-  await page.addInitScript(() => Object.defineProperty(globalThis, 'Temporal', { value: undefined }));
-  await page.route('http://wordflow.test/**', route => {
-    const module = route.request().url().endsWith('adapter.js');
-    return route.fulfill(module
-      ? { contentType: 'text/javascript', body: adapterCode }
-      : { contentType: 'text/html', body: '<title>FSRS smoke</title>' });
+  const context = await browser.newContext();
+  await context.addInitScript(() => Object.defineProperty(globalThis, 'Temporal', { value: undefined }));
+  await context.route('http://localhost/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<title>FSRS smoke</title>' });
+    const code = modules.get(path);
+    return code ? route.fulfill({ contentType: 'text/javascript', body: code }) : route.fulfill({ status: 404 });
   });
-  await page.goto('http://wordflow.test/');
+  const page = await context.newPage();
+  const tab = await context.newPage();
+  await Promise.all([page.goto('http://localhost/'), tab.goto('http://localhost/')]);
   const result = await page.evaluate(async () => {
     const { createFsrsAdapter } = await import('/adapter.js');
     const adapter = await createFsrsAdapter();
@@ -38,6 +42,29 @@ try {
   assert.equal(result.again, 'relearning');
   assert.ok(result.recall > 0 && result.recall < 1);
   console.log('WebKit', browser.version(), result);
+
+  const input = await page.evaluate(async () => {
+    const { db } = await import('/storage.js');
+    const { startRecallSession } = await import('/sessions.js');
+    await db.wordbooks.add({ id: 'book', name: 'Smoke', createdAt: 1 });
+    await db.settings.put({ id: 'app', activeWordbookId: 'book' });
+    await db.wordbookMembers.add({ wordId: 'word:v1:smoke', wordbookId: 'book', position: 0 });
+    const view = await startRecallSession('book');
+    return { sessionId: view.session.id, operationId: view.current.operationId, rating: 'Easy' };
+  });
+  const rate = async request => (await import('/sessions.js')).rateRecall(request);
+  const [first, retry] = await Promise.all([page.evaluate(rate, input), tab.evaluate(rate, input)]);
+  assert.deepEqual(first, retry);
+  await tab.reload();
+  const persisted = await tab.evaluate(async id => {
+    const { db } = await import('/storage.js');
+    const { getRecallSession } = await import('/sessions.js');
+    const { state, session } = await getRecallSession(id);
+    return { state, position: session.position, reviews: await db.recallReviews.count(),
+      reps: (await db.recallCards.get('word:v1:smoke')).fsrs.reps };
+  }, input.sessionId);
+  assert.deepEqual(persisted, { state: 'completed', position: 1, reviews: 1, reps: 1 });
+  console.log('Two tabs, IndexedDB after reload', persisted);
 } finally {
   await browser.close();
 }

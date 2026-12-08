@@ -2,7 +2,7 @@ import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
 import { createFsrsAdapter, type FsrsAdapter } from '../lib/fsrs';
-import { defaultRecallTargets } from '../lib/recall-policy';
+import { defaultRecallTargets, recallDayProgress } from '../lib/recall-policy';
 import { studyDateAt } from '../lib/study-day';
 import type { AppSettings, LearningScope, RecallCard, RecallTask, WordbookId, WordId } from '../types';
 import { readAppSettings } from './settings';
@@ -35,15 +35,18 @@ export function queueTables(database: WordFlowDatabase) {
     database.settings, database.dailyPlans];
 }
 
-/** Query one consistent snapshot. The caller owns the transaction and has checked the starting book. */
-export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: WordbookId, settings: AppSettings,
-    adapter: FsrsAdapter, at: Date, earlyWords?: readonly WordId[]): Promise<RecallQueue> {
+export async function readRecallDay(database: WordFlowDatabase, settings: AppSettings, at: Date) {
   const studyDate = studyDateAt(at, settings.dayBoundaryMinutes);
   const plan = await database.dailyPlans.get(studyDate) ?? settings.defaultDailyTargets ?? defaultRecallTargets;
   const targets = { newWordTarget: plan.newWordTarget, reviewTarget: plan.reviewTarget };
-  const done = { new: new Set<WordId>(), review: new Set<WordId>(), earlyReview: new Set<WordId>() };
-  await database.recallReviews.where('studyDate').equals(studyDate).each(row => { done[row.task].add(row.wordId); });
-  const completed = { new: done.new.size, review: done.review.size, earlyReview: done.earlyReview.size };
+  const rows = await database.recallReviews.where('studyDate').equals(studyDate).toArray();
+  return { studyDate, targets, ...recallDayProgress(rows) };
+}
+
+/** Query one consistent snapshot. The caller owns the transaction and has checked the starting book. */
+export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: WordbookId, settings: AppSettings,
+    adapter: FsrsAdapter, at: Date, earlyWords?: readonly WordId[]): Promise<RecallQueue> {
+  const { studyDate, targets, done, completed } = await readRecallDay(database, settings, at);
   const scope = settings.reviewAcrossWordbooks && earlyWords === undefined ? 'allWordbooks' : 'wordbook';
   const result: RecallQueue = { studyDate, wordbookId, scope, targets, completed, items: [] };
 
@@ -90,7 +93,7 @@ export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: 
   }
   ranked.sort((a, b) => a.probability - b.probability || a.card.fsrs.dueAt - b.card.fsrs.dueAt ||
     (a.card.wordId < b.card.wordId ? -1 : a.card.wordId > b.card.wordId ? 1 : 0));
-  result.items.push(...ranked.slice(0, reviewLimit).map(({ card }) => ({ wordId: card.wordId, task: 'review' as const })));
+  for (const { card } of ranked.slice(0, reviewLimit)) result.items.push({ wordId: card.wordId, task: 'review' });
   return result;
 }
 
