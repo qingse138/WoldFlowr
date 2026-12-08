@@ -117,6 +117,7 @@ describe('词典初始化状态与错误恢复', () => {
   });
 
   it('已有本地词典时后台更新失败不阻断查词', async () => {
+    const user = userEvent.setup();
     const version = await seedDictionary([
       { word: 'abandon', phonetic: "ə'bændən", translation: 'vt. 放弃, 抛弃' },
     ]);
@@ -147,10 +148,12 @@ describe('词典初始化状态与错误恢复', () => {
     expect(await screen.findByText(/离线词典可用/)).toBeTruthy();
     expect(screen.getByText('词典更新检查失败，不影响查词')).toBeTruthy();
 
+    await user.click(screen.getByRole('button', { name: /查单词/ }));
+    const searchInput = await screen.findByLabelText('查词输入框');
+    await user.type(searchInput, 'abandon');
+    expect(await screen.findByText('vt. 放弃, 抛弃')).toBeTruthy();
+
     const lookup = await lookupWord('abandon');
     expect(lookup.kind).toBe('matched');
-    if (lookup.kind === 'matched') {
-      expect(lookup.entry.dictionary?.translation).toBe('vt. 放弃, 抛弃');
-    }
   });
 });
