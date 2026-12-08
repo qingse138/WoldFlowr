@@ -9,6 +9,7 @@ export const maxRecallPresentationMs = 60_000;
 
 export type RecallSource = 'daily' | 'selected' | 'earlyReview';
 export type RecallStatus = 'unlearned' | 'learning' | 'mastered';
+type DailyRecallTask = Exclude<RecallTask, 'earlyReview'>;
 
 export function recallSource(sessionId: string, task?: RecallTask): RecallSource {
   if (sessionId.startsWith(selectedRecallIdPrefix)) return 'selected';
@@ -35,6 +36,23 @@ export function isRecallDue(card: RecallCard | null | undefined, at: Timestamp):
 export function selectedRecallTask(card: RecallCard | undefined, at: Timestamp): RecallTask {
   if (!hasLearnedRecall(card)) return 'new';
   return isRecallDue(card, at) ? 'review' : 'earlyReview';
+}
+
+export function dailyRecallTask(card: RecallCard | undefined, at: Timestamp,
+    dailyNewRatings: ReadonlyMap<WordId, Timestamp>): DailyRecallTask | null {
+  if (!hasLearnedRecall(card)) return 'new';
+  if (!isRecallDue(card, at)) return null;
+  const dailyNewAt = dailyNewRatings.get(card.wordId);
+  // A reset leaves old scores intact, so credit for an earlier card cannot identify this card's learning phase.
+  return card.fsrs.state === 'learning' && dailyNewAt !== undefined && dailyNewAt >= card.firstLearnedAt ? 'new' : 'review';
+}
+
+export function takeDailyRecallSlot(wordId: WordId, task: DailyRecallTask,
+    done: Record<DailyRecallTask, ReadonlySet<WordId>>, budget: Record<DailyRecallTask, number>): boolean {
+  if (done[task].has(wordId)) return true;
+  if (budget[task] <= 0) return false;
+  budget[task]--;
+  return true;
 }
 
 export function validRetention(value: unknown): value is number {

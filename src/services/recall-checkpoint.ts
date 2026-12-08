@@ -1,11 +1,13 @@
 import { Dexie } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
-import { consolidationGap, dailyRecallScope, hasLearnedRecall, recallSource, selectedRecallTask } from '../lib/recall-policy';
+import { consolidationGap, dailyRecallScope, dailyRecallTask, hasLearnedRecall, recallSource, selectedRecallTask,
+  takeDailyRecallSlot } from '../lib/recall-policy';
 import type { AppSettings, LearningSession, RecallCard, RecallRating, WordbookId, WordId } from '../types';
 import { readRecallDay } from './daily-recall-plan';
 import { queueTables, RecallError, type RecallItem } from './recall-queue';
 
 export type RecallSession = Extract<LearningSession, { mode: 'recall' }>;
+type RecallDay = Awaited<ReturnType<typeof readRecallDay>>;
 
 export function recallSessionTables(database: WordFlowDatabase) {
   return [...queueTables(database), database.learningSessions];
@@ -26,17 +28,17 @@ export function findActiveDailyRecall(database: WordFlowDatabase, wordbookId: Wo
 
 /** Read-only counterpart to the persisted checkpoint used when opening a session. */
 export async function inspectRecallCheckpoint(database: WordFlowDatabase, session: RecallSession,
-    settings: AppSettings, at: Date, continueLast = false) {
+    settings: AppSettings, at: Date, options: { continueLast?: boolean; day?: RecallDay } = {}) {
   if (session.status === 'completed') return { state: 'completed', session } as const;
   if (!await database.wordbooks.get(session.wordbookId)) return { state: 'book-deleted', session } as const;
   if (settings.activeWordbookId !== session.wordbookId) return { state: 'book-changed', session } as const;
   if (recallSource(session.id, session.queue[0]?.task) === 'daily' && session.scope !== dailyRecallScope(settings)) {
     return { state: 'scope-changed', session } as const;
   }
-  const checked = await reconcile(database, session, settings, at);
+  const checked = await reconcile(database, session, settings, at, options.day);
   if (checked.session.status === 'completed') return { state: 'completed', session: checked.session } as const;
   const { queue, position } = checked.session;
-  if (!continueLast && queue[position].wordId === queue[position - 1]?.wordId) {
+  if (!options.continueLast && queue[position].wordId === queue[position - 1]?.wordId) {
     return { state: 'awaiting-continuation', session: checked.session } as const;
   }
   return { state: 'ready', ...checked } as const;
@@ -67,13 +69,16 @@ function gapBefore(history: RecallItem[], wordId: WordId) {
   return consolidationGap;
 }
 
-function stillEligible(item: RecallItem, card: RecallCard | undefined, repeated: boolean, at: Date) {
-  if (repeated) return hasLearnedRecall(card);
-  return item.task === selectedRecallTask(card, +at);
+async function isSessionRepeat(database: WordFlowDatabase, sessionId: string, card: RecallCard | undefined) {
+  if (!hasLearnedRecall(card) || card.fsrs.lastReviewAt === null ||
+      (card.fsrs.state !== 'learning' && card.fsrs.state !== 'relearning')) return false;
+  // Again/Hard spacing belongs to the saved session. A score elsewhere may have replaced that schedule.
+  const rows = await database.recallReviews.where('[wordId+reviewedAt]').equals([card.wordId, card.fsrs.lastReviewAt]).toArray();
+  return rows.every(row => row.sessionId === sessionId) && rows.some(row => row.rating === 'Again' || row.rating === 'Hard');
 }
 
 /** Reconcile only the unscored suffix; the scored prefix anchors operation keys and Again history. */
-export async function reconcile(database: WordFlowDatabase, session: RecallSession, settings: AppSettings, at: Date) {
+async function reconcile(database: WordFlowDatabase, session: RecallSession, settings: AppSettings, at: Date, snapshot?: RecallDay) {
   const history = session.queue.slice(0, session.position);
   const remaining = session.queue.slice(session.position);
   const seen = new Set(history.map(row => row.wordId));
@@ -82,7 +87,7 @@ export async function reconcile(database: WordFlowDatabase, session: RecallSessi
   const local = await database.wordbookMembers.bulkGet(ids.map(id => [session.wordbookId, id]));
   const crossBookMembers = new Set<WordId>();
   if (session.scope === 'allWordbooks') {
-    const foreign = remaining.filter((row, i) => !local[i] && row.task === 'review');
+    const foreign = remaining.filter((_, i) => !local[i] && hasLearnedRecall(cards[i]));
     if (foreign.length) {
       const books = new Set(await database.wordbooks.toCollection().primaryKeys());
       await database.wordbookMembers.where('wordId').anyOf(foreign.map(row => row.wordId)).each(member => {
@@ -91,23 +96,28 @@ export async function reconcile(database: WordFlowDatabase, session: RecallSessi
     }
   }
   const source = recallSource(session.id, session.queue[0]?.task);
-  const day = source === 'daily' ? await readRecallDay(database, settings, at) : null;
+  const day = source === 'daily' ? snapshot ?? await readRecallDay(database, settings, at) : null;
   const budget = day && { ...day.plan.remaining };
   const pending: RecallItem[] = [];
   for (const [i, row] of remaining.entries()) {
-    if (!local[i] && !(row.task === 'review' && crossBookMembers.has(row.wordId))) continue;
+    if (!local[i] && !crossBookMembers.has(row.wordId)) continue;
+    const card = cards[i];
     const repeat = seen.has(row.wordId);
-    if (source === 'selected' && !repeat) {
-      const task = selectedRecallTask(cards[i], +at);
+    if (day && budget) {
+      if (repeat && await isSessionRepeat(database, session.id, card)) {
+        pending.push(row);
+      } else {
+        const task = dailyRecallTask(card, +at, day.dailyNewRatings);
+        if (task !== null && takeDailyRecallSlot(row.wordId, task, day.done, budget)) {
+          pending.push(task === row.task ? row : { ...row, task });
+        }
+      }
+    } else if (repeat ? hasLearnedRecall(card) : source === 'selected') {
+      const task = repeat ? row.task : selectedRecallTask(card, +at);
       pending.push(task === row.task ? row : { ...row, task });
-      continue;
+    } else if (!repeat && selectedRecallTask(card, +at) === row.task) {
+      pending.push(row);
     }
-    if (!stillEligible(row, cards[i], repeat, at)) continue;
-    if (!repeat && row.task !== 'earlyReview' && day && budget) {
-      if (day.done[row.task].has(row.wordId) || budget[row.task] <= 0) continue;
-      budget[row.task]--;
-    }
-    pending.push(row);
   }
   if (!pending.length) {
     return { session: complete({ ...session, queue: history }, at), card: undefined };

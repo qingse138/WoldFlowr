@@ -53,7 +53,7 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
   }
 
   async function checkpoint(session: RecallSession, settings: AppSettings, at: Date, continueLast: boolean) {
-    const checked = await inspectRecallCheckpoint(database, session, settings, at, continueLast);
+    const checked = await inspectRecallCheckpoint(database, session, settings, at, { continueLast });
     if (checked.session !== session) await database.learningSessions.put(checked.session);
     return checked;
   }

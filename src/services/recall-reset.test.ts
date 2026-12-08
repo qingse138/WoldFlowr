@@ -5,6 +5,7 @@ import { createWordId } from '../lib/word-identity';
 import { createDailyRecallPlanService } from './daily-recall-plan';
 import { createRecallResetService } from './recall-reset';
 import { createRecallSessionService, type RecallSessionView } from './recall-sessions';
+import { createWordLearningHistoryService } from './word-learning-history';
 import { appendWordbookMembers } from './wordbook-data';
 import { createWordbookService } from './wordbooks';
 
@@ -69,7 +70,17 @@ describe('confirmed recall reset', () => {
     expect(await second.recallCards.get(apple)).toEqual(card);
     await expect(resets.resetWordRecall({ ...preview, confirmation: '', confirmed: true }))
       .rejects.toMatchObject({ code: 'confirmation-required' });
+
+    const { getWordLearningHistory } = createWordLearningHistoryService(second);
+    const beforeReset = await getWordLearningHistory(apple);
+    expect(beforeReset).toEqual({
+      recallCard: card,
+      spellingCard: spelling,
+      recall: { total: 1, items: [{ ...review, source: 'daily' }] },
+      spelling: { total: 1, items: [spellingLog] },
+    });
     expect(await resets.resetWordRecall({ ...preview, confirmed: true })).toEqual({ reset: 1, removedPending: 2 });
+    expect(await getWordLearningHistory(apple)).toEqual({ ...beforeReset, recallCard: null });
 
     expect(await second.recallCards.get(apple)).toBeUndefined();
     expect(await second.recallReviews.get(review.id)).toEqual(review);

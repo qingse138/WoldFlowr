@@ -2,7 +2,7 @@ import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
 import { createFsrsAdapter, type FsrsAdapter } from '../lib/fsrs';
-import { dailyRecallScope, hasLearnedRecall, isRecallDue } from '../lib/recall-policy';
+import { dailyRecallScope, dailyRecallTask, hasLearnedRecall, takeDailyRecallSlot } from '../lib/recall-policy';
 import type { AppSettings, LearningScope, RecallCard, RecallTask, WordbookId, WordId } from '../types';
 import { readRecallDay, recallDayTables } from './daily-recall-plan';
 import { readAppSettings } from './settings';
@@ -44,7 +44,7 @@ export function queueTables(database: WordFlowDatabase) {
 export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: WordbookId, settings: AppSettings,
     adapter: FsrsAdapter, at: Date, options: QueueOptions = {}): Promise<RecallQueue> {
   const { earlyWords } = options;
-  const { plan, done } = options.day ?? await readRecallDay(database, settings, at);
+  const { plan, done, dailyNewRatings } = options.day ?? await readRecallDay(database, settings, at);
   const { studyDate, targets, completed, remaining } = plan;
   const scope = earlyWords === undefined ? dailyRecallScope(settings) : 'wordbook';
   const result: RecallQueue = { studyDate, wordbookId, scope, targets, completed, items: [] };
@@ -61,16 +61,15 @@ export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: 
     return result;
   }
 
-  const { new: newLimit, review: reviewLimit } = remaining;
-  if (!newLimit && !reviewLimit) return result;
+  const budget = { ...remaining };
+  if (!budget.new && !budget.review && !done.new.size && !done.review.size) return result;
   const { wordIds, cards } = options.bookRecall ?? await readWordbookRecallCards(database, wordbookId);
   for (const [i, wordId] of wordIds.entries()) {
-    if (result.items.length >= newLimit) break;
-    if (!hasLearnedRecall(cards[i]) && !done.new.has(wordId)) {
+    if (!hasLearnedRecall(cards[i]) && takeDailyRecallSlot(wordId, 'new', done, budget)) {
       result.items.push({ wordId, task: 'new' });
     }
   }
-  if (!reviewLimit) return result;
+  if (!budget.review && !done.review.size && !dailyNewRatings.size) return result;
 
   let candidates: Array<RecallCard | undefined> = cards;
   if (scope === 'allWordbooks') {
@@ -82,15 +81,23 @@ export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: 
     });
     candidates = due.filter(card => eligible.has(card.wordId));
   }
-  const ranked: Array<{ card: RecallCard; probability: number }> = [];
+  const ranked: Array<{ card: RecallCard; task: 'new' | 'review'; probability: number }> = [];
   for (const card of candidates) {
-    if (!card || !isRecallDue(card, +at) || done.review.has(card.wordId)) continue;
+    if (!hasLearnedRecall(card)) continue;
+    const task = dailyRecallTask(card, +at, dailyNewRatings);
+    if (task === null || (!budget[task] && !done[task].has(card.wordId))) continue;
     const probability = adapter.retrievability(card.fsrs, at);
-    if (probability !== null) ranked.push({ card, probability });
+    if (probability !== null) ranked.push({ card, task, probability });
   }
   ranked.sort((a, b) => a.probability - b.probability || a.card.fsrs.dueAt - b.card.fsrs.dueAt ||
     (a.card.wordId < b.card.wordId ? -1 : a.card.wordId > b.card.wordId ? 1 : 0));
-  for (const { card } of ranked.slice(0, reviewLimit)) result.items.push({ wordId: card.wordId, task: 'review' });
+  const reviews: RecallItem[] = [];
+  for (const { card: { wordId }, task } of ranked) {
+    if (takeDailyRecallSlot(wordId, task, done, budget)) {
+      (task === 'new' ? result.items : reviews).push({ wordId, task });
+    }
+  }
+  result.items.push(...reviews);
   return result;
 }
 

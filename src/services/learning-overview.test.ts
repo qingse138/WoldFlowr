@@ -131,6 +131,7 @@ describe('learning overview, summaries and word history', () => {
     expect(first.recall.items.map(({ id, source }) => [id, source])).toEqual([['c', 'selected'], ['b', 'earlyReview']]);
     expect(first.spelling).toEqual({ total: 1, items: [spelling] });
     expect(await getWordLearningHistory(due, { recall: { offset: 2 }, spelling: { offset: 1 } })).toEqual({
+      recallCard: null, spellingCard: null,
       recall: { total: 3, items: [{ ...base, source: 'daily' }] }, spelling: { total: 1, items: [] },
     });
     await expect(getWordLearningHistory(due, { spelling: { limit: 0 } })).rejects.toMatchObject({ code: 'invalid-input' });

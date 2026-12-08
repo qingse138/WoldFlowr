@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WordFlowDatabase } from '../db/database';
+import { createFsrsAdapter } from '../lib/fsrs';
 import { createWordId } from '../lib/word-identity';
 import type { RecallReview } from '../types';
 import { createDailyRecallPlanService } from './daily-recall-plan';
@@ -45,6 +46,9 @@ describe('daily recall plans', () => {
     const rows = [saved, { ...saved, id: 'b', sessionId: 'second', rating: 'Good' },
       { ...saved, id: 'c', task: 'review' }, { ...saved, id: 'd', task: 'earlyReview' }] satisfies RecallReview[];
     await database.recallReviews.bulkAdd(rows);
+    const adapter = await createFsrsAdapter();
+    await database.recallCards.add({ wordId: apple, firstLearnedAt: +at, learningCount: 1, reviewCount: 0,
+      fsrs: adapter.review(apple, adapter.newCard(apple, at), 'Good', at) });
 
     expect(await plans.updateDailyRecallPlan({ newWordTarget: 0 })).toEqual({ studyDate: '2026-12-07',
       targets: { newWordTarget: 0, reviewTarget: 100 }, completed: { new: 1, review: 1, earlyReview: 1 },

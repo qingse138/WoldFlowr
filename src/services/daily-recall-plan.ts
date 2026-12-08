@@ -3,7 +3,7 @@ import { db } from '../db/instance';
 import { now } from '../lib/clock';
 import { defaultRecallTargets, recallDayProgress, recallSource } from '../lib/recall-policy';
 import { studyDateAt } from '../lib/study-day';
-import type { AppSettings, DailyTargets, RecallTask, StudyDate } from '../types';
+import type { AppSettings, DailyTargets, RecallReview, RecallTask, StudyDate, Timestamp, WordId } from '../types';
 import { readAppSettings } from './settings';
 
 type RecallTargets = Pick<DailyTargets, 'newWordTarget' | 'reviewTarget'>;
@@ -34,8 +34,22 @@ async function readTargets(database: WordFlowDatabase, settings: AppSettings, st
 
 async function readPlanProgress(database: WordFlowDatabase, studyDate: StudyDate, targets: DailyTargets) {
   const rows = await database.recallReviews.where('studyDate').equals(studyDate).toArray();
-  const { done, completed } = recallDayProgress(rows.filter(row =>
-    row.task === 'earlyReview' || recallSource(row.sessionId, row.task) === 'daily'));
+  const counted: RecallReview[] = [];
+  const dailyNewRatings = new Map<WordId, Timestamp>();
+  const selectedNewRatings = new Map<WordId, Timestamp>();
+  for (const row of rows) {
+    const source = recallSource(row.sessionId, row.task);
+    if (source === 'daily' || row.task === 'earlyReview') counted.push(row);
+    if (row.task !== 'new') continue;
+    const ratings = source === 'daily' ? dailyNewRatings : selectedNewRatings;
+    if (row.reviewedAt >= (ratings.get(row.wordId) ?? -Infinity)) ratings.set(row.wordId, row.reviewedAt);
+  }
+  for (const [wordId, ratedAt] of selectedNewRatings) {
+    // The existing ledger has no order between different sessions at the same timestamp.
+    const dailyNewAt = dailyNewRatings.get(wordId);
+    if (dailyNewAt !== undefined && ratedAt >= dailyNewAt) dailyNewRatings.delete(wordId);
+  }
+  const { done, completed } = recallDayProgress(counted);
   const { newWordTarget, reviewTarget } = targets;
   const plan: DailyRecallPlan = {
     studyDate, targets: { newWordTarget, reviewTarget }, completed,
@@ -44,7 +58,7 @@ async function readPlanProgress(database: WordFlowDatabase, studyDate: StudyDate
       review: Math.max(0, reviewTarget - completed.review),
     },
   };
-  return { plan, done };
+  return { plan, done, dailyNewRatings };
 }
 
 /** Read in a caller-owned transaction on the day tables. */

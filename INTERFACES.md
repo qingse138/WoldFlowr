@@ -297,12 +297,13 @@ resumeRecallSession(id: string): Promise<RecallSessionView>
 rateRecall(input: RecallScore): Promise<RecallReview>
 ```
 
-- `RecallQueue` 提供 `wordbookId`、`scope`、`studyDate`、`targets`（新词、复习目标）、`completed`（`new / review / earlyReview` 各自的去重完成量）和 `items: { wordId, task }[]`。目标依次取当天计划、设置默认值、20/100。完成量按设备本地学习日跨本汇总。当天计划的编辑接口留待 2B。
-- 传入当前本的 ID。省略 `earlyWords` 时先取本内新词，再取本内或跨本到期词。传入数组表示用户主动选择当前本中的提前复习词，空数组产生空队列。未来到期、已学习且仍在当前本的所选词才可进入提前复习。普通队列两个额度独立，提前复习使用单独任务类型。
+- `RecallQueue` 提供 `wordbookId`、`scope`、`studyDate`、`targets`（新词、复习目标）、`completed`（`new / review / earlyReview` 各自的去重完成量）和 `items: { wordId, task }[]`。目标依次取当天计划、设置默认值、20/100。完成量按设备本地学习日跨本汇总。
+- 传入当前本的 ID。省略 `earlyWords` 时，先按导入顺序取当前本的未学词，再取本内或跨本的已到期卡片。当日普通 `new` 评分对应当前卡片的学习阶段时，到期巩固继续归 `new`，排在到期 `review` 前。已计入对应任务的词可在剩余额度为 0 时继续，新增候选使用对应额度。跨本开关扩大已学到期卡片的范围，未学词和已重置词仅从当前本进入。
+- 传入 `earlyWords` 数组表示主动选择当前本中的提前复习词，空数组产生空队列。未来到期、已学习且仍在当前本的所选词才可进入提前复习。指定词或提前复习本身只更新卡片与评分历史，不取得普通任务的额度资格。跨日进入普通队列的已学到期卡按当天计划判定。
 - `startRecallSession` 优先恢复同起始本、同范围的活跃普通会话，可跨日。主动提前复习创建独立会话，恢复它时传原会话 ID。没有候选可创建时返回 `null`。每次成功评分后调用 `getRecallSession` 读取下一步。页面重新打开也用此函数。
 - `startSelectedRecallSession` 按选择顺序去重，从当前本的现有成员中创建独立会话。未学词为 `new`，已到期为 `review`，其余已学词为 `earlyReview`。未评分项按恢复或评分时的卡片状态重新分类，失效成员按现有检查点规则移出。无有效成员时返回 `null`。指定词更新全局背诵卡和历史，普通日计划保留自己的额度。指定词和主动提前复习均使用原会话 ID 继续。
 - `RecallSessionView` 包含持久化的 `session` 和 `source`（`daily`、`selected`、`earlyReview`）。`state === 'ready'` 时 `current` 包含 `wordId`、`task`、不透明的 `operationId` 和按 Again、Hard、Good、Easy 排列的 `preview: { rating, fsrs }[]`。预览采用展示时刻，实际调度采用评分时刻。其他状态的 `current` 均为 `null`。界面应把会话 ID 作为不透明字符串使用。
-- `awaiting-continuation` 表示最后一个词仍需巩固。保持界面暂停，用户明确点击「继续巩固」后调用 `resumeRecallSession`。再次评 Again 或 Hard 可再次暂停。`completed` 表示队列已结束。`book-changed`、`scope-changed` 保留断点，切回原词本或原范围后可恢复。`book-deleted` 保留历史，需在现存本内开始其他会话。
+- `awaiting-continuation` 表示最后一个词仍需巩固。保持界面暂停，用户明确点击「继续巩固」后调用 `resumeRecallSession`。Again 后会话内的间隔巩固保留原 `task`，跨日时按实际评分日写入流水。未评分的计划项按当前学习日、成员、卡片和额度对账，`task` 可以改变。`completed` 表示队列已结束。`book-changed`、`scope-changed` 保留断点，切回原词本或原范围后可恢复。`book-deleted` 保留历史，需在现存本内开始其他会话。
 - 评分传入 `{ sessionId, operationId, rating, activeDurationMs? }`。操作标识取自本次展示。可选时长为本次展示实际在前台的毫秒增量，非负安全整数，默认 0。界面随页面可见性暂停和恢复计时。服务只在评分成功提交时累计用时，单次最多计 60,000 毫秒。重试使用原标识和评分，返回同一条流水和同一次时长累计。刷新后得到的相同展示可沿用同一个标识。
 - `RecallError.code` 为 `stale-operation` 时丢弃旧展示，重新读取会话；`settings-changed` 表示调度器准备期间保持率发生变化，重新读取；`book-changed` 表示启动请求的起始本已切换；`session-not-found` 表示未找到对应背诵会话；`invalid-input` 表示评分请求无效。目标本不存在时启动和队列查询抛出既有的 `WordbookError('wordbook-not-found')`。存储失败会使整个评分事务回滚。
 
@@ -335,7 +336,7 @@ getHomeLearningData(): Promise<HomeLearningData>
 - 以设备本地学习日为单位，计划对所有词本共用。已有当日计划优先，其次使用已配置的默认目标。初始新词 20、复习 100。每次可更新一项或两项，值为非负安全整数。拼写目标保留当日已有值或设置值，均缺省时以 0 填充现有记录结构。
 - `completed.new` 和 `completed.review` 取普通队列在实际评分学习日内、按 `WordId` 和任务去重的流水。`completed.earlyReview` 另计所有提前复习的去重词数。调低目标时实际完成量保留，`remaining` 最小为 0。单词状态重置后历史评分仍参与原学习日的计划完成统计。
 - 编辑界面可传入显示时的 `studyDate`。学习日变化时返回 `DailyRecallPlanError('study-date-changed')`，应重新读取。无效输入返回 `invalid-input`。读写均使用当前的日界线。
-- 首页返回 `wordbook`、`progress { total, learned, unlearned, mastered, due, percent }`、`plan` 和 `available { new, review }`。`progress` 统计当前本，`percent` 为 0–100，空本为 0。`available` 是当前时刻、范围及额度下新建普通队列的实际候选数。尚未选中有效词本时返回 `wordbook: null`，进度与可学数量均为 0。
+- 首页返回 `wordbook`、`progress { total, learned, unlearned, mastered, due, percent }`、`plan` 和 `available { new, review }`。`progress` 统计当前本，`percent` 为 0–100，空本为 0。`available` 是当前时刻、范围及额度下新建普通队列的实际候选数，包含可继续巩固或重新学习的已计数词。`plan.remaining` 可为 0，此时仍应根据 `action` 启用学习入口，并使用 `available` 显示可学数量。尚未选中有效词本时返回 `wordbook: null`，进度与可学数量均为 0。
 - `action` 取 `continue`、`start` 或 `none`。`continuation` 为当前本与范围的有效普通断点，包含 `sessionId`、`state` 和按任务去重的 `pending`。选继续时按 ID 打开会话，用户明确继续巩固时调用 `resumeRecallSession`。首页读取会预判断点是否仍有可用任务，实际推进和写入交给会话服务。保持率并发修改时可收到 `RecallError('settings-changed')` 并重读。
 
 ```ts
@@ -354,7 +355,7 @@ listLearningWords(wordbookId: WordbookId, options?: LearningWordListOptions): Pr
 - `options.search` 为不区分大小写的子串，匹配英文拼写或简要中文释义。释义取个人释义首个非空行，缺省时取内置释义首个非空行。结果使用精确 `WordId`，仅大小写有别的条目保持独立。
 - `filter` 可为 `all`、`learned`、`unlearned`、`due`、`mastered`、`unpracticed`、`practiced`、`spellingIncorrect`，默认 `all`。`sort` 可为 `alphabetical`、`importOrder`、`learnedAt`、`dueAt`、`familiarity`，默认 `importOrder`。`direction` 默认 `asc`，也可传 `desc`。相同值按导入位置和词标识稳定排列，日期缺失排在末尾。熟练程度按未学习、已学习、已熟练从低到高，同组按 FSRS 稳定性排序。
 - 返回 `{ total, items }`。`total` 为整个目标本内搜索、筛选后的数量。按照筛选和排序结果分页，`offset` 默认 0，`limit` 默认 100，范围 1–500。每行有 `wordId`、`word`、`position`、`translation`、`recallStatus`、`spellingStatus`、`firstLearnedAt`、`nextReviewAt` 和 `isDue`。参数无效或词本失效时抛出对应的 `WordbookError`。
-- 首页与词表共用状态口径。首次有效背诵评分后为已学习，词表 `recallStatus: 'learning'` 表示已学习且当前处于学习或重学阶段。处于 FSRS `review` 的已学词为 `mastered`，未评分的词为 `unlearned`。`isDue` 表示已学习且下次复习时间 `<=` 当前时刻，可以与已熟练同时成立。今日可复习数另受范围、额度及当天评分去重约束。拼写状态取独立拼写卡，缺卡视作 `unpracticed`。
+- 首页与词表共用状态口径。首次有效背诵评分后为已学习，词表 `recallStatus: 'learning'` 表示已学习且当前处于学习或重学阶段。处于 FSRS `review` 的已学词为 `mastered`，无已学卡片的词为 `unlearned`。`isDue` 表示已学习且下次复习时间 `<=` 当前时刻，可以与已熟练同时成立。首页的实际可学数量同时应用普通队列的任务归属、范围及额度规则。拼写状态取独立拼写卡，缺卡视作 `unpracticed`。
 - 批量复制、移动、移出成员沿用 `copyWordbookWords`、`moveWordbookWords`、`removeWordbookWords`。传入选中的 `WordId`。移出只删当前本的成员关系，保留全局学习记录和个人内容。单词详情用 `getWordDetails` 和词历史查询，所选词学习用 `startSelectedRecallSession`。
 
 ```ts
@@ -372,7 +373,7 @@ resetWordRecall(input: Pick<RecallResetPreview, 'wordbookId' | 'wordIds' | 'conf
 ```
 
 - 操作者明确确认当前背诵进度和排程的清除后，将原预览和 `confirmed: true` 一并提交。`confirmation` 为服务生成的不透明快照。服务在同一事务内重新核对卡片、共享词本及受影响的待办；需要重新确认时返回 `RecallResetError('preview-changed')`，缺少确认时返回 `confirmation-required`。
-- 重置清除同一 `WordId` 的全局背诵卡和活跃背诵会话中该词的未评分项。评分前缀、评分历史、计划完成量、历史会话用时、拼写卡和流水、成员、词条和笔记均保留。界面刷新各受影响词本的进度和词表。已打开的旧评分操作按现有 `stale-operation` 路径重新读取。
+- 重置清除同一 `WordId` 的全局背诵卡和活跃背诵会话中该词的未评分项。评分前缀、评分历史、计划完成量、历史会话用时、拼写卡和流水、成员、词条和笔记均保留。重置词作为当前本的未学候选，若已计入当日普通 `new` 任务，再次学习沿用原完成量。界面刷新各受影响词本的进度、词表和词条详情。已打开的旧评分操作按现有 `stale-operation` 路径重新读取。
 
 ## 学习总结与单词历史
 
@@ -388,7 +389,7 @@ getWordLearningHistory(wordId: WordId, options?: {
 
 - `summary.newLearned` 是该会话内有效 `new` 评分覆盖的词数。复习 `reviewed` 按词去重并包含 `earlyReviewed`。`ratings` 统计每次成功提交的评分，包括同一词的巩固评分。`activeDurationMs` 为持久化会话前台时长，跨日仍按会话累计。`studyDate` 是会话起始日，`todayPlan` 给出读取时的学习日目标和剩余目标。
 - 总结还提供 `state` 和未评分 `pending`，按 new、review、earlyReview 各自去重。暂停或删除起始本时，使用保存的断点；当前可继续时，按最新成员、卡片和额度计算。已提交的历史可在删除起始本后查询。
-- 词历史返回 `recall`、`spelling` 两个独立的 `{ total, items }`，按评分时间倒序，同一时间按流水 ID 倒序。背诵流水附带 `source`。两个分页分别设置，默认从 0 取 50 条，各允许 1–500。按精确标识查询，成员或词本移除后仍可读取保留的流水。
+- 词历史在同一只读事务中返回 `recallCard: RecallCard | null`、`spellingCard: SpellingCard | null` 和 `recall`、`spelling` 两个独立的 `{ total, items }`。当前卡片缺失时对应值为 `null`。确认背诵重置后 `recallCard` 为 `null`，仍可读取背诵与拼写流水，以及已有的 `spellingCard`。两个分页分别设置，默认从 0 取 50 条，各允许 1–500。流水按评分时间倒序，同一时间按流水 ID 倒序，背诵流水附带 `source`。按精确标识查询，成员或词本移除后仍可读取保留的数据。
 
 ## 服务测试入口
 

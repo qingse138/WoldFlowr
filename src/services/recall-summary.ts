@@ -33,9 +33,8 @@ export function createRecallSummaryService(database: WordFlowDatabase, clock = n
           .between([sessionId, Dexie.minKey], [sessionId, Dexie.maxKey], true, true).toArray(),
       ]);
       const at = clock();
-      const [checked, { plan }] = await Promise.all([
-        inspectRecallCheckpoint(database, session, settings, at), readRecallDay(database, settings, at),
-      ]);
+      const day = await readRecallDay(database, settings, at);
+      const checked = await inspectRecallCheckpoint(database, session, settings, at, { day });
       const ratings: Record<RecallRating, number> = { Again: 0, Hard: 0, Good: 0, Easy: 0 };
       for (const row of rows) ratings[row.rating]++;
       const { done, completed } = recallDayProgress(rows);
@@ -43,7 +42,7 @@ export function createRecallSummaryService(database: WordFlowDatabase, clock = n
       return { sessionId, wordbookId: session.wordbookId, studyDate: session.studyDate,
         source: recallSource(session.id, session.queue[0]?.task), state: checked.state,
         newLearned: completed.new, reviewed: new Set([...done.review, ...done.earlyReview]).size,
-        earlyReviewed: completed.earlyReview, ratings, activeDurationMs: session.activeDurationMs, pending, todayPlan: plan };
+        earlyReviewed: completed.earlyReview, ratings, activeDurationMs: session.activeDurationMs, pending, todayPlan: day.plan };
     });
   }
 

@@ -2,13 +2,15 @@ import { Dexie, type Collection } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { recallSource, type RecallSource } from '../lib/recall-policy';
-import type { RecallReview, SpellingReview, WordId } from '../types';
+import type { RecallCard, RecallReview, SpellingCard, SpellingReview, WordId } from '../types';
 import { RecallError } from './recall-queue';
 
 interface HistoryPageOptions { offset?: number; limit?: number }
 interface HistoryPage<T> { total: number; items: T[] }
 
 export interface WordLearningHistory {
+  recallCard: RecallCard | null;
+  spellingCard: SpellingCard | null;
   recall: HistoryPage<RecallReview & { source: RecallSource }>;
   spelling: HistoryPage<SpellingReview>;
 }
@@ -25,18 +27,27 @@ async function readHistoryPage<T, TInsert>(query: Collection<T, string, TInsert>
 }
 
 export function createWordLearningHistoryService(database: WordFlowDatabase) {
+  const tables = [database.recallCards, database.spellingCards, database.recallReviews, database.spellingReviews];
+
   function getWordLearningHistory(wordId: WordId,
       options: { recall?: HistoryPageOptions; spelling?: HistoryPageOptions } = {}): Promise<WordLearningHistory> {
-    return database.transaction('r', [database.recallReviews, database.spellingReviews], async () => {
+    return database.transaction('r', tables, async () => {
       const from = [wordId, Dexie.minKey];
       const to = [wordId, Dexie.maxKey];
-      const [recall, spelling] = await Promise.all([
+      const [recallCard, spellingCard, recall, spelling] = await Promise.all([
+        database.recallCards.get(wordId),
+        database.spellingCards.get(wordId),
         readHistoryPage(database.recallReviews.where('[wordId+reviewedAt]').between(from, to, true, true), options.recall),
         readHistoryPage(database.spellingReviews.where('[wordId+reviewedAt]').between(from, to, true, true), options.spelling),
       ]);
-      return { spelling, recall: { total: recall.total, items: recall.items.map(row => ({
-        ...row, source: recallSource(row.sessionId, row.task),
-      })) } };
+      return {
+        recallCard: recallCard ?? null,
+        spellingCard: spellingCard ?? null,
+        spelling,
+        recall: { total: recall.total, items: recall.items.map(row => ({
+          ...row, source: recallSource(row.sessionId, row.task),
+        })) },
+      };
     });
   }
 

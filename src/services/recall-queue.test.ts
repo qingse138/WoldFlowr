@@ -68,10 +68,10 @@ describe('recall queue', () => {
     await createSettingsService(database).updateSettings({
       defaultDailyTargets: { newWordTarget: 2, reviewTarget: 2, spellingTarget: 0 },
     });
-    expect((await queue()).items.map(row => row.wordId)).toEqual([b, c]);
+    expect((await queue()).items.map(row => row.wordId)).toEqual([b, a, c, d]);
     await database.dailyPlans.put({ studyDate, newWordTarget: 0, reviewTarget: 0, spellingTarget: 0 });
     const result = await queue();
-    expect(result.items).toEqual([]);
+    expect(result.items).toEqual([{ wordId: a, task: 'new' }, { wordId: d, task: 'review' }]);
     expect(result.completed).toEqual({ new: 1, review: 1, earlyReview: 1 });
     expect(await database.recallReviews.count()).toBe(5);
   });

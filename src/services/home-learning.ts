@@ -50,7 +50,7 @@ export function createHomeLearningService(database: WordFlowDatabase, clock = no
         due: cards.filter(card => isRecallDue(card, +at)).length };
       const queue = await selectRecallQueue(database, book.id, settings, adapter, at, { day, bookRecall });
       const { new: newCount, review } = recallDayProgress(queue.items).completed;
-      const checked = saved?.mode === 'recall' && await inspectRecallCheckpoint(database, saved, settings, at);
+      const checked = saved?.mode === 'recall' && await inspectRecallCheckpoint(database, saved, settings, at, { day });
       const continuation: HomeLearningData['continuation'] = checked &&
         (checked.state === 'ready' || checked.state === 'awaiting-continuation') ? {
           sessionId: checked.session.id, state: checked.state,
