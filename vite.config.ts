@@ -1,6 +1,6 @@
 import react from '@vitejs/plugin-react';
 import { loadEnv } from 'vite';
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 import { normalizeBasePath } from './config/vite-base.js';
 
 export default defineConfig(({ mode }) => {
@@ -12,6 +12,7 @@ export default defineConfig(({ mode }) => {
     test: {
       environment: 'node',
       setupFiles: ['fake-indexeddb/auto'],
+      exclude: [...configDefaults.exclude, 'e2e/**'],
     },
   };
 });

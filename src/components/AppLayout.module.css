@@ -1,0 +1,21 @@
+.shell {
+  min-height: 100dvh;
+  background: var(--bg);
+}
+
+.main {
+  min-height: 100dvh;
+  padding-bottom: calc(var(--safe-bottom) + 28px);
+}
+
+.withTabBar {
+  padding-bottom: calc(var(--tabbar-h) + var(--safe-bottom) + 28px);
+}
+
+@media (min-width: 960px) {
+  .main,
+  .withTabBar {
+    padding-left: var(--sidebar-w);
+    padding-bottom: 40px;
+  }
+}

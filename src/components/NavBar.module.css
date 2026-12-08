@@ -1,0 +1,61 @@
+.bar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: var(--surface-translucent);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-bottom: 1px solid var(--separator);
+  padding-top: var(--safe-top);
+}
+
+.inner {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  min-height: calc(var(--navbar-h) + 8px);
+  padding: 4px max(8px, var(--safe-right)) 4px max(8px, var(--safe-left));
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.backButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: var(--touch);
+  min-width: var(--touch);
+  padding: 0 8px 0 4px;
+  border-radius: var(--radius-control);
+  color: var(--primary);
+  font-size: var(--text-subhead);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.backButton:active {
+  opacity: 0.7;
+}
+
+.center {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.title {
+  font-size: var(--text-headline);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}

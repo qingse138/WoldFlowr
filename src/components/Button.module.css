@@ -1,0 +1,76 @@
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: var(--touch);
+  padding: 0 18px;
+  border-radius: var(--radius-control);
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background-color 140ms ease, opacity 140ms ease, color 140ms ease;
+}
+
+.button:disabled {
+  opacity: 0.52;
+}
+
+.fullWidth {
+  width: 100%;
+}
+
+.compact {
+  padding: 0 14px;
+  font-size: var(--text-footnote);
+}
+
+.primary {
+  background: var(--gradient);
+  color: var(--on-primary);
+}
+
+.primary:hover:not(:disabled) {
+  opacity: 0.94;
+}
+
+.primary:active:not(:disabled) {
+  background: var(--primary-pressed);
+}
+
+.secondary {
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+
+.secondary:active:not(:disabled) {
+  opacity: 0.82;
+}
+
+.plain {
+  background: transparent;
+  color: var(--primary);
+}
+
+.plain:active:not(:disabled) {
+  opacity: 0.7;
+}
+
+.danger {
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.danger:active:not(:disabled) {
+  background: var(--danger-pressed);
+}
+
+.dangerTint {
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+
+.dangerTint:active:not(:disabled) {
+  opacity: 0.82;
+}
