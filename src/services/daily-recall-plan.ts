@@ -1,7 +1,7 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
-import { defaultRecallTargets, recallDayProgress } from '../lib/recall-policy';
+import { defaultRecallTargets, recallDayProgress, recallSource } from '../lib/recall-policy';
 import { studyDateAt } from '../lib/study-day';
 import type { AppSettings, DailyTargets, RecallTask, StudyDate } from '../types';
 import { readAppSettings } from './settings';
@@ -34,7 +34,8 @@ async function readTargets(database: WordFlowDatabase, settings: AppSettings, st
 
 async function readPlanProgress(database: WordFlowDatabase, studyDate: StudyDate, targets: DailyTargets) {
   const rows = await database.recallReviews.where('studyDate').equals(studyDate).toArray();
-  const { done, completed } = recallDayProgress(rows);
+  const { done, completed } = recallDayProgress(rows.filter(row =>
+    row.task === 'earlyReview' || recallSource(row.sessionId, row.task) === 'daily'));
   const { newWordTarget, reviewTarget } = targets;
   const plan: DailyRecallPlan = {
     studyDate, targets: { newWordTarget, reviewTarget }, completed,

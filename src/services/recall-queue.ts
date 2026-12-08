@@ -2,6 +2,7 @@ import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
 import { createFsrsAdapter, type FsrsAdapter } from '../lib/fsrs';
+import { dailyRecallScope, hasLearnedRecall, isRecallDue } from '../lib/recall-policy';
 import type { AppSettings, LearningScope, RecallCard, RecallTask, WordbookId, WordId } from '../types';
 import { readRecallDay, recallDayTables } from './daily-recall-plan';
 import { readAppSettings } from './settings';
@@ -38,7 +39,7 @@ export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: 
     adapter: FsrsAdapter, at: Date, earlyWords?: readonly WordId[]): Promise<RecallQueue> {
   const { plan, done } = await readRecallDay(database, settings, at);
   const { studyDate, targets, completed, remaining } = plan;
-  const scope = settings.reviewAcrossWordbooks && earlyWords === undefined ? 'allWordbooks' : 'wordbook';
+  const scope = earlyWords === undefined ? dailyRecallScope(settings) : 'wordbook';
   const result: RecallQueue = { studyDate, wordbookId, scope, targets, completed, items: [] };
 
   if (earlyWords !== undefined) {
@@ -46,7 +47,7 @@ export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: 
     const members = await database.wordbookMembers.bulkGet(ids.map(id => [wordbookId, id]));
     const cards = await database.recallCards.bulkGet(ids);
     cards.forEach((card, i) => {
-      if (members[i] && card && card.firstLearnedAt !== null && card.fsrs.dueAt > +at) {
+      if (members[i] && hasLearnedRecall(card) && card.fsrs.dueAt > +at) {
         result.items.push({ wordId: card.wordId, task: 'earlyReview' });
       }
     });
@@ -59,7 +60,7 @@ export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: 
   const cards = await database.recallCards.bulkGet(members.map(row => row.wordId));
   for (const [i, member] of members.entries()) {
     if (result.items.length >= newLimit) break;
-    if (cards[i]?.firstLearnedAt == null && !done.new.has(member.wordId)) {
+    if (!hasLearnedRecall(cards[i]) && !done.new.has(member.wordId)) {
       result.items.push({ wordId: member.wordId, task: 'new' });
     }
   }
@@ -77,7 +78,7 @@ export async function selectRecallQueue(database: WordFlowDatabase, wordbookId: 
   }
   const ranked: Array<{ card: RecallCard; probability: number }> = [];
   for (const card of candidates) {
-    if (!card || card.firstLearnedAt === null || card.fsrs.dueAt > +at || done.review.has(card.wordId)) continue;
+    if (!card || !isRecallDue(card, +at) || done.review.has(card.wordId)) continue;
     const probability = adapter.retrievability(card.fsrs, at);
     if (probability !== null) ranked.push({ card, probability });
   }

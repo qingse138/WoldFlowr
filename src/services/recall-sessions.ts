@@ -1,12 +1,14 @@
-import { Dexie } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
 import { createFsrsAdapter, type FsrsAdapter } from '../lib/fsrs';
-import { scoredRecallCard } from '../lib/recall-policy';
+import {
+  earlyRecallIdPrefix, maxRecallPresentationMs, recallSource, scoredRecallCard, selectedRecallIdPrefix, selectedRecallTask,
+  type RecallSource,
+} from '../lib/recall-policy';
 import { studyDateAt } from '../lib/study-day';
-import type { AppSettings, RecallCard, RecallRating, RecallReview, WordbookId, WordId } from '../types';
-import { advance, reconcile, type RecallSession } from './recall-checkpoint';
+import type { AppSettings, LearningScope, RecallCard, RecallRating, RecallReview, WordbookId, WordId } from '../types';
+import { advance, findActiveDailyRecall, inspectRecallCheckpoint, type RecallSession } from './recall-checkpoint';
 import { checkCurrentBook, queueTables, RecallError, selectRecallQueue, type RecallItem } from './recall-queue';
 import { readAppSettings } from './settings';
 
@@ -14,7 +16,7 @@ interface Presentation extends RecallItem {
   operationId: string;
   preview: ReturnType<FsrsAdapter['preview']>;
 }
-export type RecallSessionView = { session: RecallSession } & (
+export type RecallSessionView = { session: RecallSession; source: RecallSource } & (
   | { state: 'ready'; current: Presentation }
   | { state: 'completed' | 'awaiting-continuation' | 'book-changed' | 'book-deleted' | 'scope-changed'; current: null }
 );
@@ -55,55 +57,59 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
   }
 
   async function checkpoint(session: RecallSession, settings: AppSettings, at: Date, continueLast: boolean) {
-    if (session.status === 'completed') return { state: 'completed', session } as const;
-    if (!await database.wordbooks.get(session.wordbookId)) return { state: 'book-deleted', session } as const;
-    if (settings.activeWordbookId !== session.wordbookId) return { state: 'book-changed', session } as const;
-    const scope = settings.reviewAcrossWordbooks ? 'allWordbooks' : 'wordbook';
-    if (session.queue[0]?.task !== 'earlyReview' && session.scope !== scope) {
-      return { state: 'scope-changed', session } as const;
-    }
-    const checked = await reconcile(database, session, settings, at);
+    const checked = await inspectRecallCheckpoint(database, session, settings, at, continueLast);
     if (checked.session !== session) await database.learningSessions.put(checked.session);
-    if (checked.session.status === 'completed') return { state: 'completed', session: checked.session } as const;
-    const { queue, position } = checked.session;
-    if (!continueLast && queue[position].wordId === queue[position - 1]?.wordId) {
-      return { state: 'awaiting-continuation', session: checked.session } as const;
-    }
-    return { state: 'ready', ...checked } as const;
+    return checked;
   }
 
   async function view(session: RecallSession, settings: AppSettings, adapter: FsrsAdapter, at: Date,
       continueLast = false): Promise<RecallSessionView> {
     const checked = await checkpoint(session, settings, at, continueLast);
-    if (checked.state !== 'ready') return { state: checked.state, session: checked.session, current: null };
+    const source = recallSource(session.id, session.queue[0]?.task);
+    if (checked.state !== 'ready') return { state: checked.state, session: checked.session, source, current: null };
     const item = checked.session.queue[checked.session.position];
     const fsrs = checked.card?.fsrs ?? adapter.newCard(item.wordId, at);
-    return { state: 'ready', session: checked.session, current: { ...item,
+    return { state: 'ready', session: checked.session, source, current: { ...item,
       operationId: operationId(checked.session, checked.card, settings.desiredRetention),
       preview: adapter.preview(item.wordId, fsrs, at) } };
+  }
+
+  async function saveSession(wordbookId: WordbookId, scope: LearningScope, items: RecallItem[], source: RecallSource,
+      settings: AppSettings, adapter: FsrsAdapter, at: Date) {
+    if (!items.length) return null;
+    const prefix = source === 'selected' ? selectedRecallIdPrefix : source === 'earlyReview' ? earlyRecallIdPrefix : '';
+    const session: RecallSession = { id: prefix + crypto.randomUUID(), wordbookId, scope,
+      studyDate: studyDateAt(at, settings.dayBoundaryMinutes), queue: items, position: 0, mode: 'recall', status: 'active',
+      startedAt: +at, updatedAt: +at, completedAt: null, activeDurationMs: 0 };
+    await database.learningSessions.add(session);
+    return view(session, settings, adapter, at);
   }
 
   function startRecallSession(wordbookId: WordbookId, earlyWords?: readonly WordId[]) {
     return withScheduler(async (settings, adapter, at) => {
       await checkCurrentBook(database, settings, wordbookId);
       if (earlyWords === undefined) {
-        const scope = settings.reviewAcrossWordbooks ? 'allWordbooks' : 'wordbook';
-        const prefix = [wordbookId, 'recall', scope, 'active'];
-        const existing = await database.learningSessions.where('[wordbookId+mode+scope+status+updatedAt]')
-          .between([...prefix, Dexie.minKey], [...prefix, Dexie.maxKey]).reverse()
-          .filter(row => row.mode === 'recall' && row.queue[0]?.task !== 'earlyReview').first();
+        const existing = await findActiveDailyRecall(database, wordbookId, settings);
         if (existing?.mode === 'recall') {
           const restored = await view(existing, settings, adapter, at);
           if (restored.state !== 'completed') return restored;
         }
       }
       const selection = await selectRecallQueue(database, wordbookId, settings, adapter, at, earlyWords);
-      if (!selection.items.length) return null;
-      const session: RecallSession = { id: crypto.randomUUID(), wordbookId, scope: selection.scope,
-        studyDate: selection.studyDate, queue: selection.items, position: 0, mode: 'recall', status: 'active',
-        startedAt: +at, updatedAt: +at, completedAt: null, activeDurationMs: 0 };
-      await database.learningSessions.add(session);
-      return view(session, settings, adapter, at);
+      return saveSession(wordbookId, selection.scope, selection.items, earlyWords === undefined ? 'daily' : 'earlyReview',
+        settings, adapter, at);
+    });
+  }
+
+  function startSelectedRecallSession(wordbookId: WordbookId, wordIds: readonly WordId[]) {
+    const ids = [...new Set(wordIds)];
+    return withScheduler(async (settings, adapter, at) => {
+      await checkCurrentBook(database, settings, wordbookId);
+      const [members, cards] = await Promise.all([
+        database.wordbookMembers.bulkGet(ids.map(wordId => [wordbookId, wordId])), database.recallCards.bulkGet(ids),
+      ]);
+      const items = ids.flatMap((wordId, i) => members[i] ? [{ wordId, task: selectedRecallTask(cards[i], +at) }] : []);
+      return saveSession(wordbookId, 'wordbook', items, 'selected', settings, adapter, at);
     });
   }
 
@@ -140,12 +146,13 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
         reviewedAt: +at, studyDate: studyDateAt(at, settings.dayBoundaryMinutes) };
       await database.recallCards.put(scoredRecallCard(card, review, fsrs));
       await database.recallReviews.add(review);
-      await database.learningSessions.put(advance(checked.session, rating, at, activeDurationMs));
+      await database.learningSessions.put(advance(checked.session, rating, at, Math.min(activeDurationMs, maxRecallPresentationMs)));
       return review;
     });
   }
 
-  return { startRecallSession, getRecallSession, resumeRecallSession, rateRecall };
+  return { startRecallSession, startSelectedRecallSession, getRecallSession, resumeRecallSession, rateRecall };
 }
 
-export const { startRecallSession, getRecallSession, resumeRecallSession, rateRecall } = createRecallSessionService(db);
+export const { startRecallSession, startSelectedRecallSession, getRecallSession, resumeRecallSession, rateRecall } =
+  createRecallSessionService(db);

@@ -4,6 +4,7 @@ import { WordFlowDatabase } from '../db/database';
 import * as fsrsModule from '../lib/fsrs';
 import { createWordId } from '../lib/word-identity';
 import type { RecallRating } from '../types';
+import { createDailyRecallPlanService } from './daily-recall-plan';
 import { createRecallSessionService, type RecallSessionView } from './recall-sessions';
 import { createSettingsService } from './settings';
 import { createWordbookService } from './wordbooks';
@@ -39,6 +40,66 @@ async function start(count: number) {
 function request(view: ReturnType<typeof ready>, rating: RecallRating = 'Good') {
   return { sessionId: view.session.id, operationId: view.current.operationId, rating, activeDurationMs: 500 };
 }
+
+describe('recall outside the daily plan', () => {
+  it('honors selection order and the actual task type while both daily quotas are zero', async () => {
+    await appendWordbookMembers(one, book, ids.slice(0, 4));
+    await seedLearned(ids[1], +at);
+    await seedLearned(ids[2]);
+    const plans = createDailyRecallPlanService(one, () => at);
+    await plans.updateDailyRecallPlan({ newWordTarget: 0, reviewTarget: 0 });
+
+    const first = ready(await service.startSelectedRecallSession(book, [ids[2], ids[0], ids[2], ids[1], ids[4]]));
+    expect(first.source).toBe('selected');
+    expect(first.session.queue).toEqual([
+      { wordId: ids[2], task: 'earlyReview' }, { wordId: ids[0], task: 'new' }, { wordId: ids[1], task: 'review' },
+    ]);
+    let view: RecallSessionView = first;
+    for (const task of ['earlyReview', 'new', 'review']) {
+      const active = ready(view);
+      expect((await service.rateRecall(request(active))).task).toBe(task);
+      view = await service.getRecallSession(first.session.id);
+    }
+    expect(view).toMatchObject({ state: 'completed', source: 'selected' });
+    expect((await plans.getDailyRecallPlan()).completed).toEqual({ new: 0, review: 0, earlyReview: 1 });
+    expect(await service.startRecallSession(book)).toBeNull();
+    await plans.updateDailyRecallPlan({ newWordTarget: 1 });
+    const ordinary = ready(await service.startRecallSession(book));
+    expect(ordinary.source).toBe('daily');
+    expect(ordinary.current.wordId).toBe(ids[3]);
+    expect((await one.recallCards.get(ids[0]))?.firstLearnedAt).toBe(+at);
+  });
+
+  it('reclassifies an unscored selection if it becomes due, keeps wordbook scope and caps scored duration once', async () => {
+    await appendWordbookMembers(one, book, [ids[0]]);
+    await seedLearned(ids[0], +at + 1000);
+    const selected = ready(await service.startSelectedRecallSession(book, [ids[0]]));
+    expect(selected.current.task).toBe('earlyReview');
+    await createSettingsService(two).updateSettings({ reviewAcrossWordbooks: true });
+    at = new Date(+at + 1000);
+    await expect(service.rateRecall(request(selected))).rejects.toMatchObject({ code: 'stale-operation' });
+    const restored = ready(await createRecallSessionService(two, () => at).getRecallSession(selected.session.id));
+    expect(restored.source).toBe('selected');
+    expect(restored.current.task).toBe('review');
+    const score = { ...request(restored), activeDurationMs: 123_000 };
+    const review = await service.rateRecall(score);
+    expect(await service.rateRecall(score)).toEqual(review);
+    expect((await service.getRecallSession(selected.session.id)).session.activeDurationMs).toBe(60_000);
+  });
+
+  it('resumes the daily checkpoint even if a newer selected or early session is active', async () => {
+    const ordinary = await start(2);
+    await appendWordbookMembers(one, book, [ids[2]]);
+    await seedLearned(ids[2]);
+    at = new Date(+at + 1000);
+    const selected = ready(await service.startSelectedRecallSession(book, [ids[1]]));
+    const early = ready(await service.startRecallSession(book, [ids[2]]));
+    expect(early.source).toBe('earlyReview');
+    expect((await service.startRecallSession(book))?.session.id).toBe(ordinary.session.id);
+    await createWordbookService(two).removeWordbookWords(book, [ids[1]]);
+    expect(await service.getRecallSession(selected.session.id)).toMatchObject({ state: 'completed', source: 'selected' });
+  });
+});
 async function seedLearned(wordId = ids[0], dueAt = +at + 3600000) {
   const adapter = await fsrsModule.createFsrsAdapter();
   const before = new Date(+at - 86400000);

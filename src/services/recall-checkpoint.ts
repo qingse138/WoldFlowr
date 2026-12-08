@@ -1,10 +1,36 @@
+import { Dexie } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
-import { consolidationGap } from '../lib/recall-policy';
-import type { AppSettings, LearningSession, RecallCard, RecallRating, WordId } from '../types';
+import { consolidationGap, dailyRecallScope, hasLearnedRecall, recallSource, selectedRecallTask } from '../lib/recall-policy';
+import type { AppSettings, LearningSession, RecallCard, RecallRating, WordbookId, WordId } from '../types';
 import { readRecallDay } from './daily-recall-plan';
 import type { RecallItem } from './recall-queue';
 
 export type RecallSession = Extract<LearningSession, { mode: 'recall' }>;
+
+export function findActiveDailyRecall(database: WordFlowDatabase, wordbookId: WordbookId, settings: AppSettings) {
+  const prefix = [wordbookId, 'recall', dailyRecallScope(settings), 'active'];
+  return database.learningSessions.where('[wordbookId+mode+scope+status+updatedAt]')
+    .between([...prefix, Dexie.minKey], [...prefix, Dexie.maxKey]).reverse()
+    .filter(row => row.mode === 'recall' && recallSource(row.id, row.queue[0]?.task) === 'daily').first();
+}
+
+/** Read-only counterpart to the persisted checkpoint used when opening a session. */
+export async function inspectRecallCheckpoint(database: WordFlowDatabase, session: RecallSession,
+    settings: AppSettings, at: Date, continueLast = false) {
+  if (session.status === 'completed') return { state: 'completed', session } as const;
+  if (!await database.wordbooks.get(session.wordbookId)) return { state: 'book-deleted', session } as const;
+  if (settings.activeWordbookId !== session.wordbookId) return { state: 'book-changed', session } as const;
+  if (recallSource(session.id, session.queue[0]?.task) === 'daily' && session.scope !== dailyRecallScope(settings)) {
+    return { state: 'scope-changed', session } as const;
+  }
+  const checked = await reconcile(database, session, settings, at);
+  if (checked.session.status === 'completed') return { state: 'completed', session: checked.session } as const;
+  const { queue, position } = checked.session;
+  if (!continueLast && queue[position].wordId === queue[position - 1]?.wordId) {
+    return { state: 'awaiting-continuation', session: checked.session } as const;
+  }
+  return { state: 'ready', ...checked } as const;
+}
 
 export function complete(session: RecallSession, at: Date): RecallSession {
   return { ...session, status: 'completed', completedAt: +at, updatedAt: +at };
@@ -32,10 +58,8 @@ function gapBefore(history: RecallItem[], wordId: WordId) {
 }
 
 function stillEligible(item: RecallItem, card: RecallCard | undefined, repeated: boolean, at: Date) {
-  if (repeated) return card?.firstLearnedAt != null;
-  if (item.task === 'new') return card?.firstLearnedAt == null;
-  if (card?.firstLearnedAt == null) return false;
-  return item.task === 'review' ? card.fsrs.dueAt <= +at : card.fsrs.dueAt > +at;
+  if (repeated) return hasLearnedRecall(card);
+  return item.task === selectedRecallTask(card, +at);
 }
 
 /** Reconcile only the unscored suffix; the scored prefix anchors operation keys and Again history. */
@@ -56,17 +80,25 @@ export async function reconcile(database: WordFlowDatabase, session: RecallSessi
       });
     }
   }
-  const { plan, done } = await readRecallDay(database, settings, at);
-  const budget = { ...plan.remaining };
-  const pending = remaining.filter((row, i) => {
-    if (!local[i] && !(row.task === 'review' && crossBookMembers.has(row.wordId))) return false;
+  const source = recallSource(session.id, session.queue[0]?.task);
+  const day = source === 'daily' ? await readRecallDay(database, settings, at) : null;
+  const budget = day && { ...day.plan.remaining };
+  const pending: RecallItem[] = [];
+  for (const [i, row] of remaining.entries()) {
+    if (!local[i] && !(row.task === 'review' && crossBookMembers.has(row.wordId))) continue;
     const repeat = seen.has(row.wordId);
-    if (!stillEligible(row, cards[i], repeat, at)) return false;
-    if (repeat || row.task === 'earlyReview') return true;
-    if (done[row.task].has(row.wordId) || budget[row.task] <= 0) return false;
-    budget[row.task]--;
-    return true;
-  });
+    if (source === 'selected' && !repeat) {
+      const task = selectedRecallTask(cards[i], +at);
+      pending.push(task === row.task ? row : { ...row, task });
+      continue;
+    }
+    if (!stillEligible(row, cards[i], repeat, at)) continue;
+    if (!repeat && row.task !== 'earlyReview' && day && budget) {
+      if (day.done[row.task].has(row.wordId) || budget[row.task] <= 0) continue;
+      budget[row.task]--;
+    }
+    pending.push(row);
+  }
   if (!pending.length) {
     return { session: complete({ ...session, queue: history }, at), card: undefined };
   }
@@ -79,7 +111,7 @@ export async function reconcile(database: WordFlowDatabase, session: RecallSessi
     if (gap > longest) { best = i; longest = gap; }
   }
   if (best) pending.unshift(...pending.splice(best, 1));
-  const changed = best !== 0 || pending.length !== remaining.length;
+  const changed = pending.length !== remaining.length || pending.some((row, i) => row !== remaining[i]);
   return { session: changed ? { ...session, queue: [...history, ...pending], updatedAt: +at } : session,
     card: cards[ids.indexOf(pending[0].wordId)] };
 }
