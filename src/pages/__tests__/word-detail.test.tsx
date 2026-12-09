@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { customEditPath, wordPath } from '../../components/format';
 import { db } from '../../db/instance';
 import { getWordDetails, saveCustomWord, saveWordNote } from '../../services/dictionary';
+import { previewRecallReset, resetWordRecall } from '../../services/recall-reset';
+import { rateRecall, startRecallSession } from '../../services/recall-sessions';
 import { importWordInput } from '../../services/word-import';
 import {
   addWordbookWords,
@@ -308,5 +310,58 @@ describe('词条详情页：空字段隐藏、加入单词本、笔记与自定�
     await user.click(screen.getByRole('button', { name: '放弃草稿并重新载入' }));
     expect((await screen.findByLabelText<HTMLTextAreaElement>('中文释义（选填）')).value)
       .toBe('另一页面保存的最新释义');
+  });
+
+  it('接入学习历史：展示已进入复习阶段说明、折叠 FSRS 参数、分页历史，重置后显式标注未学习并保留历史流水', async () => {
+    const user = userEvent.setup();
+    const version = await seedDictionary([
+      { word: 'historyword', translation: 'n. 历史测试词' },
+    ]);
+    dictionaryInitController.reset({
+      availability: { status: 'available', activeVersion: version },
+    });
+
+    const book = await createWordbook('详情历史本');
+    await addWordbookWords(book.id, ['word:v1:historyword']);
+
+    // 评 Easy -> 进入 FSRS review 阶段
+    const started = await startRecallSession(book.id);
+    if (started?.state === 'ready') {
+      await rateRecall({
+        sessionId: started.session.id,
+        operationId: started.current.operationId,
+        rating: 'Easy',
+        activeDurationMs: 1200,
+      });
+    }
+
+    const view1 = renderApp(wordPath('word:v1:historyword'));
+    const region = await screen.findByRole('region', { name: '学习记录' });
+    expect(await within(region).findByText('已进入复习阶段')).toBeTruthy();
+    expect(within(region).getByText(/并非永久免复习/)).toBeTruthy();
+    expect(within(region).getByText('未拼写')).toBeTruthy();
+    expect(within(region).getByText('历史背诵记录（共 1 条）')).toBeTruthy();
+
+    // FSRS 参数默认折叠，展开后可见稳定性与难度
+    expect(within(region).queryByText('稳定性 (Stability)')).toBeNull();
+    await user.click(within(region).getByRole('button', { name: '展开 FSRS 记忆参数' }));
+    expect(within(region).getByText('稳定性 (Stability)')).toBeTruthy();
+    expect(within(region).getByText('难度 (Difficulty)')).toBeTruthy();
+    view1.unmount();
+
+    // 重置背诵状态后，详情页明确显示「未学习」，但仍保留历史流水
+    const preview = await previewRecallReset(book.id, ['word:v1:historyword']);
+    await resetWordRecall({
+      wordbookId: preview.wordbookId,
+      wordIds: preview.wordIds,
+      confirmation: preview.confirmation,
+      confirmed: true,
+    });
+
+    renderApp(wordPath('word:v1:historyword'));
+    const resetRegion = await screen.findByRole('region', { name: '学习记录' });
+    expect(await within(resetRegion).findByText('未学习')).toBeTruthy();
+    expect(within(resetRegion).getByText(/当前背诵状态为未学习.*保留 1 条历史背诵记录/)).toBeTruthy();
+    expect(within(resetRegion).getByText('熟练 (Easy)')).toBeTruthy();
   });
 });
