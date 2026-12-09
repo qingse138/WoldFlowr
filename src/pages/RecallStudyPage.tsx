@@ -56,6 +56,9 @@ async function callWithSettingsRetry<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// Opening a saved session can reconcile its queue and persist the checkpoint.
+const readRecallCheckpoint = trackAppWrite((id: string) => callWithSettingsRetry(() => getRecallSession(id)));
+
 function renderMeaningLine(line: string, index: number, className: string) {
   const match = /^([a-z]{1,5}\.)\s+(.+)$/i.exec(line);
   if (match) {
@@ -272,9 +275,7 @@ export function RecallStudyPage() {
 
       try {
         if (targetSessionId) {
-          const loaded = await callWithSettingsRetry(() =>
-            getRecallSession(targetSessionId),
-          );
+          const loaded = await readRecallCheckpoint(targetSessionId);
           if (
             seq !== loadSeqRef.current ||
             loaded.session.id !== targetSessionId ||
@@ -437,9 +438,7 @@ export function RecallStudyPage() {
   const reloadCurrentSession = useCallback(
     async (targetSessionId: string, epoch: number): Promise<boolean> => {
       const seq = ++loadSeqRef.current;
-      const refreshed = await callWithSettingsRetry(() =>
-        getRecallSession(targetSessionId),
-      );
+      const refreshed = await readRecallCheckpoint(targetSessionId);
       if (
         seq !== loadSeqRef.current ||
         refreshed.session.id !== targetSessionId ||
