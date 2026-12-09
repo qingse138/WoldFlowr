@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { trackAppWrite } from '../lib/app-writes';
 import { createWordbook } from '../services/wordbooks';
 import type { Wordbook, WordbookId } from '../types';
 import { Button } from './Button';
@@ -46,7 +47,7 @@ export function WordbookPicker({
 
   const visibleBooks = excludeId ? books.filter((book) => book.id !== excludeId) : books;
 
-  const handleSelect = async (book: Wordbook) => {
+  const handleSelect = trackAppWrite(async (book: Wordbook) => {
     if (selectingId || creating || busyRef.current) {
       return;
     }
@@ -62,9 +63,9 @@ export function WordbookPicker({
       busyRef.current = false;
       setSelectingId(null);
     }
-  };
+  });
 
-  const handleCreate = async (event: FormEvent) => {
+  const handleCreate = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = newName.trim();
     if (!trimmed) {
@@ -89,7 +90,7 @@ export function WordbookPicker({
       busyRef.current = false;
       setCreating(false);
     }
-  };
+  });
 
   return (
     <Sheet open={open} title={title} onClose={onClose}>

@@ -9,6 +9,7 @@
   },
   "include": [
     "playwright.config.ts",
+    "playwright.pwa.config.ts",
     "e2e/**/*.ts",
     "**/*.test.ts",
     "**/*.test.tsx",

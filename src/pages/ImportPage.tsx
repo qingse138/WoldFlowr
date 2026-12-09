@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import {
   useEffect,
   useLayoutEffect,
@@ -502,7 +503,7 @@ export function ImportPage() {
   const unmatchedBusy = openingEditorId !== null || savingUnmatched || deletingUnmatched;
   const anyAsyncBusy = importing || resolvingAmbiguous || unmatchedBusy;
 
-  const handleImportSubmit = async (event: FormEvent) => {
+  const handleImportSubmit = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     if (!targetBook || operationLockRef.current !== null || !canSubmit) return;
 
@@ -571,9 +572,9 @@ export function ImportPage() {
         setImporting(false);
       }
     }
-  };
+  });
 
-  const handleResolveAmbiguous = async () => {
+  const handleResolveAmbiguous = trackAppWrite(async () => {
     if (!result || operationLockRef.current !== null || pendingDeleteItem) return;
     const chosenGroups = result.ambiguous.filter((group) => selections.has(group.input));
     if (chosenGroups.length === 0) return;
@@ -680,7 +681,7 @@ export function ImportPage() {
         setResolvingAmbiguous(false);
       }
     }
-  };
+  });
 
   const openUnmatchedEditor = async (entry: UnmatchedEntry) => {
     if (operationLockRef.current !== null || pendingDeleteItem) return;
@@ -716,7 +717,7 @@ export function ImportPage() {
     }
   };
 
-  const handleSaveUnmatchedEdit = async (event: FormEvent) => {
+  const handleSaveUnmatchedEdit = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     if (!result || !editingWordId || operationLockRef.current !== null || pendingDeleteItem) {
       return;
@@ -773,9 +774,9 @@ export function ImportPage() {
         setSavingUnmatched(false);
       }
     }
-  };
+  });
 
-  const handleConfirmDeleteUnmatched = async () => {
+  const handleConfirmDeleteUnmatched = trackAppWrite(async () => {
     if (!result || !pendingDeleteItem || operationLockRef.current !== null) return;
     const boundBookId = result.bookId;
     const boundBookName = result.bookName;
@@ -820,7 +821,7 @@ export function ImportPage() {
         setDeletingUnmatched(false);
       }
     }
-  };
+  });
 
   const resetForMoreImport = () => {
     if (operationLockRef.current !== null || pendingDeleteItem) return;

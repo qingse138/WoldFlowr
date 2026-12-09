@@ -29,6 +29,7 @@ import {
   type WordSearchHit,
 } from '../services/dictionary';
 import { addWordbookWords } from '../services/wordbooks';
+import { trackAppWrite } from '../lib/app-writes';
 import type { WordId } from '../types';
 import styles from './SearchPage.module.css';
 
@@ -198,7 +199,7 @@ export function SearchPage() {
   );
 
   const handleQuickAdd = useCallback(
-    async (wordId: WordId) => {
+    trackAppWrite(async (wordId: WordId) => {
       if (!active || addingId || addingLockRef.current) {
         return;
       }
@@ -217,7 +218,7 @@ export function SearchPage() {
         addingLockRef.current = false;
         setAddingId(null);
       }
-    },
+    }),
     [active, addingId, showToast],
   );
 

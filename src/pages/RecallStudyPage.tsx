@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -54,6 +55,9 @@ async function callWithSettingsRetry<T>(fn: () => Promise<T>): Promise<T> {
     throw err;
   }
 }
+
+// Opening a saved session can reconcile its queue and persist the checkpoint.
+const readRecallCheckpoint = trackAppWrite((id: string) => callWithSettingsRetry(() => getRecallSession(id)));
 
 function renderMeaningLine(line: string, index: number, className: string) {
   const match = /^([a-z]{1,5}\.)\s+(.+)$/i.exec(line);
@@ -271,9 +275,7 @@ export function RecallStudyPage() {
 
       try {
         if (targetSessionId) {
-          const loaded = await callWithSettingsRetry(() =>
-            getRecallSession(targetSessionId),
-          );
+          const loaded = await readRecallCheckpoint(targetSessionId);
           if (
             seq !== loadSeqRef.current ||
             loaded.session.id !== targetSessionId ||
@@ -300,9 +302,9 @@ export function RecallStudyPage() {
           return;
         }
 
-        const started = await callWithSettingsRetry(() =>
-          startRecallSession(currentBook.id),
-        );
+        const started = await trackAppWrite(() =>
+          callWithSettingsRetry(() => startRecallSession(currentBook.id)),
+        )();
         if (
           seq !== loadSeqRef.current ||
           !isOwnedByCurrentRoute(epoch, undefined, started?.session.id)
@@ -436,9 +438,7 @@ export function RecallStudyPage() {
   const reloadCurrentSession = useCallback(
     async (targetSessionId: string, epoch: number): Promise<boolean> => {
       const seq = ++loadSeqRef.current;
-      const refreshed = await callWithSettingsRetry(() =>
-        getRecallSession(targetSessionId),
-      );
+      const refreshed = await readRecallCheckpoint(targetSessionId);
       if (
         seq !== loadSeqRef.current ||
         refreshed.session.id !== targetSessionId ||
@@ -488,7 +488,7 @@ export function RecallStudyPage() {
     }
   };
 
-  const handleRate = async (rating: RecallRating) => {
+  const handleRate = trackAppWrite(async (rating: RecallRating) => {
     if (
       !activeSessionView ||
       activeSessionView.state !== 'ready' ||
@@ -603,9 +603,9 @@ export function RecallStudyPage() {
         }
       }
     }
-  };
+  });
 
-  const handleResumeContinuation = async () => {
+  const handleResumeContinuation = trackAppWrite(async () => {
     if (
       !activeSessionView ||
       activeSessionView.state !== 'awaiting-continuation' ||
@@ -647,9 +647,9 @@ export function RecallStudyPage() {
         }
       }
     }
-  };
+  });
 
-  const handleSwitchBackToBook = async () => {
+  const handleSwitchBackToBook = trackAppWrite(async () => {
     if (
       !activeSessionView ||
       activeSessionView.state !== 'book-changed' ||
@@ -681,7 +681,7 @@ export function RecallStudyPage() {
         }
       }
     }
-  };
+  });
 
   const pendingCounts = useMemo(() => {
     if (!activeSessionView) {

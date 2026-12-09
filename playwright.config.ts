@@ -26,6 +26,8 @@ export default defineConfig({
       use: {
         ...devices['iPhone 13'],
         deviceScaleFactor: 2,
+        // Keep page.route dictionary fixtures deterministic. The PWA suite runs real workers.
+        serviceWorkers: 'block',
       },
     },
     {

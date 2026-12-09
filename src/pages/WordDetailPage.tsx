@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -369,7 +370,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
     );
   }, [validWordId, view.activeVersion, loading, editingNote, savingNote, deletingNote, deletingCustom]);
 
-  const handleAddToBook = async (book: Wordbook) => {
+  const handleAddToBook = trackAppWrite(async (book: Wordbook) => {
     if (!details) return;
     const result = await addWordbookWords(book.id, [details.wordId]);
     if (result.added > 0) {
@@ -377,9 +378,9 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
     } else {
       showToast(`已在「${book.name}」中`);
     }
-  };
+  });
 
-  const handleAddActive = async () => {
+  const handleAddActive = trackAppWrite(async () => {
     if (!active || !details || addingActive || addingActiveRef.current) return;
     addingActiveRef.current = true;
     setAddingActive(true);
@@ -393,9 +394,9 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
         setAddingActive(false);
       }
     }
-  };
+  });
 
-  const handleConfirmDeleteCustom = async () => {
+  const handleConfirmDeleteCustom = trackAppWrite(async () => {
     if (!details || deletingCustomRef.current || noteActionRef.current) return;
     deletingCustomRef.current = true;
     detailSeqRef.current += 1;
@@ -433,7 +434,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
         setDeletingCustom(false);
       }
     }
-  };
+  });
 
   const startEditNote = () => {
     if (!details || noteActionRef.current || deletingCustomRef.current) return;
@@ -451,7 +452,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
     await loadDetails(wordId);
   };
 
-  const handleSaveNote = async (event: FormEvent) => {
+  const handleSaveNote = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     if (!details || noteActionRef.current || deletingCustomRef.current) return;
 
@@ -507,9 +508,9 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
         setSavingNote(false);
       }
     }
-  };
+  });
 
-  const handleDeleteNote = async () => {
+  const handleDeleteNote = trackAppWrite(async () => {
     if (!noteToDelete || noteActionRef.current || deletingCustomRef.current) return;
     noteActionRef.current = true;
     detailSeqRef.current += 1;
@@ -540,7 +541,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
         setDeletingNote(false);
       }
     }
-  };
+  });
 
   if (loading) {
     return (

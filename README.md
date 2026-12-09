@@ -1,8 +1,32 @@
 # WordFlow
 
-WordFlow 是面向考研英语的 iPhone 背单词软件，计划以可离线安装的 PWA 形式提供内置词典、自定义单词本、间隔复习和独立的拼写练习。GitHub 仓库名为 WoldFlowr。完整需求见 [SPEC.md](SPEC.md)，阶段进度见 [PROGRESS.md](PROGRESS.md)。
+WordFlow 是面向考研英语的 iPhone 背单词软件。阶段 2F 手机测试版提供内置 ECDICT 词典、自定义单词本、批量导入、个人笔记、每日计划、FSRS 间隔复习和断点续学。项目需求与进度见 [SPEC.md](SPEC.md)、[PROGRESS.md](PROGRESS.md)。
 
-当前已完成阶段 1B，正式前端界面与真实业务接口已全面接入，提供离线 ECDICT 词典初始化与更新、精确/前缀/模糊查词、词条详情、自定义词条与个人笔记、本地语音发音、单词本管理、五种格式批量导入（含 CSV 预览选列与 GB18030 编码）及主题/发音设置。业务接口约定见 [INTERFACES.md](INTERFACES.md)，阶段 1B 设计方案见 [docs/phase1-ui-plan.md](docs/phase1-ui-plan.md)，多宽度实际运行截图见 `docs/screenshots/phase1-ui/`。
+## iPhone 安装与离线使用
+
+1. Pages 首次发布后，用 iPhone Safari 打开 [WordFlow 手机测试版](https://qingse138.github.io/WoldFlowr/)。
+2. 打开 Safari「分享」，点「添加到主屏幕」。如果看到「作为 Web App 打开」开关，请打开它，再点「添加」。[Apple 添加到主屏幕说明](https://support.apple.com/guide/iphone/open-as-web-app-iphea86e5236/ios)
+3. 从主屏幕打开 WordFlow，保持联网，等「设置 → 软件与离线」显示「可完整离线使用」。应用页面、脚本与图标由 Service Worker 缓存，38,243 词的词典分片写入 IndexedDB。首次导入中断后，恢复联网并在「设置 → 离线词典」重试即可续传。
+4. 打开飞行模式后，可从主屏幕重新启动，查词、管理词本、继续背诵和评分。离线朗读取决于设备已安装且可用的对应本地语音包。
+
+学习数据保存在当前设备的站点存储中。请在日常使用的 Safari 或主屏幕入口中确认词本和离线状态。软件更新不会跨设备同步学习数据。清除 Safari 网站数据、移除应用或系统回收站点存储均可能导致数据丢失。备份和恢复上线前，请仅使用测试词本。
+
+## 软件更新
+
+- 「设置 → 软件与离线」显示软件版本及构建标识。发布构建使用 Git 提交 SHA。本地开发显示 `dev`，本地生产构建默认生成本地标识。
+- 应用启动、联网恢复及回到前台时检查软件更新，前台自动检查间隔至少五分钟。也可点「检查软件更新」。词典更新可在「离线词典」单独检查。
+- 点「稍后更新」可在当前页面继续使用旧版。完成背诵、导入、编辑与保存后，到设置点「立即更新」，并确认「已保存，更新」。确认只刷新当前页。其他标签页可继续手头操作，再各自确认更新。关闭所有 WordFlow 页面后，浏览器可在下次打开时直接启用已准备好的新版。
+- 如果更新失败，请保持当前页面，恢复联网后点「检查软件更新」重试。新版资源尚未发布齐全时，等部署成功后重试。若应用无法启动，先联网打开同一地址；如服务器构建损坏，依照下方发布恢复流程修复网站，保留设备的站点数据。
+- 如果软件检查等待超过 20 秒，浏览器仍会继续安装。资源下载和校验完成后，设置会自动显示更新。首次安装失败也可以直接在设置中联网重试。
+- 如果等待中的新版缓存丢失，离线启动会使用最近一套仍能通过完整性校验的已启用版本。设置会显示可用备用构建。联网后检查更新、确认更新即可修复新版并切换。
+- 只要浏览器仍有 WordFlow 页面在使用，应用就会保留相应的构建资源，包括后台或休眠页面。缓存回收在确认本站已无客户端时进行，保留最近两套完整的已启用构建。词本和学习数据由 IndexedDB 独立保存。
+
+## GitHub Pages 发布与恢复
+
+1. 仓库管理员打开「Settings → Pages → Build and deployment」，将 Source 设为「GitHub Actions」。Pages 环境 `github-pages` 的部署分支使用 `main`。[GitHub Pages 配置说明](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+2. 发布工作流必须进入 `main` 才能部署。此后每次 `main` 更新，`Deploy WordFlow to Pages` 运行测试、以 `/WoldFlowr/` 为 base 构建并上传正式产物。部署排队执行，开始发布前核对已测试的提交是否仍为远端 `main`。原有 CI 继续运行。
+3. 手动发布时，在仓库「Actions → Deploy WordFlow to Pages → Run workflow」选择 `main`。工作流成功后打开固定地址，检查设置中的构建 SHA，再用 iPhone 完成安装、离线和更新验收。
+4. 发布失败时，在 Actions 查看测试、构建或部署日志，并核对 Pages Source 与环境权限。修复临时配置或网络错误后对当前 `main` 手动重跑。若发现生产版本回归，通过修复或回退 PR 生成新的 `main` 提交并重新发布。
 
 ## Windows 本地运行
 
@@ -22,10 +46,12 @@ npm test
 npm run build
 ```
 
-如需运行 Playwright 端到端测试与多宽度布局验证（要求本机已安装 Playwright WebKit `1.65.2`；全量 38,243 词导入用例需本机安装 Microsoft Edge）：
+如需运行 Playwright 端到端测试与多宽度布局验证，先安装项目锁定的 Chromium 和 WebKit。原有全量词典用例使用本机 Microsoft Edge。PWA 专项在独立临时目录生成三套生产构建，以 Pages 子路径提供断网重启、跨版本数据、多代缓存回退、更新故障注入和 375/390px 布局测试。
 
 ```powershell
+npx playwright install chromium webkit
 npm run test:e2e
+npm run test:e2e:pwa
 ```
 
 常规 E2E 截图保存在 `test-results/`。需要更新 `docs/screenshots/phase1-ui/` 下的正式截图时，可在运行前设置 `$env:UPDATE_SCREENSHOTS = '1'`，完成后执行 `Remove-Item Env:UPDATE_SCREENSHOTS`。
@@ -38,7 +64,7 @@ npm run build
 npm run preview
 ```
 
-在浏览器打开预览服务地址下的 `/WoldFlowr/#/` 并刷新，确认标签页标题为 WordFlow、首页正常展示、开发者工具 Console 无错误、Network 中的构建资源均从 `/WoldFlowr/assets/` 加载。关闭预览服务后，执行 `Remove-Item Env:VITE_BASE_PATH` 可恢复本地默认路径。离线启动与主屏幕安装的验证安排在阶段四 PWA 实装阶段。
+在浏览器打开预览服务地址下的 `/WoldFlowr/#/settings` 并刷新，确认脚本、样式、图标和词典都从 `/WoldFlowr/` 加载。关闭预览服务后，执行 `Remove-Item Env:VITE_BASE_PATH` 可恢复本地默认路径。桌面 WebKit 的移动端测试覆盖浏览器逻辑和布局。主屏幕安装、状态栏、系统存储行为和语音包需在真实 iPhone 上验收。
 
 ## 内置词典
 
@@ -63,7 +89,9 @@ npm run build:dict
 | --- | --- |
 | React、React DOM、React Router | MIT |
 | `ts-fsrs` | MIT |
-| Vite、`@vitejs/plugin-react`、Vitest | MIT |
+| Vite、`@vitejs/plugin-react`、Vitest、`vite-plugin-pwa` | MIT |
 | `@types/node`、`@types/react`、`@types/react-dom` | MIT |
 | `@testing-library/react`、`@testing-library/dom`、`@testing-library/user-event`、`jsdom` | MIT |
 | TypeScript、Dexie.js、fake-indexeddb、`@playwright/test` | Apache-2.0 |
+
+构建依赖审计目前标记 `vite-plugin-pwa → workbox-build → glob → minimatch` 链上的 4 项中危，生产依赖审计为 0。后续在 Vite 兼容的上游补丁可用时，单独更新锁文件并重跑生产构建、完整 PWA 浏览器专项和 npm 审计。

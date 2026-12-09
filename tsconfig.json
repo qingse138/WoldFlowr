@@ -8,5 +8,5 @@
     "types": ["vite/client"]
   },
   "include": ["src"],
-  "exclude": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
+  "exclude": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "src/pwa/sw.ts"]
 }

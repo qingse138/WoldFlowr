@@ -74,7 +74,9 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     // Unimplemented phase 3-4 controls must not be shown
     expect(screen.queryByText(/拼写/)).toBeNull();
     expect(screen.queryByText(/统计/)).toBeNull();
-    expect(screen.queryByText(/备份/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /备份/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: /备份/ })).toBeNull();
+    expect(screen.getByText(/备份功能上线前，请仅使用测试词本/)).toBeTruthy();
   });
 
   it('支持修改 FSRS 期望记忆保持率、学习日切换时间与跨词本到期复习开关，且不写入 localStorage', async () => {
@@ -105,8 +107,8 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     await user.click(acrossSwitch);
     await vi.waitFor(async () => {
       expect((await getSettings()).reviewAcrossWordbooks).toBe(true);
+      expect(acrossSwitch.getAttribute('aria-checked')).toBe('true');
     });
-    expect(acrossSwitch.getAttribute('aria-checked')).toBe('true');
 
     expect(setItemSpy).not.toHaveBeenCalled();
   });
