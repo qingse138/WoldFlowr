@@ -2,8 +2,8 @@
 
 ## 当前进度
 
-- 阶段 2B 学习服务及 Carbon 审查提出的三项修复均在 `codex/phase2-core` 的草稿 PR #4 交付，等待复审和用户验收。服务入口和状态口径见 [INTERFACES.md](INTERFACES.md)，模块及前端接入顺序见 [阶段 2 交接文档](docs/phase2-core-plan.md)。
-
+- 阶段 2A、2B 核心学习服务及审查修复已随 PR #4 合并至 `main`（合并提交 `b8ff8dd`），207 项核心与阶段 1 前端自动化测试通过。
+- 阶段 2C 正式学习界面已在分支 `ag/phase2-ui` 完成开发与验证，涵盖首页学习卡片、背单词流程与前台计时、完整学习词表与跨本重置确认、单词详情学习历史、学习总结以及学习设置，草稿 PR 等待审查与用户验收。
 - 阶段 0 已通过独立复审和用户验收，PR #1 已合并，本地 `main` 开工时已与 `origin/main` 同步。原 Word 文档经逐段核对后完整转换为 SPEC.md，并独立提交。
 - 阶段 1A 已实现词典和单词本核心服务，并通过独立审查、修复和复审，PR #2 已合并至 `main`（合并提交 `7093146`），82 项自动化测试全部通过。业务接口、错误和调用示例见 [INTERFACES.md](INTERFACES.md)。
 - 阶段 1B 已完成正式前端界面与业务接口接入，并通过用户验收。PR #3 已合并至 `main`（合并提交 `fb78772`），阶段 1 正式完成。实施方案与结果见 [docs/phase1-ui-plan.md](docs/phase1-ui-plan.md)。
@@ -161,14 +161,46 @@
 - `npm test` 通过 31 个文件中的 207 项测试。保留原 193 项的有效覆盖，新增 14 项回归，覆盖真实步长、同日去重、跨日跨本、来源与重置边界，以及首页、断点和总结一致性。`npm run build` 通过三套 TypeScript 检查与生产构建，主 JS 约 501 kB，仍有既有体积提示。
 - Windows WebKit 27.2 禁用 Temporal 后通过 4 项真实 IndexedDB 专项验证，覆盖 Hard/Good 分钟级巩固、Again 重学与重开、跨标签页重置及书本／学习日／来源边界。原双标签页重复评分冒烟和 3 项 WebKit 生产构建端到端测试均通过。
 
+## 阶段 2C 决定与验证
+
+### 已完成内容（分支 `ag/phase2-ui`）
+
+- 按模块顺序分步实现并提交：
+  1. **首页正式学习卡片与每日计划**（`HomePage`、`format.ts`、`Icon.tsx`）：接入 `getHomeLearningData`、`updateDailyRecallPlan`；展示当前单词本下拉切换、词表入口、学习百分比、已学习/总数与确定态进度条、今日新词与今日复习独立编辑目标（调低不清除已完成记录、处理 `study-date-changed`）、实际可学数量及继续巩固状态、严格依据服务 `action` 控制「开始学习 / 继续学习 / 暂无任务」；正常非空首页移除重复的「导入单词」按钮，空词本与无单词本状态保留必要引导；卡片下方采用简洁双列功能入口。
+  2. **背单词页面与前台计时**（`RecallStudyPage`、`usePresentationTimer`）：接入 `startRecallSession`、`getRecallSession`、`resumeRecallSession`、`rateRecall` 与 `getWordDetails`；默认隐藏释义，点击后展开中英文释义、词性、词形变化、考试标签与「我的笔记」；四档评分（不认识 / 模糊 / 认识 / 熟练）展示服务返回的真实 FSRS 预览间隔；提交期间同步加锁防双击，严格透传服务生成的 `operationId` 并在评分后重读会话；通过 `src/lib/clock.ts` 与 `visibilitychange` 统计前台展示时长并交给服务执行 60 秒上限与原子累计；处理 `awaiting-continuation` 显式「继续巩固」（禁止自动循环）、中途退出/刷新断点恢复、`stale-operation`、`settings-changed`、`book-changed`、`scope-changed`、`book-deleted` 及 `completed`。
+  3. **完整词表与单词详情历史**（复用升级 `WordbookDetailPage`、`WordDetailPage`）：词表切换至 `listLearningWords`，支持搜索、8 种状态筛选（同步 URL `?filter=`）、5 种排序与升降序、分页与跨词本/跨筛选异步请求竞态防护、多选批量复制/移动/移出、指定词学习（`startSelectedRecallSession`）、主动提前复习（`startRecallSession(bookId, earlyWords)`）及确认式背诵重置（`previewRecallReset` / `resetWordRecall`，展示受影响的共享词本与活跃待办、`preview-changed` 强制刷新重确认、保留历史与拼写数据）；单词详情接入 `getWordLearningHistory`，分别展示背诵与拼写状态、将 FSRS `review` 解释为「已进入复习阶段」（不暗示永久掌握）、折叠展示 FSRS 参数并支持分页历史流水，卡片为空时即使存在历史流水也明确显示「未学习」。
+  4. **学习总结与学习设置**（`RecallSummaryPage`、`SettingsPage`）：总结页接入 `getRecallSessionSummary`，展示本轮新学/复习数量、四档评分分布、实际前台用时、未完成待办与当天剩余计划，明确区分本轮会话完成与全天任务完成；设置页新增 FSRS 期望记忆保持率（80%–95%，默认 90%，说明仅对后续评分生效不立即重排）、学习日切换时间（默认凌晨 04:00）与「复习所有单词本的到期单词」开关，全部经 `updateSettings` 持久化至 IndexedDB 且不写入 `localStorage`。
+  5. **未实现功能继续隐藏**：阶段 3 拼写训练/加入拼写练习/拼写状态重置、阶段 4 学习统计页与备份恢复入口均保持隐藏；底部导航保持「首页｜单词本｜设置」。
+
+### 关键决定与未定义行为处理
+
+- **零额度到期巩固**：首页主学习按钮完全由服务 `action` 与 `available` 决定，不在前端根据 `plan.remaining === 0` 禁用；当日目标满额但仍有已学词到期巩固时，仍可继续学习并标注「到期巩固 X」。
+- **非当前词本发起指定词学习/提前复习**：因核心服务校验会话起始本必须为当前活跃词本，前端在浏览非当前词本并点击「学习所选」或「提前复习」时，先弹出确认窗询问是否切换为当前词本并开始学习（保留原词本断点）。
+- **切卡防布局跳动**：在 `RecallStudyPage` 展开释义且词条详情仍在异步读取时，等待详情就绪后再渲染四档评分栏，避免移动端按钮下移造成误触。
+- **共享配置最小变更**：仅在 `playwright.config.ts` 中将 `webkit` 项目的 `testMatch` 由 `/phase1-ui\.spec\.ts/` 扩展为 `/phase[12]-ui\.spec\.ts/` 以同时运行阶段 1B 与阶段 2C 端到端回归；未修改 `src/db/`、`src/services/`、`src/lib/`、`src/types/`、`scripts/`、`.github/`、`SPEC.md`、`INTERFACES.md` 或 `public/dict/`。
+
+### 验证结果与代表性截图
+
+- **单元测试与集成测试**：`npm test` 通过 **36 个文件 224 项测试**（保留原 207 项测试有效覆盖，新增首页学习与零额度巩固、前台计时 Hook、背单词流程与异常处理、完整词表筛选排序竞态与跨本重置、词条详情历史、学习总结与学习设置共 17 项前端专项测试）。
+- **类型检查与生产构建**：`npm run build` 通过三套 TypeScript 严格配置检查与 Vite 生产构建（主 JS 约 619 kB，gzip 约 190 kB）。
+- **Playwright WebKit 端到端验证**：`npx playwright test --project=webkit`（iPhone 13 配置）**4/4 全部通过**（含原 3 项阶段 1B 端到端回归及多宽度布局不变量检查，以及新增 `e2e/phase2-ui.spec.ts` 完整学习闭环、刷新/退出断点恢复、单字暂停继续、时钟推进零额度巩固、跨本重置确认、深色模式、学习设置持久化与 375/390px 布局校验）。
+- **代表性截图**（8 张，保存于 `docs/screenshots/phase2-ui/`）：
+  - `390-home-learning-light.png` / `390-home-learning-dark.png`（首页正式学习卡片浅/深色）
+  - `390-study-revealed-light.png`（背单词展开释义与真实四档间隔预览）
+  - `390-study-pause-light.png`（单字 `awaiting-continuation` 暂停继续态）
+  - `390-summary-light.png`（学习总结页）
+  - `390-wordlist-reset-light.png`（完整词表跨本重置确认）
+  - `390-word-history-light.png`（单词详情学习记录与 FSRS 参数区）
+  - `390-settings-learning-dark.png`（设置页学习设置深色）
+
 ## 待完成
 
-- 草稿 PR #4 等待复审与用户验收。阶段 2 前端接入须在用户确认后开始。
-- 阶段 2 前端接入时，将正常首页的基础进度和重复「导入单词」入口替换为正式学习卡片。单词本详情继续提供导入，无单词本时继续引导新建。完整词表、学习页与总结随对应服务接入。
+- 阶段 2C 草稿 PR 等待审查与用户验收；未经确认不进入阶段 3（拼写模块）与阶段 4（统计、备份与 PWA 部署）。
 - 以下事项必须在**真实 iPhone**（Safari 与主屏幕模式）上完成验证，模拟器结果不替代真机验收：
-  - Web Speech API 本地英音（en-GB）/ 美音（en-US）真实语音包检测与点击朗读；
+  - Web Speech API 本地英音（en-GB）/ 美音（en-US）真实语音包检测与背诵页点击朗读；
   - iPhone 刘海/灵动岛顶部与底部 Home Indicator 安全区域表现；
-  - 软键盘弹出与收起时查词页、笔记编辑、自定义词条与导入页的视口与滚动体验；
+  - 软键盘弹出与收起时查词页、每日计划编辑、笔记编辑、自定义词条与导入页的视口与滚动体验；
+  - 切后台再返回 Safari / 主屏幕 PWA 时 `visibilitychange` 对背诵前台计时的真实暂停与恢复表现；
   - 38,243 词全量 ECDICT 冷启动导入耗时与查词（含首次模糊搜索 ≤ 300ms）真实性能；
   - 阶段四实装后的主屏幕安装、离线重启、持久存储申请与文件分享导出。
 

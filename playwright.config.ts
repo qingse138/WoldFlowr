@@ -22,7 +22,7 @@ export default defineConfig({
   projects: [
     {
       name: 'webkit',
-      testMatch: /phase1-ui\.spec\.ts/,
+      testMatch: /phase[12]-ui\.spec\.ts/,
       use: {
         ...devices['iPhone 13'],
         deviceScaleFactor: 2,

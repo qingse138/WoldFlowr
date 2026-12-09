@@ -951,7 +951,7 @@ export function RecallStudyPage() {
           )}
         </Card>
 
-        {revealed && (
+        {revealed && !(detailsLoading && !details) && (
           <section
             className={styles.ratingBar}
             aria-label="记忆程度评分"
