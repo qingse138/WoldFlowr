@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../App';
 import { studyPath } from '../../components/format';
 import { db } from '../../db/instance';
+import { resetSpeechStore } from '../../hooks/speech';
 import { saveWordNote } from '../../services/dictionary';
 import {
   getRecallSession,
@@ -201,6 +202,55 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
     expect(rateInterceptor.calls[0].activeDurationMs).toBe(8000);
   });
 
+  it('点击卡面展开释义，发音按钮只朗读且保留词条历史入口', async () => {
+    const speak = vi.fn();
+    vi.stubGlobal('speechSynthesis', {
+      getVoices: () => [{ lang: 'en-GB', localService: true, name: '本地英音' }],
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      cancel: vi.fn(),
+      speak,
+    });
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      readonly text: string;
+
+      constructor(text: string) {
+        this.text = text;
+      }
+    });
+    resetSpeechStore();
+
+    try {
+      const user = userEvent.setup();
+      const version = await seedDictionary([
+        { word: 'apple', phonetic: 'ˈæpəl', translation: 'n. 苹果' },
+      ]);
+      dictionaryInitController.reset({
+        availability: { status: 'available', activeVersion: version },
+      });
+      const book = await createWordbook('卡面展开测试本');
+      await addWordbookWords(book.id, ['word:v1:apple']);
+
+      renderApp('/study');
+      await screen.findByText('/ˈæpəl/');
+      await user.click(screen.getByRole('button', { name: '英音朗读 apple' }));
+      expect(speak).toHaveBeenCalledWith(expect.objectContaining({ text: 'apple' }));
+      expect(screen.queryByRole('region', { name: '词条释义' })).toBeNull();
+
+      await user.click(screen.getByRole('heading', { level: 1, name: 'apple' }));
+      expect(screen.getByRole('region', { name: '词条释义' })).toBeTruthy();
+      expect(screen.getByText('苹果')).toBeTruthy();
+      expect(speak).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole('button', { name: '查看完整词条与历史' }));
+      expect(await screen.findByRole('heading', { name: '学习记录' })).toBeTruthy();
+    } finally {
+      cleanup();
+      resetSpeechStore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('单字评 Again 后进入 awaiting-continuation 暂停态且禁止自动循环，显式点击继续巩固后可完成', async () => {
     const user = userEvent.setup();
     const version = await seedDictionary([
@@ -216,7 +266,7 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
     renderApp('/study');
     expect(await screen.findByRole('heading', { level: 1, name: 'solo' })).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '显示释义' }));
-    await user.click(screen.getByRole('button', { name: /不认识/ }));
+    await user.click(await screen.findByRole('button', { name: /不认识/ }));
 
     // 必须停留在暂停界面，绝不自动进入下一轮展示
     expect(await screen.findByRole('heading', { name: '还剩最后 1 个词待巩固' })).toBeTruthy();
@@ -226,7 +276,7 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
     await user.click(screen.getByRole('button', { name: '继续巩固' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'solo' })).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '显示释义' }));
-    await user.click(screen.getByRole('button', { name: /^认识/ }));
+    await user.click(await screen.findByRole('button', { name: /^认识/ }));
 
     // 完成会话
     await waitFor(async () => {
@@ -270,7 +320,7 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
     expect(await screen.findByRole('heading', { level: 1, name: 'first' })).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '显示释义' }));
 
-    const goodBtn = screen.getByRole('button', { name: /^认识/ }) as HTMLButtonElement;
+    const goodBtn = await screen.findByRole('button', { name: /^认识/ }) as HTMLButtonElement;
     act(() => {
       fireEvent.click(goodBtn);
       fireEvent.click(goodBtn);
@@ -530,7 +580,7 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
 
     await user.click(screen.getByRole('button', { name: '显示释义' }));
     interceptReloadA = true;
-    await user.click(screen.getByRole('button', { name: /^认识/ }));
+    await user.click(await screen.findByRole('button', { name: /^认识/ }));
 
     // 等待 A 的评分真正落库后，在 A 重读返回前切到 B
     await waitFor(async () => {
@@ -554,7 +604,7 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
 
     // 在 B 上评分，确认落库的是 sessionB / beta
     await user.click(screen.getByRole('button', { name: '显示释义' }));
-    await user.click(screen.getByRole('button', { name: /^认识/ }));
+    await user.click(await screen.findByRole('button', { name: /^认识/ }));
 
     await waitFor(async () => {
       const reviews = await db.recallReviews.toArray();
@@ -591,7 +641,7 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
       return null;
     };
 
-    await user.click(screen.getByRole('button', { name: /^认识/ }));
+    await user.click(await screen.findByRole('button', { name: /^认识/ }));
 
     expect(await screen.findByText(/本次评分已保存，但重新读取会话失败/)).toBeTruthy();
     const reloadBtn = screen.getByRole('button', { name: '重新读取会话' });

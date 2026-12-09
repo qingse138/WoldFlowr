@@ -185,22 +185,29 @@ export function RecallSummaryPage() {
   const todayPlanRemaining =
     summary.todayPlan.remaining.new + summary.todayPlan.remaining.review;
 
-  const hasImmediateNextWork =
-    summary.state === 'ready' ||
-    summary.state === 'awaiting-continuation' ||
-    Boolean(homeData && homeData.action !== 'none');
-
-  const continueTargetPath =
-    summary.state === 'ready' || summary.state === 'awaiting-continuation'
-      ? studyPath(summary.sessionId)
-      : homeData?.action === 'continue' && homeData.continuation
-        ? studyPath(homeData.continuation.sessionId)
-        : studyPath();
-
   const isSessionCompleted = summary.state === 'completed';
+  const originBookDeleted = summary.state === 'book-deleted';
+  const canResumeSession = summary.state === 'ready' || summary.state === 'awaiting-continuation';
+  const hasImmediateNextWork =
+    canResumeSession || (!originBookDeleted && Boolean(homeData && homeData.action !== 'none'));
+
+  const continueTargetPath = canResumeSession
+    ? studyPath(summary.sessionId)
+    : homeData?.action === 'continue' && homeData.continuation
+      ? studyPath(homeData.continuation.sessionId)
+      : studyPath();
 
   let completionExplanation: string;
-  if (!isSessionCompleted) {
+  if (originBookDeleted) {
+    completionExplanation =
+      '起始单词本已删除，本轮会话无法恢复。已提交的评分与用时仍保留，可返回首页从现有单词本开始学习。';
+  } else if (summary.state === 'book-changed') {
+    completionExplanation =
+      '本轮会话的断点、已提交评分和用时均已保存，切回起始单词本后可恢复。';
+  } else if (summary.state === 'scope-changed') {
+    completionExplanation =
+      '本轮会话的断点、已提交评分和用时均已保存，恢复原复习范围后可继续。';
+  } else if (canResumeSession) {
     completionExplanation =
       '本轮会话尚未全部结束，已提交的评分与用时均已保存，可随时继续或返回首页。';
   } else if (todayPlanRemaining > 0 || (homeData && homeData.action !== 'none')) {
@@ -299,9 +306,10 @@ export function RecallSummaryPage() {
             <div className={styles.planRow}>
               <span className={styles.planLabel}>本轮未完成待办</span>
               <span className={styles.planValue}>
-                {totalPending === 0
-                  ? '0（本轮队列已全部完成）'
-                  : `新词 ${formatCount(summary.pending.new)} · 复习 ${formatCount(summary.pending.review)}${summary.pending.earlyReview > 0 ? ` · 提前复习 ${formatCount(summary.pending.earlyReview)}` : ''}`}
+                {totalPending > 0
+                  ? `新词 ${formatCount(summary.pending.new)} · 复习 ${formatCount(summary.pending.review)}${summary.pending.earlyReview > 0 ? ` · 提前复习 ${formatCount(summary.pending.earlyReview)}` : ''}`
+                  : '0'}
+                {totalPending === 0 && isSessionCompleted && '（本轮队列已全部完成）'}
               </span>
             </div>
 
@@ -350,7 +358,7 @@ export function RecallSummaryPage() {
               fullWidth
               onClick={() => void navigate(continueTargetPath)}
             >
-              继续学习
+              {canResumeSession || isSessionCompleted ? '继续学习' : '学习当前任务'}
             </Button>
           )}
           <Button

@@ -68,6 +68,10 @@
   padding: var(--space-5);
 }
 
+.flashcard[data-revealable] {
+  cursor: pointer;
+}
+
 .frontBlock {
   display: flex;
   flex-direction: column;
@@ -88,16 +92,23 @@
 
 .phoneticRow {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
+  max-width: 100%;
   font-size: var(--text-subhead);
   color: var(--text-2);
 }
 
 .phoneticLabel {
+  flex-shrink: 0;
   font-size: var(--text-caption);
   font-weight: 600;
   color: var(--text-3);
+}
+
+.phoneticText {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .pronounceWrap {

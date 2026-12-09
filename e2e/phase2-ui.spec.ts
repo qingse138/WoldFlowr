@@ -21,7 +21,7 @@ async function assertMobileInvariants(page: Page, options: { isSecondary: boolea
     });
 
     const smallControls: Array<{ text: string; height: number }> = [];
-    document.querySelectorAll('nav a, header button, [role="option"], [aria-label="清除搜索"]').forEach((el) => {
+    document.querySelectorAll('nav a, header button, [role="option"], [aria-label="清除搜索"], [aria-label="词表状态筛选"] button').forEach((el) => {
       const rect = el.getBoundingClientRect();
       if (rect.width <= 1 || rect.height <= 1) return;
       const style = window.getComputedStyle(el);
@@ -86,7 +86,7 @@ test('首页从原指定词断点继续，评分流水绑定实际展示的单�
   await expect(page.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
   const studyUrl = page.url();
   const sessionId = decodeURIComponent(new URL(studyUrl).hash.split('/').at(-1)!);
-  await page.getByRole('button', { name: '显示释义' }).click();
+  await page.getByRole('heading', { name: 'abandon', exact: true }).tap();
   await page.getByRole('button', { name: /^熟练/ }).click();
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
   await expect(page.getByRole('region', { name: '词条释义' })).toHaveCount(0);

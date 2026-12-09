@@ -8,7 +8,7 @@ import {
   rateRecall,
   startRecallSession,
 } from '../../services/recall-sessions';
-import { addWordbookWords, createWordbook } from '../../services/wordbooks';
+import { addWordbookWords, createWordbook, deleteWordbook } from '../../services/wordbooks';
 import { renderApp, resetDb, seedDictionary } from './helpers';
 import { dictionaryInitController } from './mock-dictionary-init';
 
@@ -118,5 +118,37 @@ describe('学习总结页面：新学/复习计数、评分分布、用时与本
     expect(await screen.findByRole('heading', { name: '本轮学习完成' })).toBeTruthy();
     expect(screen.getByText(/今日新词与复习计划目标均已达成.*并非永久完成/)).toBeTruthy();
     view1.unmount();
+  });
+
+  it('起始本被删除时保留已作答的摘要，只提供返回首页入口', async () => {
+    const version = await seedDictionary([
+      { word: 'apple' },
+      { word: 'banana' },
+      { word: 'grape' },
+    ]);
+    dictionaryInitController.reset({
+      availability: { status: 'available', activeVersion: version },
+    });
+    const book = await createWordbook('已删除的单词本');
+    const other = await createWordbook('仍有可学词的单词本');
+    await addWordbookWords(book.id, ['word:v1:apple', 'word:v1:banana']);
+    await addWordbookWords(other.id, ['word:v1:grape']);
+    const started = await startRecallSession(book.id);
+    if (started?.state !== 'ready') throw new Error('expected ready');
+    await rateRecall({
+      sessionId: started.session.id,
+      operationId: started.current.operationId,
+      rating: 'Easy',
+      activeDurationMs: 5000,
+    });
+    await deleteWordbook(book.id);
+
+    renderApp(studySummaryPath(started.session.id));
+    expect(await screen.findByRole('heading', { name: '学习会话小结' })).toBeTruthy();
+    expect(screen.getByText(/起始单词本已删除，本轮会话无法恢复/)).toBeTruthy();
+    expect(screen.getByText('5秒')).toBeTruthy();
+    expect(screen.getByText('共 1 次评分')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '返回首页' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /继续学习|学习当前任务/ })).toBeNull();
   });
 });

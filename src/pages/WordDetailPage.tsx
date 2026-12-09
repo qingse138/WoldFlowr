@@ -644,7 +644,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
           {headerPhonetic && (
             <div className={styles.phoneticRow}>
               <span className={styles.phoneticLabel}>音标</span>
-              <span>/{headerPhonetic}/</span>
+              <span className={styles.phoneticText}>/{headerPhonetic}/</span>
             </div>
           )}
 

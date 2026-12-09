@@ -1006,6 +1006,9 @@ export function RecallStudyPage() {
   const note = readyDetails?.note ?? null;
 
   const headerPhonetic = custom?.phonetic?.trim() || dict?.phonetic || '';
+  const revealCard = !isRevealed && !isPostScoreLocked && !detailError
+    ? () => setRevealedOpId(current.operationId)
+    : undefined;
   const dictTranslations = dict ? splitLines(dict.translation) : [];
   const dictDefinitions = dict ? splitLines(dict.definition) : [];
   const dictPos = dict?.partOfSpeech.trim() ?? '';
@@ -1112,14 +1115,22 @@ export function RecallStudyPage() {
           <InlineMessage tone="error">{submitError}</InlineMessage>
         )}
 
-        <Card className={styles.flashcard}>
+        <Card
+          className={styles.flashcard}
+          data-revealable={revealCard ? true : undefined}
+          onClick={revealCard && ((event) => {
+            if (event.target instanceof Element && !event.target.closest('button, a')) {
+              revealCard();
+            }
+          })}
+        >
           <div className={styles.frontBlock}>
             <h1 className={styles.word}>{wordText}</h1>
 
             {headerPhonetic && (
               <div className={styles.phoneticRow}>
                 <span className={styles.phoneticLabel}>音标</span>
-                <span>/{headerPhonetic}/</span>
+                <span className={styles.phoneticText}>/{headerPhonetic}/</span>
               </div>
             )}
 
@@ -1148,8 +1159,8 @@ export function RecallStudyPage() {
               <p className={styles.revealHint}>回忆词义后点击展开释义与个人笔记</p>
               <Button
                 fullWidth
-                disabled={isPostScoreLocked}
-                onClick={() => setRevealedOpId(current.operationId)}
+                disabled={!revealCard}
+                onClick={revealCard}
                 className={styles.revealBtn}
               >
                 显示释义
