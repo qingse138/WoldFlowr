@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { Plugin } from 'vite';
-import { VitePWA } from 'vite-plugin-pwa';
+import { VitePWA, type VitePluginPWAAPI } from 'vite-plugin-pwa';
 
 export function wordFlowPwa(base: string) {
   let outputDirectory: string;
@@ -12,7 +12,7 @@ export function wordFlowPwa(base: string) {
       outputDirectory = resolve(config.root, config.build.outDir);
     },
   };
-  return [resolveOutput, ...VitePWA({
+  const plugins = VitePWA({
     strategies: 'injectManifest',
     srcDir: 'src/pwa',
     filename: 'sw.ts',
@@ -49,5 +49,27 @@ export function wordFlowPwa(base: string) {
     },
     // The plugin adds the web manifest separately.
     includeManifestIcons: false,
-  })];
+  });
+  const api = plugins.find((plugin) => plugin.name === 'vite-plugin-pwa')?.api as VitePluginPWAAPI | undefined;
+  const hashManifest: Plugin = {
+    name: 'wordflow-pwa-manifest-integrity',
+    apply: 'build',
+    generateBundle: {
+      order: 'post',
+      handler(_options, bundle) {
+        const manifest = bundle['manifest.webmanifest'];
+        if (manifest?.type !== 'asset' || !api) throw new Error('Missing generated PWA manifest');
+        const integrity = `sha256-${createHash('sha256').update(manifest.source).digest('base64')}`;
+        api.extendManifestEntries((entries) => {
+          if (!entries.some((entry) => typeof entry !== 'string' && entry.url === manifest.fileName)) {
+            throw new Error('Missing web manifest precache entry');
+          }
+          return entries.map((entry) =>
+            typeof entry !== 'string' && entry.url === manifest.fileName ? { ...entry, integrity } : entry,
+          );
+        });
+      },
+    },
+  };
+  return [resolveOutput, ...plugins, hashManifest];
 }
