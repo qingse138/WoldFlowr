@@ -28,6 +28,16 @@ const ACCENT_OPTIONS: ReadonlyArray<{ value: Accent; label: string }> = [
   { value: 'en-US', label: '美音 (en-US)' },
 ];
 
+const RETENTION_PERCENTS: readonly number[] = Array.from({ length: 16 }, (_, i) => 80 + i);
+const DAY_BOUNDARY_SLOTS: readonly number[] = Array.from({ length: 48 }, (_, i) => i * 30);
+
+function formatBoundaryTime(minutes: number): string {
+  const safe = Math.max(0, Math.min(1439, Math.floor(minutes)));
+  const h = String(Math.floor(safe / 60)).padStart(2, '0');
+  const m = String(safe % 60).padStart(2, '0');
+  return `${h}:${m}`;
+}
+
 export function SettingsPage() {
   const { settings, error: settingsError, update } = useSettings();
   const { progress, view, retry } = useDictionaryStatus();
@@ -38,8 +48,45 @@ export function SettingsPage() {
 
   const currentTheme = settings?.theme ?? 'system';
   const currentAccent: Accent = settings?.pronunciation ?? 'en-GB';
+  const currentRetention = settings?.desiredRetention ?? 0.9;
+  const currentBoundaryMinutes = settings?.dayBoundaryMinutes ?? 240;
+  const currentReviewAcross = settings?.reviewAcrossWordbooks ?? false;
   const localVoices = speech.getLocalVoices(currentAccent);
   const accentLabel = currentAccent === 'en-GB' ? '英音' : '美音';
+
+  const retentionValue = Number(currentRetention.toFixed(4));
+  const retentionOptions = RETENTION_PERCENTS.map((pct) => {
+    const val = Number((pct / 100).toFixed(2));
+    return {
+      value: val,
+      label: pct === 90 ? '90%（默认）' : `${pct}%`,
+    };
+  });
+  const hasExactRetention = retentionOptions.some(
+    (opt) => Math.abs(opt.value - retentionValue) < 1e-6,
+  );
+  const effectiveRetentionOptions = hasExactRetention
+    ? retentionOptions
+    : [
+        ...retentionOptions,
+        {
+          value: retentionValue,
+          label: `${(retentionValue * 100).toFixed(1)}%`,
+        },
+      ].sort((a, b) => a.value - b.value);
+
+  const hasExactBoundary = DAY_BOUNDARY_SLOTS.includes(currentBoundaryMinutes);
+  const boundaryOptions = (
+    hasExactBoundary
+      ? DAY_BOUNDARY_SLOTS
+      : [...DAY_BOUNDARY_SLOTS, currentBoundaryMinutes].sort((a, b) => a - b)
+  ).map((mins) => ({
+    value: mins,
+    label:
+      mins === 240
+        ? '04:00（默认 · 凌晨 4 点）'
+        : formatBoundaryTime(mins),
+  }));
 
   const handleThemeChange = async (theme: AppSettings['theme']) => {
     if (saving || savingRef.current || theme === settings?.theme) return;
@@ -62,6 +109,52 @@ export function SettingsPage() {
     speech.clearError();
     try {
       await update({ pronunciation });
+    } catch (err: unknown) {
+      showToast(describeError(err));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  const handleRetentionChange = async (desiredRetention: number) => {
+    if (saving || savingRef.current || desiredRetention === settings?.desiredRetention) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await update({ desiredRetention });
+      showToast(`期望记忆保持率已设为 ${Math.round(desiredRetention * 100)}%`);
+    } catch (err: unknown) {
+      showToast(describeError(err));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  const handleBoundaryChange = async (dayBoundaryMinutes: number) => {
+    if (saving || savingRef.current || dayBoundaryMinutes === settings?.dayBoundaryMinutes) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await update({ dayBoundaryMinutes });
+      showToast(`学习日切换时间已设为 ${formatBoundaryTime(dayBoundaryMinutes)}`);
+    } catch (err: unknown) {
+      showToast(describeError(err));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  const handleReviewAcrossToggle = async () => {
+    if (!settings || saving || savingRef.current) return;
+    const nextValue = !settings.reviewAcrossWordbooks;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await update({ reviewAcrossWordbooks: nextValue });
+      showToast(nextValue ? '已开启复习所有单词本的到期单词' : '已切换为仅复习当前单词本');
     } catch (err: unknown) {
       showToast(describeError(err));
     } finally {
@@ -153,6 +246,90 @@ export function SettingsPage() {
           </div>
 
           {speech.error && <InlineMessage tone="warning">{speech.error}</InlineMessage>}
+        </Card>
+      </section>
+
+      <section className={styles.section} aria-label="学习设置">
+        <h2 className={styles.sectionTitle}>学习</h2>
+        <Card className={styles.cardBody}>
+          <div className={styles.settingBlock}>
+            <div className={styles.settingRow}>
+              <label htmlFor="settings-retention" className={styles.settingLabel}>
+                FSRS 期望记忆保持率
+              </label>
+              <select
+                id="settings-retention"
+                aria-label="FSRS 期望记忆保持率"
+                className={styles.settingSelect}
+                value={String(retentionValue)}
+                disabled={!settings || saving}
+                onChange={(event) => void handleRetentionChange(Number(event.target.value))}
+              >
+                {effectiveRetentionOptions.map((opt) => (
+                  <option key={opt.value} value={String(opt.value)}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <p className={styles.subtext}>
+              可选 80% 至 95%（默认 90%）。保持率越高，复习间隔越短。调整后对后续评分生效，不会立即重排已有卡片的到期时间。
+            </p>
+          </div>
+
+          <div className={styles.divider} />
+
+          <div className={styles.settingBlock}>
+            <div className={styles.settingRow}>
+              <label htmlFor="settings-day-boundary" className={styles.settingLabel}>
+                学习日切换时间
+              </label>
+              <select
+                id="settings-day-boundary"
+                aria-label="学习日切换时间"
+                className={styles.settingSelect}
+                value={String(currentBoundaryMinutes)}
+                disabled={!settings || saving}
+                onChange={(event) => void handleBoundaryChange(Number(event.target.value))}
+              >
+                {boundaryOptions.map((opt) => (
+                  <option key={opt.value} value={String(opt.value)}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <p className={styles.subtext}>
+              默认凌晨 04:00。「今天」、到期判断与每日计划均按此设备本地时间切换；已保存的历史记录保留原学习日。
+            </p>
+          </div>
+
+          <div className={styles.divider} />
+
+          <div className={styles.settingBlock}>
+            <div className={styles.settingRow}>
+              <span className={styles.settingLabel}>复习所有单词本的到期单词</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={currentReviewAcross}
+                aria-label="复习所有单词本的到期单词"
+                disabled={!settings || saving}
+                className={[
+                  styles.switchTrack,
+                  currentReviewAcross ? styles.switchTrackOn : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+                onClick={() => void handleReviewAcrossToggle()}
+              >
+                <span className={styles.switchThumb} aria-hidden="true" />
+              </button>
+            </div>
+            <p className={styles.subtext}>
+              开启后，日常背诵会纳入所有现存单词本中已到期的复习词（新词仍仅从当前单词本选取）。切换范围会保留原范围未完成会话的断点。
+            </p>
+          </div>
         </Card>
       </section>
 

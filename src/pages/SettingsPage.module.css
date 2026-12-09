@@ -85,3 +85,82 @@
   font-weight: 600;
   color: var(--primary);
 }
+
+.settingBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settingRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.settingLabel {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settingSelect {
+  min-height: var(--touch);
+  min-width: 148px;
+  max-width: 100%;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text);
+  font-size: var(--text-body);
+}
+
+.divider {
+  height: 1px;
+  background: var(--separator);
+}
+
+.switchTrack {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 54px;
+  height: var(--touch);
+  padding: 7px 3px;
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.switchTrack::before {
+  content: '';
+  position: absolute;
+  inset: 7px 0;
+  border-radius: var(--radius-pill);
+  background: var(--separator);
+  border: 1px solid var(--border-subtle);
+  transition: background-color 160ms ease;
+}
+
+.switchTrackOn::before {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.switchThumb {
+  position: relative;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  transform: translateX(0);
+  transition: transform 160ms ease;
+}
+
+.switchTrackOn .switchThumb {
+  transform: translateX(24px);
+}
