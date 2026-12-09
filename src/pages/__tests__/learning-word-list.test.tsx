@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
-import { act, cleanup, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { createMemoryRouter, RouterProvider } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { bookPath } from '../../components/format';
+import App from '../../App';
+import { bookPath, formatShortDate } from '../../components/format';
 import { db } from '../../db/instance';
 import {
   type LearningWordListOptions,
@@ -200,6 +202,125 @@ describe('完整词表：筛选、排序、异步竞态、指定词学习、提�
     expect(screen.getByText('指定词学习')).toBeTruthy();
   });
 
+  it('搜索后隐藏词不能被重置，确认展示实际词并只清除其背诵卡', async () => {
+    const user = userEvent.setup();
+    const wordIds = ['word:v1:abandon', 'word:v1:ability'] as const;
+    await seedDictionary([{ word: 'abandon' }, { word: 'ability' }]);
+    const book = await createWordbook('查询选择本');
+    await addWordbookWords(book.id, wordIds);
+    const started = await startRecallSession(book.id);
+    if (!started || started.state !== 'ready') throw new Error('expected a ready session');
+    await rateRecall({ sessionId: started.session.id, operationId: started.current.operationId, rating: 'Easy' });
+    const resumed = await startRecallSession(book.id);
+    if (!resumed || resumed.state !== 'ready') throw new Error('expected a second card');
+    await rateRecall({ sessionId: resumed.session.id, operationId: resumed.current.operationId, rating: 'Easy' });
+
+    renderApp(bookPath(book.id));
+    expect(await screen.findByText('abandon')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /abandon/ }));
+    const resetButton = screen.getByRole<HTMLButtonElement>('button', { name: '重置背诵' });
+    expect(resetButton.disabled).toBe(false);
+
+    await user.type(screen.getByLabelText('搜索单词本成员'), 'ability');
+    expect(resetButton.disabled).toBe(true);
+    expect(await screen.findByText('共匹配 1 条')).toBeTruthy();
+    expect(screen.queryByText('abandon')).toBeNull();
+    expect(screen.getByText('已选 0')).toBeTruthy();
+
+    await user.click(screen.getByRole('checkbox', { name: /ability/ }));
+    await user.click(resetButton);
+    const dialog = within(await screen.findByRole('dialog', { name: '确认重置背诵状态' }));
+    expect(dialog.getByText('ability')).toBeTruthy();
+    expect(dialog.queryByText('abandon')).toBeNull();
+    await user.click(dialog.getByRole('button', { name: '确认重置背诵状态' }));
+    await waitFor(async () => expect(await db.recallCards.get(wordIds[1])).toBeUndefined());
+    expect(await db.recallCards.get(wordIds[0])).toBeDefined();
+    expect(await db.recallReviews.count()).toBe(2);
+  });
+
+  it('外部筛选变化关闭旧重置确认，查询失败时保留重试而非旧结果和批量权限', async () => {
+    const user = userEvent.setup();
+    const wordId = 'word:v1:abandon';
+    await seedDictionary([{ word: 'abandon' }]);
+    const book = await createWordbook('切换筛选本');
+    await addWordbookWords(book.id, [wordId]);
+    const started = await startRecallSession(book.id);
+    if (!started || started.state !== 'ready') throw new Error('expected a ready session');
+    await rateRecall({ sessionId: started.session.id, operationId: started.current.operationId, rating: 'Easy' });
+
+    const router = createMemoryRouter([{ path: '*', element: <App /> }], {
+      initialEntries: [bookPath(book.id)],
+    });
+    render(<RouterProvider router={router} />);
+    expect(await screen.findByText('abandon')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /abandon/ }));
+    await user.click(screen.getByRole('button', { name: '重置背诵' }));
+    expect(await screen.findByRole('dialog', { name: '确认重置背诵状态' })).toBeTruthy();
+
+    listInterceptor.override = (_id, options) =>
+      options?.filter === 'unlearned' ? Promise.reject(new Error('list read failed')) : null;
+    await act(async () => router.navigate(`${bookPath(book.id)}?filter=unlearned`));
+    const retry = await screen.findByRole('button', { name: '重试加载词表' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('abandon')).toBeNull();
+    expect(screen.getByText('已选 0')).toBeTruthy();
+    for (const button of within(screen.getByRole('toolbar', { name: '批量成员操作' }))
+      .getAllByRole<HTMLButtonElement>('button')) {
+      expect(button.disabled).toBe(true);
+    }
+    expect(await db.recallCards.get(wordId)).toBeDefined();
+
+    listInterceptor.override = null;
+    await user.click(retry);
+    expect(await screen.findByText('没有匹配的单词')).toBeTruthy();
+  });
+
+  it('分页期间有词到期时重读已显示区间并保留全部结果及到期日期', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const at = new Date(2026, 11, 8, 9);
+    vi.setSystemTime(at);
+    const user = userEvent.setup();
+    const matchWords = Array.from({ length: 52 }, (_, index) => `queue${String(index).padStart(2, '0')}`);
+    await seedDictionary(matchWords.map((word) => ({ word })));
+    const book = await createWordbook('实时到期本');
+    const wordIds = matchWords.map((word) => `word:v1:${word}` as const);
+    await addWordbookWords(book.id, wordIds);
+    const readyAt = +at + 120_000;
+    await db.recallCards.bulkPut(wordIds.map((wordId, index) => ({
+      wordId,
+      firstLearnedAt: +at - 86_400_000,
+      learningCount: 1,
+      reviewCount: 1,
+      fsrs: {
+        state: 'review',
+        dueAt: index === 0 ? readyAt : +at - 1_000,
+        lastReviewAt: +at - 86_400_000,
+        stability: 1,
+        difficulty: 4,
+        elapsedDays: 1,
+        scheduledDays: 1,
+        learningSteps: 0,
+        reps: 1,
+        lapses: 0,
+      },
+    })));
+
+    renderApp(`${bookPath(book.id)}?filter=due`);
+    expect(await screen.findByText('共匹配 51 条')).toBeTruthy();
+    expect(screen.queryByText('queue00')).toBeNull();
+    vi.setSystemTime(readyAt);
+
+    await user.click(screen.getByRole('button', { name: /加载更多（已显示 50 \/ 51）/ }));
+    expect(await screen.findByText('共匹配 52 条')).toBeTruthy();
+    expect(screen.getAllByText(/^queue\d{2}$/).map((node) => node.textContent)).toEqual(matchWords);
+    const newlyDue = within(screen.getByRole('button', { name: /^queue00/ }));
+    expect(newlyDue.getByText('待复习')).toBeTruthy();
+    expect(newlyDue.getByText(`下次复习 ${formatShortDate(readyAt)}`)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /加载更多/ })).toBeNull();
+  });
+
   it('跨本背诵状态重置展示受影响词本与待办数，preview-changed 强制刷新预览再确认，且保留历史与拼写记录', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date(2026, 11, 8, 9, 0, 0));
@@ -255,6 +376,7 @@ describe('完整词表：筛选、排序、异步竞态、指定词学习、提�
     await user.click(screen.getByRole('button', { name: '重置背诵' }));
 
     const dialog = await screen.findByRole('dialog', { name: '确认重置背诵状态' });
+    expect(within(dialog).getByText('shared')).toBeTruthy();
     expect(within(dialog).getByText(/真题词本/)).toBeTruthy();
     expect(within(dialog).getByText(/1 项未评分待办/)).toBeTruthy();
     expect(within(dialog).getByText(/拼写状态与拼写记录/)).toBeTruthy();

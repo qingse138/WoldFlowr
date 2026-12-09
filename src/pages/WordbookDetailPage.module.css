@@ -313,6 +313,14 @@
   line-height: 1.55;
 }
 
+.resetWordList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .resetDetailLine {
   font-size: var(--text-footnote);
   color: var(--text-2);

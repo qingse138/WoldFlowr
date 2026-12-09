@@ -1,19 +1,23 @@
 // @vitest-environment jsdom
-import { act, cleanup, screen, within } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { createMemoryRouter, RouterProvider } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '../../App';
 import { customEditPath, wordPath } from '../../components/format';
 import { db } from '../../db/instance';
 import { getWordDetails, saveCustomWord, saveWordNote } from '../../services/dictionary';
 import { previewRecallReset, resetWordRecall } from '../../services/recall-reset';
 import { rateRecall, startRecallSession } from '../../services/recall-sessions';
 import { importWordInput } from '../../services/word-import';
+import * as historyService from '../../services/word-learning-history';
 import {
   addWordbookWords,
   createWordbook,
   listWordbookWords,
   removeWordbookWords,
 } from '../../services/wordbooks';
+import type { RecallReview, SpellingReview, WordId } from '../../types';
 import { renderApp, resetDb, seedDictionary } from './helpers';
 import { dictionaryInitController } from './mock-dictionary-init';
 
@@ -21,6 +25,17 @@ vi.mock('../../services/dictionary-init', async () => {
   const mod = await import('./mock-dictionary-init');
   return mod.dictionaryInitMock;
 });
+
+function spellingReview(wordId: WordId, index: number, rating: SpellingReview['rating']): SpellingReview {
+  return {
+    id: `${wordId}:spelling:${index}`,
+    wordId,
+    sessionId: 'existing-spelling-session',
+    studyDate: '2026-12-08',
+    reviewedAt: 1_797_000_000_000 + index * 60_000,
+    rating,
+  };
+}
 
 describe('词条详情页：空字段隐藏、加入单词本、笔记与自定义词安全删除', () => {
   beforeEach(async () => {
@@ -30,6 +45,7 @@ describe('词条详情页：空字段隐藏、加入单词本、笔记与自定�
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   it('隐藏空的词性、例句与短语字段，不编造内容，支持加入当前本与指定单词本', async () => {
@@ -349,8 +365,19 @@ describe('词条详情页：空字段隐藏、加入单词本、笔记与自定�
     expect(within(region).getByText('难度 (Difficulty)')).toBeTruthy();
     view1.unmount();
 
-    // 重置背诵状态后，详情页明确显示「未学习」，但仍保留历史流水
-    const preview = await previewRecallReset(book.id, ['word:v1:historyword']);
+    const wordId = 'word:v1:historyword';
+    const recallCard = await db.recallCards.get(wordId);
+    if (!recallCard) throw new Error('Expected a saved recall card');
+    const spellingCard = {
+      wordId,
+      fsrs: recallCard.fsrs,
+      status: 'correct',
+      consecutiveFirstTryWithoutHints: 0,
+    } as const;
+    const spelling = spellingReview(wordId, 0, 'Hard');
+    await db.spellingCards.add(spellingCard);
+    await db.spellingReviews.add(spelling);
+    const preview = await previewRecallReset(book.id, [wordId]);
     await resetWordRecall({
       wordbookId: preview.wordbookId,
       wordIds: preview.wordIds,
@@ -358,10 +385,93 @@ describe('词条详情页：空字段隐藏、加入单词本、笔记与自定�
       confirmed: true,
     });
 
-    renderApp(wordPath('word:v1:historyword'));
+    renderApp(wordPath(wordId));
     const resetRegion = await screen.findByRole('region', { name: '学习记录' });
     expect(await within(resetRegion).findByText('未学习')).toBeTruthy();
     expect(within(resetRegion).getByText(/当前背诵状态为未学习.*保留 1 条历史背诵记录/)).toBeTruthy();
     expect(within(resetRegion).getByText('熟练 (Easy)')).toBeTruthy();
+    expect(within(resetRegion).getByText('拼写正确')).toBeTruthy();
+    expect(within(resetRegion).getByText('提示后拼对 (Hard)')).toBeTruthy();
+    expect(await db.spellingCards.get(wordId)).toEqual(spellingCard);
+    expect(await db.spellingReviews.toArray()).toEqual([spelling]);
+  });
+
+  it('分别加载背诵和拼写分页，遇到另一页追加拼写时从最新记录重新读取', async () => {
+    const user = userEvent.setup();
+    const { id: wordId } = await saveCustomWord({ word: 'pagedhistory', translation: '分页测试词' });
+    const spelling = Array.from({ length: 21 }, (_, index) =>
+      spellingReview(wordId, index, index === 0 ? 'Again' : 'Good'),
+    );
+    const recall: RecallReview[] = spelling.map(({ id, ...row }) => ({
+      ...row,
+      id: `recall:${id}`,
+      rating: 'Easy',
+      task: 'review',
+    }));
+    await db.spellingReviews.bulkAdd(spelling);
+    await db.recallReviews.bulkAdd(recall);
+
+    renderApp(wordPath(wordId));
+    const spellSection = within(await screen.findByRole('region', { name: '历史拼写记录' }));
+    const recallSection = within(screen.getByRole('region', { name: '历史背诵记录' }));
+    expect(spellSection.getAllByRole('listitem')).toHaveLength(20);
+    expect(recallSection.getAllByRole('listitem')).toHaveLength(20);
+
+    await db.spellingReviews.add(spellingReview(wordId, 21, 'Hard'));
+    await user.click(spellSection.getByRole('button', { name: /加载更多拼写记录/ }));
+    expect(await spellSection.findByText('历史拼写记录（共 22 条）')).toBeTruthy();
+    expect(spellSection.getAllByRole('listitem')[0].textContent).toContain('提示后拼对 (Hard)');
+    expect(recallSection.getAllByRole('listitem')).toHaveLength(20);
+
+    await user.click(spellSection.getByRole('button', { name: /加载更多拼写记录/ }));
+    expect(await spellSection.findByText('拼错 (Again)')).toBeTruthy();
+    expect(spellSection.getAllByRole('listitem')).toHaveLength(22);
+    expect(recallSection.getAllByRole('listitem')).toHaveLength(20);
+
+    await user.click(recallSection.getByRole('button', { name: /加载更多历史记录/ }));
+    await vi.waitFor(() => expect(recallSection.getAllByRole('listitem')).toHaveLength(21));
+    expect(spellSection.getAllByRole('listitem')).toHaveLength(22);
+  });
+
+  it('切换词条并返回后，忽略上一页面迟到的拼写分页', async () => {
+    const user = userEvent.setup();
+    const first = await saveCustomWord({ word: 'firsthistory', translation: '甲词' });
+    const second = await saveCustomWord({ word: 'secondhistory', translation: '乙词' });
+    await db.spellingReviews.bulkAdd(Array.from({ length: 21 }, (_, index) =>
+      spellingReview(first.id, index, index === 0 ? 'Again' : 'Good'),
+    ));
+    await db.spellingReviews.add(spellingReview(second.id, 0, 'Hard'));
+
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const read = historyService.getWordLearningHistory;
+    const query = vi.spyOn(historyService, 'getWordLearningHistory').mockImplementation(async (id, options) => {
+      const result = await read(id, options);
+      if (id === first.id && options?.spelling?.offset === 20) await pending;
+      return result;
+    });
+
+    const router = createMemoryRouter([{ path: '*', element: <App /> }], {
+      initialEntries: [wordPath(first.id)],
+    });
+    render(<RouterProvider router={router} />);
+    await user.click(await screen.findByRole('button', { name: /加载更多拼写记录/ }));
+    const stalePage = query.mock.results.find((_, index) => query.mock.calls[index][1]?.spelling?.offset === 20);
+    expect(stalePage).toBeDefined();
+
+    await act(async () => router.navigate(wordPath(second.id)));
+    expect(await screen.findByText('提示后拼对 (Hard)')).toBeTruthy();
+    await act(async () => router.navigate(wordPath(first.id)));
+    const section = within(await screen.findByRole('region', { name: '历史拼写记录' }));
+    expect(section.getAllByRole('listitem')).toHaveLength(20);
+
+    await act(async () => {
+      release();
+      await stalePage?.value;
+    });
+    expect(section.queryByText('拼错 (Again)')).toBeNull();
+    expect(section.getAllByRole('listitem')).toHaveLength(20);
+    await user.click(section.getByRole('button', { name: /加载更多拼写记录/ }));
+    expect(await section.findByText('拼错 (Again)')).toBeTruthy();
   });
 });

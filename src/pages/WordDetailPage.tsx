@@ -40,10 +40,86 @@ import {
   type WordLearningHistory,
 } from '../services/word-learning-history';
 import { addWordbookWords } from '../services/wordbooks';
-import type { FsrsMemoryState, RecallCard, SpellingCard, Wordbook, WordId, WordNote } from '../types';
+import type { FsrsMemoryState, SpellingReview, Wordbook, WordId, WordNote } from '../types';
 import styles from './WordDetailPage.module.css';
 
 const HISTORY_PAGE_SIZE = 20;
+const FIRST_HISTORY_PAGE = { offset: 0, limit: HISTORY_PAGE_SIZE };
+const OTHER_HISTORY_PAGE = { limit: 1 };
+const spellingRatingLabels: Record<SpellingReview['rating'], string> = {
+  Again: '拼错',
+  Hard: '提示后拼对',
+  Good: '无提示拼对',
+};
+
+type HistoryKind = 'recall' | 'spelling';
+
+interface HistoryRow {
+  id: string;
+  label: string;
+  task?: string;
+  reviewedAt: SpellingReview['reviewedAt'];
+  studyDate: SpellingReview['studyDate'];
+}
+
+function extendHistory<T>(
+  previous: { items: T[] },
+  next: { total: number; items: T[] },
+  fromStart: boolean,
+) {
+  return fromStart ? next : { total: next.total, items: [...previous.items, ...next.items] };
+}
+
+function HistoryList({
+  title,
+  moreLabel,
+  rows,
+  total,
+  busy,
+  onLoadMore,
+}: {
+  title: string;
+  moreLabel: string;
+  rows: HistoryRow[];
+  total: number;
+  busy: boolean;
+  onLoadMore: () => void;
+}) {
+  return (
+    <section className={styles.historyBlock} aria-label={title}>
+      <h3 className={styles.fieldLabel}>
+        {title}（共 {formatCount(total)} 条）
+      </h3>
+      {rows.length === 0 ? (
+        <p className={styles.emptyHint}>暂无{title}。</p>
+      ) : (
+        <>
+          <ul className={styles.historyList}>
+            {rows.map((row) => (
+              <li key={row.id} className={styles.historyRow}>
+                <div className={styles.historyMain}>
+                  <span className={styles.historyRating}>{row.label}</span>
+                  {row.task && <span className={styles.historyTask}>{row.task}</span>}
+                </div>
+                <div className={styles.historyMeta}>
+                  <span>{formatDateTime(row.reviewedAt)}</span>
+                  <span>学习日 {row.studyDate}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+          {rows.length < total && (
+            <div className={styles.historyMoreWrap}>
+              <Button variant="secondary" compact busy={busy} onClick={onLoadMore}>
+                {moreLabel}（已显示 {formatCount(rows.length)} / {formatCount(total)}）
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
 
 function fsrsStateLabel(state: FsrsMemoryState): string {
   switch (state) {
@@ -108,14 +184,9 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [recallCard, setRecallCard] = useState<RecallCard | null>(null);
-  const [spellingCard, setSpellingCard] = useState<SpellingCard | null>(null);
-  const [recallHistory, setRecallHistory] = useState<
-    WordLearningHistory['recall']['items']
-  >([]);
-  const [recallHistoryTotal, setRecallHistoryTotal] = useState(0);
+  const [history, setHistory] = useState<WordLearningHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(true);
-  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState({ recall: false, spelling: false });
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [fsrsExpanded, setFsrsExpanded] = useState(false);
 
@@ -141,7 +212,9 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   const aliveRef = useRef(true);
   const detailSeqRef = useRef(0);
   const historySeqRef = useRef(0);
-  const historyMoreLockRef = useRef(false);
+  const historyMoreLocksRef = useRef(new Set<HistoryKind>());
+  const historyPageSeqRef = useRef(0);
+  const latestCardPageRef = useRef(0);
   const editingNoteRef = useRef(false);
   editingNoteRef.current = editingNote;
   const activeVersionRef = useRef<string | null>(view.activeVersion);
@@ -181,19 +254,17 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
 
   const loadHistory = useCallback(async (id: WordId) => {
     const seq = ++historySeqRef.current;
-    historyMoreLockRef.current = false;
+    historyMoreLocksRef.current.clear();
     setHistoryLoading(true);
-    setHistoryLoadingMore(false);
+    setHistoryLoadingMore({ recall: false, spelling: false });
     setHistoryError(null);
     try {
-      const history = await getWordLearningHistory(id, {
-        recall: { offset: 0, limit: HISTORY_PAGE_SIZE },
+      const first = await getWordLearningHistory(id, {
+        recall: FIRST_HISTORY_PAGE,
+        spelling: FIRST_HISTORY_PAGE,
       });
       if (!aliveRef.current || seq !== historySeqRef.current) return;
-      setRecallCard(history.recallCard);
-      setSpellingCard(history.spellingCard);
-      setRecallHistory(history.recall.items);
-      setRecallHistoryTotal(history.recall.total);
+      setHistory(first);
     } catch (err: unknown) {
       if (!aliveRef.current || seq !== historySeqRef.current) return;
       setHistoryError(describeError(err));
@@ -204,40 +275,54 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
     }
   }, []);
 
-  const handleLoadMoreHistory = async () => {
+  const handleLoadMoreHistory = async (kind: HistoryKind) => {
     if (
       !validWordId ||
+      !history ||
       historyLoading ||
-      historyLoadingMore ||
-      historyMoreLockRef.current ||
-      recallHistory.length >= recallHistoryTotal
+      historyMoreLocksRef.current.has(kind) ||
+      history[kind].items.length >= history[kind].total
     ) {
       return;
     }
     const seq = historySeqRef.current;
-    historyMoreLockRef.current = true;
-    setHistoryLoadingMore(true);
+    const pageSeq = ++historyPageSeqRef.current;
+    const current = history[kind];
+    historyMoreLocksRef.current.add(kind);
+    setHistoryLoadingMore((prev) => ({ ...prev, [kind]: true }));
     try {
-      const next = await getWordLearningHistory(validWordId, {
-        recall: { offset: recallHistory.length, limit: HISTORY_PAGE_SIZE },
+      const options = { recall: OTHER_HISTORY_PAGE, spelling: OTHER_HISTORY_PAGE };
+      let next = await getWordLearningHistory(validWordId, {
+        ...options,
+        [kind]: { offset: current.items.length, limit: HISTORY_PAGE_SIZE },
       });
       if (!aliveRef.current || seq !== historySeqRef.current) return;
-      setRecallCard(next.recallCard);
-      setSpellingCard(next.spellingCard);
-      setRecallHistoryTotal(next.recall.total);
-      setRecallHistory((prev) => {
-        const seen = new Set(prev.map((row) => row.id));
-        const added = next.recall.items.filter((row) => !seen.has(row.id));
-        return [...prev, ...added];
+      const known = new Set(current.items.map(({ id }) => id));
+      const historyChanged =
+        next[kind].total !== current.total || next[kind].items.some(({ id }) => known.has(id));
+      if (historyChanged) {
+        // A concurrent rating can shift the offset. Reload this history from its newest row.
+        next = await getWordLearningHistory(validWordId, { ...options, [kind]: FIRST_HISTORY_PAGE });
+        if (!aliveRef.current || seq !== historySeqRef.current) return;
+      }
+      const updateCards = pageSeq > latestCardPageRef.current;
+      if (updateCards) latestCardPageRef.current = pageSeq;
+      setHistory((prev) => {
+        if (!prev) return prev;
+        const pages = kind === 'recall'
+          ? { recall: extendHistory(prev.recall, next.recall, historyChanged) }
+          : { spelling: extendHistory(prev.spelling, next.spelling, historyChanged) };
+        const cards = updateCards ? { recallCard: next.recallCard, spellingCard: next.spellingCard } : {};
+        return { ...prev, ...cards, ...pages };
       });
     } catch (err: unknown) {
       if (aliveRef.current && seq === historySeqRef.current) {
         showToast(describeError(err));
       }
     } finally {
-      historyMoreLockRef.current = false;
       if (aliveRef.current && seq === historySeqRef.current) {
-        setHistoryLoadingMore(false);
+        historyMoreLocksRef.current.delete(kind);
+        setHistoryLoadingMore((prev) => ({ ...prev, [kind]: false }));
       }
     }
   };
@@ -519,6 +604,8 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   const dict = details.dictionary;
   const custom = details.custom;
   const note = details.note;
+  const recallCard = history?.recallCard;
+  const spellingCard = history?.spellingCard;
   const headerPhonetic = custom?.phonetic?.trim() || dict?.phonetic || '';
   const hasTags =
     Boolean(dict?.tags.length) ||
@@ -820,7 +907,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
             </div>
           ) : historyError ? (
             <InlineMessage tone="error">{historyError}</InlineMessage>
-          ) : (
+          ) : history && (
             <>
               <div className={styles.statusPair}>
                 <div className={styles.statusItem}>
@@ -958,56 +1045,35 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
                 </>
               ) : (
                 <p className={styles.emptyHint}>
-                  {recallHistoryTotal > 0
-                    ? `当前背诵状态为未学习（进度曾重置），保留 ${formatCount(recallHistoryTotal)} 条历史背诵记录。`
+                  {history.recall.total > 0
+                    ? `当前背诵状态为未学习（进度曾重置），保留 ${formatCount(history.recall.total)} 条历史背诵记录。`
                     : '该词当前尚未开始背诵学习。'}
                 </p>
               )}
 
-              <div className={styles.historyBlock}>
-                <h3 className={styles.fieldLabel}>
-                  历史背诵记录（共 {formatCount(recallHistoryTotal)} 条）
-                </h3>
-
-                {recallHistory.length === 0 ? (
-                  <p className={styles.emptyHint}>暂无历史背诵记录。</p>
-                ) : (
-                  <>
-                    <ul className={styles.historyList}>
-                      {recallHistory.map((item) => (
-                        <li key={item.id} className={styles.historyRow}>
-                          <div className={styles.historyMain}>
-                            <span className={styles.historyRating}>
-                              {recallRatingLabel(item.rating)} ({item.rating})
-                            </span>
-                            <span className={styles.historyTask}>
-                              {historySourceLabel(item)}
-                            </span>
-                          </div>
-                          <div className={styles.historyMeta}>
-                            <span>{formatDateTime(item.reviewedAt)}</span>
-                            <span>学习日 {item.studyDate}</span>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-
-                    {recallHistory.length < recallHistoryTotal && (
-                      <div className={styles.historyMoreWrap}>
-                        <Button
-                          variant="secondary"
-                          compact
-                          busy={historyLoadingMore}
-                          onClick={() => void handleLoadMoreHistory()}
-                        >
-                          加载更多历史记录（已显示 {formatCount(recallHistory.length)} /{' '}
-                          {formatCount(recallHistoryTotal)}）
-                        </Button>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
+              <HistoryList
+                title="历史背诵记录"
+                moreLabel="加载更多历史记录"
+                rows={history.recall.items.map((item) => ({
+                  ...item,
+                  label: `${recallRatingLabel(item.rating)} (${item.rating})`,
+                  task: historySourceLabel(item),
+                }))}
+                total={history.recall.total}
+                busy={historyLoadingMore.recall}
+                onLoadMore={() => void handleLoadMoreHistory('recall')}
+              />
+              <HistoryList
+                title="历史拼写记录"
+                moreLabel="加载更多拼写记录"
+                rows={history.spelling.items.map((item) => ({
+                  ...item,
+                  label: `${spellingRatingLabels[item.rating]} (${item.rating})`,
+                }))}
+                total={history.spelling.total}
+                busy={historyLoadingMore.spelling}
+                onLoadMore={() => void handleLoadMoreHistory('spelling')}
+              />
             </>
           )}
         </Card>

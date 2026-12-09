@@ -28,10 +28,12 @@ import { WordbookPicker } from '../components/WordbookPicker';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { getWordSpelling } from '../lib/word-identity';
 import {
   listLearningWords,
   type LearningWordFilter,
   type LearningWordListItem,
+  type LearningWordListPage,
   type LearningWordSort,
 } from '../services/learning-word-list';
 import { RecallError } from '../services/recall-queue';
@@ -62,6 +64,45 @@ import styles from './WordbookDetailPage.module.css';
 
 const PAGE_SIZE = 50;
 const REFRESH_BATCH_SIZE = 500;
+const NO_SELECTION: ReadonlySet<WordId> = new Set();
+
+interface WordListQuery {
+  bookId: string;
+  search: string;
+  filter: LearningWordFilter;
+  sort: LearningWordSort;
+  direction: 'asc' | 'desc';
+}
+
+type WordListResult = { query: WordListQuery } & (
+  | { page: LearningWordListPage; error?: never }
+  | { page?: never; error: string }
+);
+
+function readListPage({ bookId, ...options }: WordListQuery, offset: number, limit: number) {
+  return listLearningWords(bookId, { ...options, offset, limit });
+}
+
+async function readListPrefix(query: WordListQuery, count: number, isCurrent: () => boolean) {
+  const first = await readListPage(query, 0, Math.min(count, REFRESH_BATCH_SIZE));
+  if (first.items.length >= Math.min(count, first.total)) return first;
+
+  const items = [...first.items];
+  const seen = new Set(items.map((item) => item.wordId));
+  while (isCurrent() && items.length > 0 && items.length < Math.min(count, first.total)) {
+    const offset = items.length - 1;
+    const next = await readListPage(query, offset, Math.min(count - offset, REFRESH_BATCH_SIZE));
+    const [boundary, ...added] = next.items;
+    if (next.total !== first.total || boundary?.wordId !== items[offset].wordId ||
+        added.length === 0 || added.some((item) => seen.has(item.wordId))) {
+      // The result changed between transactions. Start again with one fresh page.
+      return isCurrent() ? readListPage(query, 0, PAGE_SIZE) : first;
+    }
+    for (const item of added) seen.add(item.wordId);
+    items.push(...added);
+  }
+  return { total: first.total, items };
+}
 
 const FILTER_OPTIONS: ReadonlyArray<{ value: LearningWordFilter; label: string }> = [
   { value: 'all', label: '全部' },
@@ -120,24 +161,35 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   const [notFound, setNotFound] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [items, setItems] = useState<LearningWordListItem[]>([]);
-  const [totalItems, setTotalItems] = useState(0);
-  const [listLoading, setListLoading] = useState(true);
+  const [listResult, setListResult] = useState<WordListResult | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebouncedValue(searchQuery, 200);
-  const trimmedSearch = searchQuery.trim() === '' ? '' : debouncedSearch.trim();
-
-  const [filter, setFilter] = useState<LearningWordFilter>(() =>
-    parseFilterParam(searchParams.get('filter')),
-  );
+  const trimmedSearch = searchQuery.trim();
+  const searchPending = trimmedSearch !== '' && trimmedSearch !== debouncedSearch.trim();
+  const filter = parseFilterParam(searchParams.get('filter'));
   const [sort, setSort] = useState<LearningWordSort>('importOrder');
   const [direction, setDirection] = useState<'asc' | 'desc'>('asc');
+  const query = useMemo<WordListQuery | null>(
+    () => bookId ? { bookId, search: trimmedSearch, filter, sort, direction } : null,
+    [bookId, trimmedSearch, filter, sort, direction],
+  );
+  const queryRef = useRef(query);
+  queryRef.current = query;
+
+  const currentResult = listResult?.query === query ? listResult : null;
+  const page = currentResult?.page;
+  const items = page?.items ?? [];
+  const totalItems = page?.total ?? 0;
+  const listLoading = !currentResult;
+  const hasPage = Boolean(page);
+  const listReady = hasPage && !searchPending && !refreshing;
 
   const [selectMode, setSelectMode] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<WordId>>(new Set());
+  const [selection, setSelection] = useState<{ query: WordListQuery; ids: ReadonlySet<WordId> } | null>(null);
+  const selectedIds = selection?.query === query && page ? selection.ids : NO_SELECTION;
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -159,6 +211,10 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   const [resetPreview, setResetPreview] = useState<RecallResetPreview | null>(null);
   const [resetNotice, setResetNotice] = useState<string | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
+  const hasSelection = selectedIds.size > 0;
+  const canBatch = listReady && hasSelection && !batchBusy && !resetBusy;
+  const resetTargetsVisible = resetPreview?.wordbookId === query?.bookId &&
+    resetPreview?.wordIds.every((wordId) => selectedIds.has(wordId));
 
   const bookSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
@@ -182,14 +238,22 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     };
   }, []);
 
-  // Keep filter synced if URL query changes externally
+  const clearSelection = useCallback(() => {
+    setSelection(null);
+    setTransferMode(null);
+    setPendingMoveTarget(null);
+    setRemoveConfirmOpen(false);
+    setPendingStudyAction(null);
+    setResetPreview(null);
+    setResetNotice(null);
+  }, []);
+
   useEffect(() => {
-    const paramFilter = parseFilterParam(searchParams.get('filter'));
-    setFilter((prev) => (prev === paramFilter ? prev : paramFilter));
-  }, [searchParams]);
+    clearSelection();
+  }, [query, clearSelection]);
 
   const handleSelectFilter = (next: LearningWordFilter) => {
-    setFilter(next);
+    if (next === filter) return;
     const params = new URLSearchParams(searchParams);
     if (next === 'all') {
       params.delete('filter');
@@ -198,6 +262,25 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     }
     setSearchParams(params, { replace: true });
   };
+
+  const applyListPage = useCallback((target: WordListQuery, nextPage: LearningWordListPage) => {
+    setListResult({ query: target, page: nextPage });
+    setSelection((previous) => {
+      if (previous?.query !== target) return previous;
+      const ids = new Set(nextPage.items.filter(({ wordId }) => previous.ids.has(wordId)).map(({ wordId }) => wordId));
+      return ids.size === previous.ids.size ? previous : { query: target, ids };
+    });
+  }, []);
+
+  const applyListFailure = useCallback((target: WordListQuery, err: unknown) => {
+    clearSelection();
+    if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
+      setBook(null);
+      setNotFound(true);
+    } else {
+      setListResult({ query: target, error: describeError(err) });
+    }
+  }, [clearSelection]);
 
   const loadBookMeta = useCallback(async (id: string) => {
     const seq = ++bookSeqRef.current;
@@ -235,91 +318,61 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   }, []);
 
   const loadFirstPage = useCallback(
-    async (
-      id: string,
-      opts: {
-        search: string;
-        filter: LearningWordFilter;
-        sort: LearningWordSort;
-        direction: 'asc' | 'desc';
-      },
-    ) => {
+    async (target: WordListQuery) => {
       const seq = ++loadSeqRef.current;
+      const isCurrent = () => aliveRef.current && seq === loadSeqRef.current && target === queryRef.current;
       moreSeqRef.current += 1;
       loadingMoreLockRef.current = null;
       setLoadingMore(false);
-      setListLoading(true);
-      setError(null);
+      setListResult(null);
       const versionAtFetch = activeVersionRef.current;
       try {
-        const page = await listLearningWords(id, {
-          search: opts.search,
-          filter: opts.filter,
-          sort: opts.sort,
-          direction: opts.direction,
-          offset: 0,
-          limit: PAGE_SIZE,
-        });
-        if (!aliveRef.current || seq !== loadSeqRef.current) return;
-        loadedVersionRef.current = { bookId: id, version: versionAtFetch };
-        setItems(page.items);
-        setTotalItems(page.total);
-        setListLoading(false);
+        const nextPage = await readListPage(target, 0, PAGE_SIZE);
+        if (!isCurrent()) return;
+        loadedVersionRef.current = { bookId: target.bookId, version: versionAtFetch };
+        applyListPage(target, nextPage);
       } catch (err: unknown) {
-        if (!aliveRef.current || seq !== loadSeqRef.current) return;
-        if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
-          setBook(null);
-          setNotFound(true);
-        } else {
-          setError(describeError(err));
-        }
-        setListLoading(false);
+        if (isCurrent()) applyListFailure(target, err);
       }
     },
-    [],
+    [applyListFailure, applyListPage],
   );
 
   useEffect(() => {
     if (!bookId) {
       setNotFound(true);
       setLoadingBook(false);
-      setListLoading(false);
       return;
     }
     void loadBookMeta(bookId);
   }, [bookId, loadBookMeta]);
 
   useEffect(() => {
-    if (!bookId || !book || book.id !== bookId) {
+    if (!query || book?.id !== query.bookId || searchPending) {
       return;
     }
-    void loadFirstPage(bookId, {
-      search: trimmedSearch,
-      filter,
-      sort,
-      direction,
-    });
-  }, [bookId, book, trimmedSearch, filter, sort, direction, loadFirstPage]);
+    void loadFirstPage(query);
+  }, [query, book, searchPending, loadFirstPage]);
 
   // Silently refresh currently loaded rows when active dictionary version changes,
   // preserving selection and blocking load-more until refreshed.
   useEffect(() => {
     if (
-      !bookId ||
-      !book ||
-      book.id !== bookId ||
+      !query ||
+      book?.id !== query.bookId ||
       loadingBook ||
-      listLoading ||
+      !hasPage ||
       loadingMore ||
       loadingMoreLockRef.current !== null ||
       batchBusy ||
-      deletingBook
+      deletingBook ||
+      resetBusy
     ) {
       setRefreshing(false);
       return;
     }
     const last = loadedVersionRef.current;
-    if (!last || last.bookId !== bookId || last.version === view.activeVersion) {
+    if (!last || last.bookId !== query.bookId || last.version === view.activeVersion) {
       setRefreshing(false);
       return;
     }
@@ -328,45 +381,19 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     refreshingRef.current = true;
     setRefreshing(true);
     let activeEffect = true;
-    const targetBookId = bookId;
     const targetVersion = view.activeVersion;
     const desiredCount = Math.max(PAGE_SIZE, items.length);
+    const isCurrent = () =>
+      activeEffect && aliveRef.current && seq === loadSeqRef.current && query === queryRef.current;
 
-    const runSilentRefresh = async () => {
-      const reloaded: LearningWordListItem[] = [];
-      let total = 0;
-      let offset = 0;
-      while (offset < desiredCount) {
-        const batchLimit = Math.min(REFRESH_BATCH_SIZE, desiredCount - offset);
-        const page = await listLearningWords(targetBookId, {
-          search: trimmedSearch,
-          filter,
-          sort,
-          direction,
-          offset,
-          limit: batchLimit,
-        });
-        if (!activeEffect || seq !== loadSeqRef.current) {
-          return;
-        }
-        total = page.total;
-        reloaded.push(...page.items);
-        offset += page.items.length;
-        if (page.items.length === 0 || offset >= total) {
-          break;
-        }
-      }
-      if (!activeEffect || seq !== loadSeqRef.current) {
-        return;
-      }
-      loadedVersionRef.current = { bookId: targetBookId, version: targetVersion };
-      setItems(reloaded);
-      setTotalItems(total);
-    };
-
-    void runSilentRefresh()
-      .catch(() => {
-        // Keep currently loaded items visible if background refresh fails
+    void readListPrefix(query, desiredCount, isCurrent)
+      .then((nextPage) => {
+        if (!isCurrent()) return;
+        loadedVersionRef.current = { bookId: query.bookId, version: targetVersion };
+        applyListPage(query, nextPage);
+      })
+      .catch((err: unknown) => {
+        if (isCurrent()) applyListFailure(query, err);
       })
       .finally(() => {
         if (activeEffect) {
@@ -380,100 +407,80 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       refreshingRef.current = false;
     };
   }, [
-    bookId,
+    query,
     book,
     view.activeVersion,
     loadingBook,
-    listLoading,
+    hasPage,
     loadingMore,
     batchBusy,
     deletingBook,
+    resetBusy,
     items.length,
-    trimmedSearch,
-    filter,
-    sort,
-    direction,
+    applyListFailure,
+    applyListPage,
   ]);
 
   const reloadBookAndCurrentList = useCallback(
     async (id: string) => {
+      const target = queryRef.current;
       const [bookStats] = await Promise.all([
         getWordbookStats(id),
-        loadFirstPage(id, {
-          search: trimmedSearch,
-          filter,
-          sort,
-          direction,
-        }),
+        target?.bookId === id ? loadFirstPage(target) : undefined,
       ]);
       if (aliveRef.current) {
         setStats(bookStats);
       }
     },
-    [trimmedSearch, filter, sort, direction, loadFirstPage],
+    [loadFirstPage],
   );
 
   const handleLoadMore = async () => {
     if (
-      !bookId ||
-      !book ||
-      book.id !== bookId ||
-      listLoading ||
+      !query ||
+      !listReady ||
       loadingMore ||
+      batchBusyRef.current ||
+      resetBusyRef.current ||
       refreshingRef.current ||
       loadingMoreLockRef.current !== null ||
+      items.length === 0 ||
       items.length >= totalItems
     ) {
       return;
     }
 
-    const targetBookId = bookId;
     const expectedLoadSeq = loadSeqRef.current;
     const moreSeq = ++moreSeqRef.current;
+    const isCurrent = () => aliveRef.current && query === queryRef.current &&
+      loadSeqRef.current === expectedLoadSeq && moreSeqRef.current === moreSeq;
     const token = Symbol('load-more');
     loadingMoreLockRef.current = token;
     setLoadingMore(true);
     const offset = items.length;
 
     try {
-      const next = await listLearningWords(targetBookId, {
-        search: trimmedSearch,
-        filter,
-        sort,
-        direction,
-        offset,
-        limit: PAGE_SIZE,
-      });
-      if (
-        !aliveRef.current ||
-        loadSeqRef.current !== expectedLoadSeq ||
-        moreSeqRef.current !== moreSeq
-      ) {
-        return;
+      let nextPage: LearningWordListPage;
+      if (query.filter === 'due') {
+        // New arrivals may be ordered before the old offset as time advances.
+        nextPage = await readListPrefix(query, items.length + PAGE_SIZE, isCurrent);
+      } else {
+        const next = await readListPage(query, offset, PAGE_SIZE);
+        if (!isCurrent()) return;
+        const seen = new Set(items.map((item) => item.wordId));
+        nextPage = next.total !== totalItems || next.items.length === 0 ||
+          next.items.some((item) => seen.has(item.wordId))
+          ? await readListPrefix(query, items.length + PAGE_SIZE, isCurrent)
+          : { total: next.total, items: [...items, ...next.items] };
       }
-      setItems((prev) => {
-        const seen = new Set(prev.map((entry) => entry.wordId));
-        const uniqueNext = next.items.filter((entry) => !seen.has(entry.wordId));
-        return [...prev, ...uniqueNext];
-      });
-      setTotalItems(next.total);
+      if (isCurrent()) applyListPage(query, nextPage);
     } catch (err: unknown) {
-      if (
-        aliveRef.current &&
-        loadSeqRef.current === expectedLoadSeq &&
-        moreSeqRef.current === moreSeq
-      ) {
-        showToast(describeError(err));
-      }
+      if (isCurrent()) applyListFailure(query, err);
     } finally {
       if (loadingMoreLockRef.current === token) {
         loadingMoreLockRef.current = null;
       }
-      if (
-        aliveRef.current &&
-        loadSeqRef.current === expectedLoadSeq &&
-        moreSeqRef.current === moreSeq
-      ) {
+      if (isCurrent()) {
         setLoadingMore(false);
       }
     }
@@ -570,14 +577,15 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   };
 
   const toggleItem = (wordId: WordId) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(wordId)) {
-        next.delete(wordId);
+    if (!query || !listReady || batchBusy || resetBusy) return;
+    setSelection((previous) => {
+      const ids = new Set(previous?.query === query ? previous.ids : NO_SELECTION);
+      if (ids.has(wordId)) {
+        ids.delete(wordId);
       } else {
-        next.add(wordId);
+        ids.add(wordId);
       }
-      return next;
+      return { query, ids };
     });
   };
 
@@ -585,20 +593,17 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     items.length > 0 && items.every((item) => selectedIds.has(item.wordId));
 
   const toggleSelectAllVisible = () => {
-    if (allVisibleSelected) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(items.map((item) => item.wordId)));
-    }
+    if (!query || !listReady || batchBusy || resetBusy) return;
+    setSelection(allVisibleSelected ? null : { query, ids: new Set(items.map((item) => item.wordId)) });
   };
 
   const exitSelectMode = () => {
     setSelectMode(false);
-    setSelectedIds(new Set());
+    clearSelection();
   };
 
   const runStudyForSelection = async (mode: 'selected' | 'early', switchFirst: boolean) => {
-    if (!book || selectedIds.size === 0 || batchBusy || batchBusyRef.current) return;
+    if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     batchBusyRef.current = true;
     setBatchBusy(true);
     const targetBookId = book.id;
@@ -606,12 +611,13 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     try {
       if (switchFirst) {
         await selectActive(targetBookId);
+        if (!aliveRef.current || query !== queryRef.current) return;
       }
       const session =
         mode === 'selected'
           ? await startSelectedRecallSession(targetBookId, ids)
           : await startRecallSession(targetBookId, ids);
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || query !== queryRef.current) return;
       setPendingStudyAction(null);
       if (!session) {
         showToast(
@@ -624,7 +630,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       exitSelectMode();
       void navigate(studyPath(session.session.id));
     } catch (err: unknown) {
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || query !== queryRef.current) return;
       setPendingStudyAction(null);
       if (err instanceof RecallError && err.code === 'book-changed') {
         setPendingStudyAction(mode);
@@ -640,7 +646,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   };
 
   const triggerStudyAction = (mode: 'selected' | 'early') => {
-    if (!book || selectedIds.size === 0 || batchBusy || batchBusyRef.current) return;
+    if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     if (active?.id !== book.id) {
       setPendingStudyAction(mode);
       return;
@@ -649,14 +655,14 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   };
 
   const handleOpenResetPreview = async () => {
-    if (!book || selectedIds.size === 0 || batchBusy || batchBusyRef.current) return;
+    if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     batchBusyRef.current = true;
     setBatchBusy(true);
     const targetBookId = book.id;
     const ids = [...selectedIds];
     try {
       const preview = await previewRecallReset(targetBookId, ids);
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || query !== queryRef.current) return;
       if (preview.affected.length === 0) {
         showToast(
           preview.unchanged > 0
@@ -668,7 +674,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       setResetNotice(null);
       setResetPreview(preview);
     } catch (err: unknown) {
-      if (aliveRef.current) {
+      if (aliveRef.current && query === queryRef.current) {
         showToast(describeError(err));
       }
     } finally {
@@ -680,11 +686,11 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   };
 
   const handleConfirmReset = async () => {
-    if (!book || !resetPreview || resetBusy || resetBusyRef.current) return;
+    if (!resetPreview || !resetTargetsVisible || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     resetBusyRef.current = true;
     setResetBusy(true);
     setResetNotice(null);
-    const targetBookId = book.id;
+    const targetBookId = resetPreview.wordbookId;
     const currentPreview = resetPreview;
 
     try {
@@ -695,9 +701,11 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         confirmed: true,
       });
       if (!aliveRef.current) return;
-      setResetPreview(null);
-      setResetNotice(null);
-      exitSelectMode();
+      if (query === queryRef.current) {
+        setResetPreview(null);
+        setResetNotice(null);
+        exitSelectMode();
+      }
       const summary =
         result.removedPending > 0
           ? `已重置 ${result.reset} 个单词的背诵状态，并移除 ${result.removedPending} 项会话待办`
@@ -705,14 +713,14 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       showToast(summary);
       await Promise.all([reloadBookAndCurrentList(targetBookId), refresh()]);
     } catch (err: unknown) {
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || query !== queryRef.current) return;
       if (err instanceof RecallResetError && err.code === 'preview-changed') {
         try {
           const updatedPreview = await previewRecallReset(
             targetBookId,
             currentPreview.wordIds,
           );
-          if (!aliveRef.current) return;
+          if (!aliveRef.current || query !== queryRef.current) return;
           if (updatedPreview.affected.length === 0) {
             setResetPreview(null);
             showToast('所选单词已无需重置，已刷新词表');
@@ -724,8 +732,9 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             );
           }
         } catch (refreshErr: unknown) {
-          if (aliveRef.current) {
-            setResetNotice(describeError(refreshErr));
+          if (aliveRef.current && query === queryRef.current) {
+            setResetPreview(null);
+            showToast(describeError(refreshErr));
           }
         }
       } else {
@@ -740,7 +749,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   };
 
   const handleTransferTargetPicked = async (destination: Wordbook) => {
-    if (!book || selectedIds.size === 0 || batchBusy || batchBusyRef.current) return;
+    if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
 
     if (transferMode === 'move') {
       setPendingMoveTarget(destination);
@@ -761,7 +770,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
           );
         }
         if (aliveRef.current) {
-          exitSelectMode();
+          if (query === queryRef.current) exitSelectMode();
           await Promise.all([reloadBookAndCurrentList(sourceBookId), refresh()]);
         } else {
           await refresh();
@@ -780,7 +789,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   };
 
   const handleConfirmMove = async () => {
-    if (!book || !pendingMoveTarget || selectedIds.size === 0 || batchBusy || batchBusyRef.current) {
+    if (!book || !pendingMoveTarget || !canBatch || batchBusyRef.current || resetBusyRef.current) {
       return;
     }
     batchBusyRef.current = true;
@@ -798,8 +807,10 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         showToast(parts.join('，'));
       }
       if (aliveRef.current) {
-        setPendingMoveTarget(null);
-        exitSelectMode();
+        if (query === queryRef.current) {
+          setPendingMoveTarget(null);
+          exitSelectMode();
+        }
         await Promise.all([reloadBookAndCurrentList(sourceBookId), refresh()]);
       } else {
         await refresh();
@@ -818,7 +829,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   };
 
   const handleConfirmRemove = async () => {
-    if (!book || selectedIds.size === 0 || batchBusy || batchBusyRef.current) return;
+    if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     batchBusyRef.current = true;
     setBatchBusy(true);
     const sourceBookId = book.id;
@@ -829,8 +840,10 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         showToast(`已从「${sourceBookName}」移出 ${res.removed} 个单词`);
       }
       if (aliveRef.current) {
-        setRemoveConfirmOpen(false);
-        exitSelectMode();
+        if (query === queryRef.current) {
+          setRemoveConfirmOpen(false);
+          exitSelectMode();
+        }
         await Promise.all([reloadBookAndCurrentList(sourceBookId), refresh()]);
       } else {
         await refresh();
@@ -976,6 +989,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
                     setSelectMode(true);
                   }
                 }}
+                disabled={batchBusy || resetBusy}
               >
                 {selectMode ? '完成' : '选择'}
               </Button>
@@ -1045,17 +1059,22 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
           <div className={styles.selectHeader}>
             <span className={styles.selectCount}>已选 {selectedIds.size}</span>
             <div className={styles.selectHeaderBtns}>
-              <Button variant="plain" compact onClick={toggleSelectAllVisible}>
+              <Button
+                variant="plain"
+                compact
+                disabled={!listReady || items.length === 0 || batchBusy || resetBusy}
+                onClick={toggleSelectAllVisible}
+              >
                 {allVisibleSelected ? '取消全选' : '全选已显示'}
               </Button>
-              <Button variant="plain" compact onClick={exitSelectMode}>
+              <Button variant="plain" compact disabled={batchBusy || resetBusy} onClick={exitSelectMode}>
                 取消
               </Button>
             </div>
           </div>
         )}
 
-        {bookTotal > 0 && isFiltered && !listLoading && (
+        {bookTotal > 0 && isFiltered && page && (
           <p className={styles.searchSummary}>共匹配 {formatCount(totalItems)} 条</p>
         )}
 
@@ -1080,6 +1099,15 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             <Spinner size={18} />
             <span>正在加载词表…</span>
           </div>
+        ) : currentResult?.error ? (
+          <>
+            <InlineMessage tone="error">{currentResult.error}</InlineMessage>
+            <div className={styles.loadMoreWrap}>
+              <Button variant="secondary" onClick={() => { if (query) void loadFirstPage(query); }}>
+                重试加载词表
+              </Button>
+            </div>
+          </>
         ) : items.length === 0 ? (
           <EmptyState
             icon="search"
@@ -1112,6 +1140,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
                   type="button"
                   role={selectMode ? 'checkbox' : undefined}
                   aria-checked={selectMode ? checked : undefined}
+                  disabled={selectMode && (!listReady || batchBusy || resetBusy)}
                   className={styles.memberRow}
                   onClick={() => {
                     if (selectMode) {
@@ -1145,9 +1174,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
                       <Tag>{spellingStatusLabel(item.spellingStatus)}</Tag>
                       {item.nextReviewAt !== null && (
                         <span className={styles.dueText}>
-                          {item.isDue
-                            ? '已到期'
-                            : `下次复习 ${formatShortDate(item.nextReviewAt)}`}
+                          下次复习 {formatShortDate(item.nextReviewAt)}
                         </span>
                       )}
                     </span>
@@ -1161,11 +1188,12 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
           </div>
         )}
 
-        {bookTotal > 0 && !listLoading && items.length < totalItems && (
+        {bookTotal > 0 && page && items.length < totalItems && (
           <div className={styles.loadMoreWrap}>
             <Button
               variant="secondary"
               busy={loadingMore || refreshing}
+              disabled={!listReady || batchBusy || resetBusy}
               onClick={() => void handleLoadMore()}
             >
               加载更多（已显示 {formatCount(items.length)} / {formatCount(totalItems)}）
@@ -1177,7 +1205,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
           <div className={styles.stickyBar} role="toolbar" aria-label="批量成员操作">
             <Button
               compact
-              disabled={selectedIds.size === 0 || batchBusy}
+              disabled={!canBatch}
               onClick={() => triggerStudyAction('selected')}
             >
               学习所选
@@ -1185,7 +1213,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             <Button
               variant="secondary"
               compact
-              disabled={selectedIds.size === 0 || batchBusy}
+              disabled={!canBatch}
               onClick={() => triggerStudyAction('early')}
             >
               提前复习
@@ -1193,7 +1221,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             <Button
               variant="secondary"
               compact
-              disabled={selectedIds.size === 0 || batchBusy}
+              disabled={!canBatch}
               onClick={() => setTransferMode('copy')}
             >
               复制到…
@@ -1201,7 +1229,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             <Button
               variant="secondary"
               compact
-              disabled={selectedIds.size === 0 || batchBusy}
+              disabled={!canBatch}
               onClick={() => setTransferMode('move')}
             >
               移动到…
@@ -1209,7 +1237,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             <Button
               variant="dangerTint"
               compact
-              disabled={selectedIds.size === 0 || batchBusy}
+              disabled={!canBatch}
               onClick={() => void handleOpenResetPreview()}
             >
               重置背诵
@@ -1217,7 +1245,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             <Button
               variant="dangerTint"
               compact
-              disabled={selectedIds.size === 0 || batchBusy}
+              disabled={!canBatch}
               onClick={() => setRemoveConfirmOpen(true)}
             >
               移出
@@ -1312,7 +1340,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       </Sheet>
 
       <Sheet
-        open={resetPreview !== null}
+        open={Boolean(resetTargetsVisible)}
         title="确认重置背诵状态"
         onClose={() => {
           if (!resetBusy) {
@@ -1331,6 +1359,12 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
                 ? `（另有 ${formatCount(resetPreview.unchanged)} 个未学习单词无需重置）`
                 : ''}
             </p>
+
+            <ul className={styles.resetWordList} aria-label="将重置的单词">
+              {resetPreview.affected.map(({ wordId }) => (
+                <li key={wordId}>{getWordSpelling(wordId)}</li>
+              ))}
+            </ul>
 
             {affectedOtherBooks.length > 0 ? (
               <InlineMessage tone="warning">
@@ -1364,6 +1398,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
                 variant="danger"
                 fullWidth
                 busy={resetBusy}
+                disabled={!listReady}
                 onClick={() => void handleConfirmReset()}
               >
                 确认重置背诵状态
@@ -1385,7 +1420,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       </Sheet>
 
       <WordbookPicker
-        open={transferMode !== null}
+        open={transferMode !== null && hasSelection}
         title={transferMode === 'move' ? '移动到其他单词本' : '复制到其他单词本'}
         excludeId={book.id}
         emptyHint="需要另一个单词本才能操作，可在下方直接新建。"
@@ -1394,7 +1429,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       />
 
       <ConfirmDialog
-        open={pendingStudyAction !== null}
+        open={pendingStudyAction !== null && hasSelection}
         title="切换当前单词本并开始学习？"
         description={`「${book.name}」目前不是当前学习单词本。确认后将把它设为当前单词本并开始${pendingStudyAction === 'early' ? '提前复习' : '指定词学习'}（原单词本的未完成断点会保留）。`}
         confirmLabel="切换并开始"
@@ -1408,7 +1443,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       />
 
       <ConfirmDialog
-        open={pendingMoveTarget !== null}
+        open={pendingMoveTarget !== null && hasSelection}
         title="移动单词"
         description={
           pendingMoveTarget
@@ -1422,7 +1457,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       />
 
       <ConfirmDialog
-        open={removeConfirmOpen}
+        open={removeConfirmOpen && hasSelection}
         title={`从「${book.name}」移出 ${selectedIds.size} 个单词？`}
         description="仅移出当前单词本的成员关系。学习记录、笔记、自定义词条和其他单词本不受影响。"
         confirmLabel="移出"
