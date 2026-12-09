@@ -7,6 +7,7 @@ import { WordbooksProvider } from './hooks/useWordbooks';
 import { CustomWordEditorPage } from './pages/CustomWordEditorPage';
 import { HomePage } from './pages/HomePage';
 import { ImportPage } from './pages/ImportPage';
+import { RecallStudyPage } from './pages/RecallStudyPage';
 import { SearchPage } from './pages/SearchPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { WordbookDetailPage } from './pages/WordbookDetailPage';
@@ -32,6 +33,7 @@ export default function App() {
                 <Route path="custom/:wordId/edit" element={<CustomWordEditorPage />} />
                 <Route path="books/:bookId" element={<WordbookDetailPage />} />
                 <Route path="books/:bookId/import" element={<ImportPage />} />
+                <Route path="study/:sessionId?" element={<RecallStudyPage />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Route>
             </Routes>
