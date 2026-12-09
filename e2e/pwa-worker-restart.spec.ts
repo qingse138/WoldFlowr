@@ -18,11 +18,15 @@ async function outsidePage(context: BrowserContext, pages: PagesFixture) {
   return outside;
 }
 
-function activeShellStatus(outside: Page, pages: PagesFixture, repair = false) {
-  return outside.evaluate(async ({ scope, type, repair }) => {
+function shellStatus(
+  page: Page,
+  pages: PagesFixture,
+  { repair = false, stage = 'active' }: { repair?: boolean; stage?: 'active' | 'waiting' } = {},
+) {
+  return page.evaluate(async ({ scope, type, repair, stage }) => {
     const reg = await navigator.serviceWorker.getRegistration(scope);
-    if (reg?.active?.state !== 'activated' || reg.waiting) return null;
-    const worker = reg.active;
+    const worker = stage === 'waiting' ? reg?.waiting : reg?.waiting ? null : reg?.active;
+    if (!worker || worker.state !== (stage === 'waiting' ? 'installed' : 'activated')) return null;
     return await new Promise<ShellStatus | null>((resolve) => {
       const channel = new MessageChannel();
       const timer = setTimeout(() => { channel.port1.close(); resolve(null); }, 3_000);
@@ -33,7 +37,7 @@ function activeShellStatus(outside: Page, pages: PagesFixture, repair = false) {
       };
       worker.postMessage({ type, repair }, [channel.port2]);
     });
-  }, { scope: pages.url, type: readShellStatus, repair });
+  }, { scope: pages.url, type: readShellStatus, repair, stage });
 }
 
 function shellCaches(page: Page, pages: PagesFixture) {
@@ -45,9 +49,11 @@ async function installWaiting(page: Page, pages: PagesFixture, release: PagesFix
   const before = await shellCaches(page, pages);
   pages.release = release;
   await checkUpdate(page).click();
-  await expect.poll(async () => page.evaluate(async () =>
-    (await navigator.serviceWorker.getRegistration())?.waiting?.state,
-  )).toBe('installed');
+  // During supersession the old waiting worker can still be installed.
+  await expect.poll(() => shellStatus(page, pages, { stage: 'waiting' })).toMatchObject({
+    targetBuild: release === 'pwa-branded' ? 'pwa-new' : release,
+    targetReady: true,
+  });
   await expect(applyUpdate(page)).toBeEnabled();
   const cache = (await shellCaches(page, pages)).find((name) => !before.includes(name));
   if (!cache) throw new Error(`No staged cache for ${release}`);
@@ -104,7 +110,7 @@ for (const loss of ['整套缓存', 'FSRS 分块']) {
     const outside = await outsidePage(context, pages);
     await context.setOffline(true);
     await page.close();
-    await expect.poll(() => activeShellStatus(outside, pages)).toMatchObject({
+    await expect.poll(() => shellStatus(outside, pages)).toMatchObject({
       build: 'pwa-old', ready: true, targetBuild: 'pwa-new', targetReady: false,
     });
 
@@ -121,7 +127,7 @@ for (const loss of ['整套缓存', 'FSRS 分块']) {
     if (browserName === 'chromium') expect(await stopAndReadManifest(fallback, pages)).toBe('WordFlow');
 
     await context.setOffline(false);
-    await expect.poll(() => activeShellStatus(outside, pages, true)).toMatchObject({
+    await expect.poll(() => shellStatus(outside, pages, { repair: true })).toMatchObject({
       build: 'pwa-new', ready: true, targetReady: true,
     });
     const current = await context.newPage();
@@ -155,7 +161,7 @@ test('审查复验：从未启用的 B 在 C 自然激活后回收，保留学�
     await cache.put('/other/index.html', new Response('other app'));
   }, foreign);
   await page.close();
-  await expect.poll(() => activeShellStatus(outside, pages)).toMatchObject({ build: 'pwa-latest', targetReady: true });
+  await expect.poll(() => shellStatus(outside, pages)).toMatchObject({ build: 'pwa-latest', targetReady: true });
   expect((await shellCaches(outside, pages)).sort()).toEqual([a, c].sort());
   expect(await outside.evaluate(async (name) =>
     (await caches.match('/other/index.html', { cacheName: name }))?.text(), foreign,
@@ -191,7 +197,7 @@ for (const tamper of [false, true]) {
     const outside = await outsidePage(context, pages);
     await context.setOffline(true);
     await page.close();
-    await expect.poll(() => activeShellStatus(outside, pages)).toMatchObject({
+    await expect.poll(() => shellStatus(outside, pages)).toMatchObject({
       targetBuild: 'pwa-new', build: tamper ? 'pwa-new' : legacyBuild, ready: !tamper, targetReady: false,
     });
     const reopened = await context.newPage();
