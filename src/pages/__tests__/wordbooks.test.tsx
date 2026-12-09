@@ -6,6 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../App';
 import { bookPath } from '../../components/format';
 import { db } from '../../db/instance';
+import {
+  listLearningWords,
+  type LearningWordListOptions,
+  type LearningWordListPage,
+} from '../../services/learning-word-list';
 import { getSettings } from '../../services/settings';
 import { importWordInput } from '../../services/word-import';
 import {
@@ -13,7 +18,6 @@ import {
   createWordbook,
   listWordbooks,
   listWordbookWords,
-  type WordbookWordPage,
 } from '../../services/wordbooks';
 import { renderApp, resetDb, seedDictionary } from './helpers';
 import { dictionaryInitController } from './mock-dictionary-init';
@@ -21,7 +25,7 @@ import { dictionaryInitController } from './mock-dictionary-init';
 const wordbookListInterceptor = vi.hoisted(() => ({
   override: null as
     | null
-    | ((id: string, options?: { offset?: number; limit?: number }) => Promise<WordbookWordPage> | null),
+    | ((id: string, options?: LearningWordListOptions) => Promise<LearningWordListPage> | null),
 }));
 
 vi.mock('../../services/dictionary-init', async () => {
@@ -29,16 +33,16 @@ vi.mock('../../services/dictionary-init', async () => {
   return mod.dictionaryInitMock;
 });
 
-vi.mock('../../services/wordbooks', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../services/wordbooks')>();
+vi.mock('../../services/learning-word-list', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../services/learning-word-list')>();
   return {
     ...actual,
-    listWordbookWords: (id: string, options?: { offset?: number; limit?: number }) => {
+    listLearningWords: (id: string, options?: LearningWordListOptions) => {
       const intercepted = wordbookListInterceptor.override?.(id, options) ?? null;
       if (intercepted) {
         return intercepted;
       }
-      return actual.listWordbookWords(id, options);
+      return actual.listLearningWords(id, options);
     },
   };
 });
@@ -271,10 +275,10 @@ describe('单词本管理、切换、成员批量操作、分页与搜索', () =
       entriesB.map((e) => `word:v1:${e.word}` as const),
     );
 
-    let resolvePage2A!: (page: WordbookWordPage) => void;
+    let resolvePage2A!: (page: LearningWordListPage) => void;
     wordbookListInterceptor.override = (id, options) => {
       if (id === bookA.id && options?.offset === 50) {
-        return new Promise<WordbookWordPage>((resolve) => {
+        return new Promise<LearningWordListPage>((resolve) => {
           resolvePage2A = resolve;
         });
       }
@@ -302,16 +306,15 @@ describe('单词本管理、切换、成员批量操作、分页与搜索', () =
         total: 55,
         items: [
           {
-            member: { wordbookId: bookA.id, wordId: 'word:v1:alpha51', position: 50 },
-            detail: {
-              wordId: 'word:v1:alpha51',
-              word: 'alpha51',
-              dictionary: null,
-              custom: null,
-              note: null,
-            },
-            recall: null,
-            spelling: null,
+            wordId: 'word:v1:alpha51',
+            word: 'alpha51',
+            position: 50,
+            translation: '',
+            recallStatus: 'unlearned',
+            spellingStatus: 'unpracticed',
+            firstLearnedAt: null,
+            nextReviewAt: null,
+            isDue: false,
           },
         ],
       });
@@ -339,9 +342,9 @@ describe('单词本管理、切换、成员批量操作、分页与搜索', () =
     const nextVersion = await seedDictionary(entries.map((entry, index) => ({
       ...entry, translation: `新释义 ${index + 1}`,
     })));
-    const refreshedPage = await listWordbookWords(book.id, { offset: 0, limit: 50 });
+    const refreshedPage = await listLearningWords(book.id, { offset: 0, limit: 50 });
     let release!: () => void;
-    const refresh = new Promise<WordbookWordPage>((resolve) => {
+    const refresh = new Promise<LearningWordListPage>((resolve) => {
       release = () => resolve(refreshedPage);
     });
     wordbookListInterceptor.override = (id, options) =>

@@ -136,4 +136,50 @@ describe('learning overview, summaries and word history', () => {
     });
     await expect(getWordLearningHistory(due, { spelling: { limit: 0 } })).rejects.toMatchObject({ code: 'invalid-input' });
   });
+
+  it('lists active selected and earlyReview checkpoints read-only, classifying cross-book sessions and excluding completed/deleted/emptied ones', async () => {
+    const { listResumableRecallSessions } = createHomeLearningService(database, clock);
+    const other = await books.createWordbook('Secondary');
+    await appendWordbookMembers(database, bookId, [fresh, due, future]);
+    await appendWordbookMembers(database, other.id, [foreign]);
+    await Promise.all([seedLearned(due, +at), seedLearned(future, +at + 60_000)]);
+
+    // Daily session should not appear in custom/early resumable list
+    await sessions.startRecallSession(bookId);
+
+    const selected = await sessions.startSelectedRecallSession(bookId, [fresh, due]);
+    at = new Date(+at + 1000);
+    const early = await sessions.startRecallSession(bookId, [future]);
+    await books.setActiveWordbook(other.id);
+    at = new Date(+at + 1000);
+    const otherSelected = await sessions.startSelectedRecallSession(other.id, [foreign]);
+    if (!selected || !early || !otherSelected) throw new Error('expected sessions');
+
+    // Active book is `other`, so `otherSelected` is ready and `bookId` sessions are book-changed
+    const listed = await listResumableRecallSessions();
+    expect(listed.map((item) => [item.sessionId, item.source, item.wordbookName, item.state])).toEqual([
+      [otherSelected.session.id, 'selected', 'Secondary', 'ready'],
+      [early.session.id, 'earlyReview', 'Main', 'book-changed'],
+      [selected.session.id, 'selected', 'Main', 'book-changed'],
+    ]);
+
+    // Complete otherSelected -> excluded
+    await score(otherSelected, 'Good');
+    expect((await listResumableRecallSessions()).map((item) => item.sessionId)).toEqual([
+      early.session.id,
+      selected.session.id,
+    ]);
+
+    // Advance past future's dueAt so earlyReview becomes invalid/emptied -> excluded read-only without mutating DB
+    const earlyBefore = await database.learningSessions.get(early.session.id);
+    at = new Date(+at + 120_000);
+    expect((await listResumableRecallSessions()).map((item) => item.sessionId)).toEqual([
+      selected.session.id,
+    ]);
+    expect(await database.learningSessions.get(early.session.id)).toEqual(earlyBefore);
+
+    // Delete Main book -> excluded
+    await books.deleteWordbook(bookId);
+    expect(await listResumableRecallSessions()).toEqual([]);
+  });
 });

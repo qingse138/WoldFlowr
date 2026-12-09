@@ -71,10 +71,44 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     // Must never use localStorage as a second settings store
     expect(setItemSpy).not.toHaveBeenCalled();
 
-    // Unimplemented phase 2-4 controls must not be shown
-    expect(screen.queryByText(/FSRS/)).toBeNull();
-    expect(screen.queryByText(/每日计划/)).toBeNull();
+    // Unimplemented phase 3-4 controls must not be shown
+    expect(screen.queryByText(/拼写/)).toBeNull();
+    expect(screen.queryByText(/统计/)).toBeNull();
     expect(screen.queryByText(/备份/)).toBeNull();
+  });
+
+  it('支持修改 FSRS 期望记忆保持率、学习日切换时间与跨词本到期复习开关，且不写入 localStorage', async () => {
+    const user = userEvent.setup();
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
+    renderApp('/settings');
+
+    const retentionSelect = (await screen.findByLabelText('FSRS 期望记忆保持率')) as HTMLSelectElement;
+    await vi.waitFor(() => expect(retentionSelect.disabled).toBe(false));
+    expect(retentionSelect.value).toBe('0.9');
+    expect(screen.getByText(/调整后对后续评分生效，不会立即重排已有卡片的到期时间/)).toBeTruthy();
+
+    await user.selectOptions(retentionSelect, '0.85');
+    await vi.waitFor(async () => {
+      expect((await getSettings()).desiredRetention).toBe(0.85);
+    });
+
+    const boundarySelect = screen.getByLabelText('学习日切换时间') as HTMLSelectElement;
+    expect(boundarySelect.value).toBe('240');
+    await user.selectOptions(boundarySelect, '300');
+    await vi.waitFor(async () => {
+      expect((await getSettings()).dayBoundaryMinutes).toBe(300);
+    });
+
+    const acrossSwitch = screen.getByRole('switch', { name: '复习所有单词本的到期单词' });
+    expect(acrossSwitch.getAttribute('aria-checked')).toBe('false');
+    await user.click(acrossSwitch);
+    await vi.waitFor(async () => {
+      expect((await getSettings()).reviewAcrossWordbooks).toBe(true);
+    });
+    expect(acrossSwitch.getAttribute('aria-checked')).toBe('true');
+
+    expect(setItemSpy).not.toHaveBeenCalled();
   });
 
   it('显示词典版本、ECDICT 授权信息，并支持点击检查更新', async () => {

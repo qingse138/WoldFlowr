@@ -24,16 +24,22 @@
 
 .phoneticRow {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
   font-size: var(--text-subhead);
   color: var(--text-2);
 }
 
 .phoneticLabel {
+  flex-shrink: 0;
   font-size: var(--text-caption);
   font-weight: 600;
   color: var(--text-3);
+}
+
+.phoneticText {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .tagsRow {
@@ -183,4 +189,157 @@
   gap: 10px;
   padding: var(--space-8) 0;
   color: var(--text-2);
+}
+
+.loadingInline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: var(--text-footnote);
+}
+
+.statusPair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.statusItem {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--surface-2);
+}
+
+.statusTags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.statusHint {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.metricsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.metricCell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.metricVal {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.fsrsDisclosure {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.fsrsToggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: flex-start;
+  min-height: var(--touch);
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--primary);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+.fsrsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.fsrsItem {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+}
+
+.historyBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--separator);
+}
+
+.historyList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.historyRow {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.historyMain {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.historyRating {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.historyTask {
+  font-size: var(--text-caption);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.historyMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--text-caption);
+  color: var(--text-2);
+}
+
+.historyMoreWrap {
+  display: flex;
+  justify-content: center;
+  padding-top: 4px;
 }

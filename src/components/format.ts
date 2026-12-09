@@ -1,9 +1,21 @@
+import { DailyRecallPlanError } from '../services/daily-recall-plan';
 import { DictionaryError, type WordDetails } from '../services/dictionary';
 import type { DictionaryImportError } from '../services/dictionary-init';
+import type { LearningWordFilter } from '../services/learning-word-list';
+import { RecallError } from '../services/recall-queue';
+import { RecallResetError } from '../services/recall-reset';
 import { SettingsError } from '../services/settings';
 import { WordImportError } from '../services/word-import';
 import { WordbookError } from '../services/wordbooks';
-import type { WordbookId, WordId } from '../types';
+import type {
+  FsrsCardState,
+  RecallRating,
+  RecallTask,
+  SpellingStatus,
+  Timestamp,
+  WordbookId,
+  WordId,
+} from '../types';
 
 const TAG_LABELS: Record<string, string> = {
   ky: '考研',
@@ -56,8 +68,123 @@ export function bookPath(id: WordbookId): string {
   return `/books/${encodeURIComponent(id)}`;
 }
 
+export function bookListPath(id: WordbookId, filter?: LearningWordFilter): string {
+  if (filter && filter !== 'all') {
+    return `/books/${encodeURIComponent(id)}?filter=${encodeURIComponent(filter)}`;
+  }
+  return bookPath(id);
+}
+
 export function bookImportPath(id: WordbookId): string {
   return `/books/${encodeURIComponent(id)}/import`;
+}
+
+export function studyPath(sessionId?: string): string {
+  return sessionId ? `/study/${encodeURIComponent(sessionId)}` : '/study';
+}
+
+export function studySummaryPath(sessionId: string): string {
+  return `/study/${encodeURIComponent(sessionId)}/summary`;
+}
+
+export function formatPercent(percent: number, learned: number): string {
+  if (learned <= 0 || percent <= 0) {
+    return '0%';
+  }
+  if (percent < 1) {
+    return `${percent.toFixed(1)}%`;
+  }
+  return `${Math.round(percent)}%`;
+}
+
+export function formatPreviewInterval(fsrs: FsrsCardState, referenceMs: Timestamp): string {
+  const baseMs = fsrs.lastReviewAt ?? referenceMs;
+  const deltaMs = Math.max(0, fsrs.dueAt - baseMs);
+  if (deltaMs < 60_000) {
+    return `${Math.max(1, Math.round(deltaMs / 1000))}秒`;
+  }
+  if (deltaMs < 3_600_000) {
+    return `${Math.round(deltaMs / 60_000)}分钟`;
+  }
+  if (deltaMs < 86_400_000) {
+    return `${Math.round(deltaMs / 3_600_000)}小时`;
+  }
+  if (deltaMs < 60 * 86_400_000) {
+    return `${Math.max(1, Math.round(deltaMs / 86_400_000))}天`;
+  }
+  if (deltaMs < 365 * 86_400_000) {
+    return `${(deltaMs / (30 * 86_400_000)).toFixed(1).replace(/\.0$/, '')}个月`;
+  }
+  return `${(deltaMs / (365 * 86_400_000)).toFixed(1).replace(/\.0$/, '')}年`;
+}
+
+export function formatDuration(ms: number): string {
+  const safeMs = Math.max(0, Math.floor(ms));
+  if (safeMs === 0) {
+    return '0秒';
+  }
+  const totalSeconds = Math.max(1, Math.round(safeMs / 1000));
+  if (totalSeconds < 60) {
+    return `${totalSeconds}秒`;
+  }
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}小时 ${minutes}分` : `${hours}小时`;
+  }
+  return seconds > 0 ? `${minutes}分 ${seconds}秒` : `${minutes}分`;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatDateTime(ts: Timestamp): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+export function formatShortDate(ts: Timestamp): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+export function recallRatingLabel(rating: RecallRating): string {
+  switch (rating) {
+    case 'Again':
+      return '不认识';
+    case 'Hard':
+      return '模糊';
+    case 'Good':
+      return '认识';
+    case 'Easy':
+      return '熟练';
+  }
+}
+
+export function recallTaskLabel(task: RecallTask): string {
+  switch (task) {
+    case 'new':
+      return '新词';
+    case 'review':
+      return '复习';
+    case 'earlyReview':
+      return '提前复习';
+  }
+}
+
+export function spellingStatusLabel(status: SpellingStatus): string {
+  switch (status) {
+    case 'unpracticed':
+      return '未拼写';
+    case 'incorrect':
+      return '拼写错误';
+    case 'correct':
+      return '拼写正确';
+    case 'mastered':
+      return '拼写熟练';
+  }
 }
 
 export function isWordId(value: string | undefined): value is WordId {
@@ -125,6 +252,39 @@ export function describeError(error: unknown): string {
 
   if (error instanceof SettingsError) {
     return '设置项无效，请检查后重试';
+  }
+
+  if (error instanceof RecallError) {
+    switch (error.code) {
+      case 'book-changed':
+        return '当前学习的单词本已切换，请刷新后重试';
+      case 'settings-changed':
+        return '学习设置已更新，正在同步最新排程';
+      case 'stale-operation':
+        return '当前卡片状态已更新，已为你刷新最新进度';
+      case 'session-not-found':
+        return '找不到该学习会话';
+      case 'invalid-input':
+        return '学习操作无效，请刷新后重试';
+    }
+  }
+
+  if (error instanceof DailyRecallPlanError) {
+    switch (error.code) {
+      case 'invalid-input':
+        return '请输入大于或等于 0 的整数目标';
+      case 'study-date-changed':
+        return '已进入新的学习日，今日计划已刷新，请重新确认修改';
+    }
+  }
+
+  if (error instanceof RecallResetError) {
+    switch (error.code) {
+      case 'confirmation-required':
+        return '请先核对影响范围并确认重置';
+      case 'preview-changed':
+        return '所选单词状态或待办刚刚发生变化，已刷新影响范围，请重新确认';
+    }
   }
 
   return '操作失败，请稍后重试';

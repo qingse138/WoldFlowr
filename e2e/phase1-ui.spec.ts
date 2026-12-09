@@ -246,11 +246,11 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   // 6. Home light screenshot with populated wordbook
   await page.goto('#/');
   await expect(page.getByLabel('切换当前单词本：考研核心')).toBeVisible();
-  await expect(page.getByText(/已学习 \d+ · 未学习 \d+/)).toBeVisible();
+  await expect(page.getByText(/已学习 \d+ \/ 总数 \d+/)).toBeVisible();
   await cleanShot(page, '390-home-light.png');
 
   // Wordbook detail + multi-select move + delete confirmation
-  await page.getByRole('button', { name: '查看单词' }).click();
+  await page.getByRole('button', { name: '词表', exact: true }).click();
   await expect(page.locator('main').getByText('abandon').first()).toBeVisible();
   await cleanShot(page, '390-wordbook-detail-light.png');
 
@@ -291,7 +291,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
 
   await page.goto('#/');
   await expect(page.getByLabel('切换当前单词本：考研核心')).toBeVisible();
-  await expect(page.getByText(/已学习 \d+ · 未学习 \d+/)).toBeVisible();
+  await expect(page.getByText(/已学习 \d+ \/ 总数 \d+/)).toBeVisible();
   await cleanShot(page, '390-home-dark.png');
 
   await page.goto('#/search');
@@ -334,7 +334,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
     // Home
     await page.goto('#/');
     await expect(page.getByLabel('切换当前单词本：考研核心')).toBeVisible();
-    await expect(page.getByText(/已学习 \d+ · 未学习 \d+/)).toBeVisible();
+    await expect(page.getByText(/已学习 \d+ \/ 总数 \d+/)).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: false, width: vp.width });
     if (vp.width !== 390) {
       await cleanShot(page, `${vp.width}-home-light.png`);
