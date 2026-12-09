@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -10,6 +10,7 @@ import {
   bookPath,
   describeError,
   formatCount,
+  formatDateTime,
   formatPercent,
   studyPath,
 } from '../components/format';
@@ -27,13 +28,26 @@ import {
 } from '../services/daily-recall-plan';
 import {
   getHomeLearningData,
+  listResumableRecallSessions,
   type HomeLearningData,
+  type ResumableRecallSession,
 } from '../services/home-learning';
 import { RecallError } from '../services/recall-queue';
 import { createWordbook } from '../services/wordbooks';
+import type { StudyDate, WordbookId } from '../types';
 import styles from './HomePage.module.css';
 
 type PlanField = 'newWordTarget' | 'reviewTarget';
+type HomeQuery = { wordbookId: WordbookId | null; blocked: boolean };
+type HomeSnapshot = {
+  query: HomeQuery;
+  data: HomeLearningData;
+  resumable: ResumableRecallSession[];
+  resumeError: string | null;
+};
+
+const HOME_REFRESH_INTERVAL_MS = 30_000;
+const PLAN_DAY_CHANGED_NOTICE = '已进入新的学习日，已刷新今日计划，请确认后再次保存。';
 
 async function loadHomeWithRetry(): Promise<HomeLearningData> {
   try {
@@ -49,12 +63,15 @@ async function loadHomeWithRetry(): Promise<HomeLearningData> {
 export function HomePage() {
   const navigate = useNavigate();
   const { settings } = useSettings();
-  const { books, active, loading, error: booksError, refresh, selectActive } = useWordbooks();
+  const { active: currentBook, loading, error: booksError, refresh, selectActive } = useWordbooks();
   const { showToast } = useToast();
 
-  const [homeData, setHomeData] = useState<HomeLearningData | null>(null);
-  const [homeError, setHomeError] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<HomeSnapshot | null>(null);
+  const [readError, setReadError] = useState<{ query: HomeQuery; message: string } | null>(null);
+  const [pendingQuery, setPendingQuery] = useState<HomeQuery | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [switchingBook, setSwitchingBook] = useState(false);
+  const switchingBookRef = useRef(false);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
@@ -62,14 +79,24 @@ export function HomePage() {
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
 
-  const [editingPlanField, setEditingPlanField] = useState<PlanField | null>(null);
+  const [planDraft, setPlanDraft] = useState<{ field: PlanField; studyDate: StudyDate } | null>(null);
   const [planInput, setPlanInput] = useState('');
   const [planError, setPlanError] = useState<string | null>(null);
   const [planNotice, setPlanNotice] = useState<string | null>(null);
   const [savingPlan, setSavingPlan] = useState(false);
   const savingPlanRef = useRef(false);
 
-  const loadSeqRef = useRef(0);
+  const activeId = currentBook?.id ?? null;
+  const retention = settings?.desiredRetention;
+  const dayBoundary = settings?.dayBoundaryMinutes;
+  const reviewAcross = settings?.reviewAcrossWordbooks;
+  const homeQuery = useMemo<HomeQuery>(
+    () => ({ wordbookId: activeId, blocked: loading || switchingBook }),
+    [activeId, loading, switchingBook, retention, dayBoundary, reviewAcross],
+  );
+  const queryRef = useRef(homeQuery);
+  queryRef.current = homeQuery;
+  const requestRef = useRef<{ query: HomeQuery; promise: Promise<HomeLearningData | null> } | null>(null);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -79,52 +106,83 @@ export function HomePage() {
     };
   }, []);
 
-  const fetchHomeData = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    try {
-      const data = await loadHomeWithRetry();
-      if (aliveRef.current && seq === loadSeqRef.current) {
-        setHomeData(data);
-        setHomeError(null);
-      }
-      return data;
-    } catch (err: unknown) {
-      if (aliveRef.current && seq === loadSeqRef.current) {
-        setHomeError(describeError(err));
-      }
-      return null;
-    }
-  }, []);
+  const fetchHomeData = useCallback(() => {
+    const query = queryRef.current;
+    if (!aliveRef.current || query.blocked || switchingBookRef.current) return Promise.resolve(null);
+    if (requestRef.current?.query === query) return requestRef.current.promise;
 
-  const activeId = active?.id ?? null;
-  const retention = settings?.desiredRetention;
-  const dayBoundary = settings?.dayBoundaryMinutes;
-  const reviewAcross = settings?.reviewAcrossWordbooks;
+    const ownsQuery = () => aliveRef.current && queryRef.current === query && !switchingBookRef.current;
+    setPendingQuery(query);
+    const promise = Promise.allSettled([loadHomeWithRetry(), listResumableRecallSessions()])
+      .then(async ([home, sessions]) => {
+        if (!ownsQuery()) return null;
+        if (home.status === 'rejected') {
+          setSnapshot(null);
+          setReadError({ query, message: describeError(home.reason) });
+          return null;
+        }
+        const data = home.value;
+        if ((data.wordbook?.id ?? null) !== query.wordbookId) {
+          setSnapshot(null);
+          await refresh();
+          return null;
+        }
+        setReadError(null);
+        setSnapshot({
+          query,
+          data,
+          resumable: sessions.status === 'fulfilled' ? sessions.value : [],
+          resumeError: sessions.status === 'rejected' ? describeError(sessions.reason) : null,
+        });
+        return data;
+      })
+      .finally(() => {
+        if (requestRef.current?.query === query) requestRef.current = null;
+        if (aliveRef.current) setPendingQuery((pending) => pending === query ? null : pending);
+      });
+    requestRef.current = { query, promise };
+    return promise;
+  }, [refresh]);
 
   useEffect(() => {
-    if (!activeId) {
-      loadSeqRef.current += 1;
-      setHomeData(null);
-      setHomeError(null);
-      return;
-    }
     void fetchHomeData();
-  }, [activeId, books, retention, dayBoundary, reviewAcross, fetchHomeData]);
+  }, [homeQuery, fetchHomeData]);
 
   useEffect(() => {
-    if (!activeId) {
-      return undefined;
-    }
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible' && !savingPlanRef.current) {
         void fetchHomeData();
       }
     };
-    document.addEventListener('visibilitychange', handleVisibility);
+    const timer = window.setInterval(refreshIfVisible, HOME_REFRESH_INTERVAL_MS);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    window.addEventListener('pageshow', refreshIfVisible);
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener('pageshow', refreshIfVisible);
     };
-  }, [activeId, fetchHomeData]);
+  }, [fetchHomeData]);
+
+  const currentSnapshot = snapshot?.query === homeQuery ? snapshot : null;
+  const homeData = currentSnapshot?.data ?? null;
+  const homeError = readError?.query === homeQuery ? readError.message : null;
+  const active = homeData?.wordbook ?? currentBook;
+  const homeReady = Boolean(homeData) && pendingQuery !== homeQuery && !homeQuery.blocked;
+  const canUseHomeData = () => homeReady && !switchingBookRef.current && requestRef.current?.query !== homeQuery;
+  const editingPlanField = planDraft?.field ?? null;
+
+  const handleSelectBook = async (bookId: WordbookId) => {
+    switchingBookRef.current = true;
+    setSwitchingBook(true);
+    try {
+      const selected = await selectActive(bookId);
+      if (aliveRef.current) showToast(`已切换为「${selected.name}」`);
+    } finally {
+      switchingBookRef.current = false;
+      if (aliveRef.current) setSwitchingBook(false);
+    }
+  };
 
   const handleCreateFirstBook = async (event: FormEvent) => {
     event.preventDefault();
@@ -159,8 +217,8 @@ export function HomePage() {
   };
 
   const openPlanEditor = (field: PlanField) => {
-    if (!homeData) return;
-    setEditingPlanField(field);
+    if (!homeData || !canUseHomeData()) return;
+    setPlanDraft({ field, studyDate: homeData.plan.studyDate });
     setPlanInput(String(homeData.plan.targets[field]));
     setPlanError(null);
     setPlanNotice(null);
@@ -168,14 +226,20 @@ export function HomePage() {
 
   const closePlanEditor = () => {
     if (savingPlan) return;
-    setEditingPlanField(null);
+    setPlanDraft(null);
     setPlanError(null);
     setPlanNotice(null);
   };
 
   const handleSavePlan = async (event: FormEvent) => {
     event.preventDefault();
-    if (!editingPlanField || !homeData || savingPlan || savingPlanRef.current) return;
+    if (!planDraft || !homeData || !canUseHomeData() || savingPlanRef.current) return;
+
+    if (planDraft.studyDate !== homeData.plan.studyDate) {
+      setPlanDraft({ ...planDraft, studyDate: homeData.plan.studyDate });
+      setPlanNotice(PLAN_DAY_CHANGED_NOTICE);
+      return;
+    }
 
     const trimmed = planInput.trim();
     if (!/^\d+$/.test(trimmed)) {
@@ -195,20 +259,21 @@ export function HomePage() {
 
     try {
       await updateDailyRecallPlan(
-        { [editingPlanField]: parsed },
-        homeData.plan.studyDate,
+        { [planDraft.field]: parsed },
+        planDraft.studyDate,
       );
       await fetchHomeData();
       if (!aliveRef.current) return;
-      const label = editingPlanField === 'newWordTarget' ? '今日新词目标' : '今日复习目标';
-      setEditingPlanField(null);
+      const label = planDraft.field === 'newWordTarget' ? '今日新词目标' : '今日复习目标';
+      setPlanDraft(null);
       showToast(`已将${label}更新为 ${formatCount(parsed)}`);
     } catch (err: unknown) {
       if (!aliveRef.current) return;
       if (err instanceof DailyRecallPlanError && err.code === 'study-date-changed') {
-        await fetchHomeData();
+        const refreshed = await fetchHomeData();
         if (aliveRef.current) {
-          setPlanNotice('已进入新的学习日，已刷新今日计划，请确认后再次保存。');
+          if (refreshed) setPlanDraft({ ...planDraft, studyDate: refreshed.plan.studyDate });
+          setPlanNotice(refreshed ? PLAN_DAY_CHANGED_NOTICE : '学习日已变化，请刷新今日计划后重试。');
         }
       } else {
         setPlanError(describeError(err));
@@ -266,7 +331,7 @@ export function HomePage() {
     statusBanner = '今日目标已满，仍有已学词到期可继续巩固';
   }
 
-  let ctaLabel = '暂无任务';
+  let ctaLabel = !homeData && !homeError ? '正在读取任务…' : '暂无任务';
   if (action === 'continue') {
     ctaLabel = '继续学习';
   } else if (action === 'start') {
@@ -274,6 +339,7 @@ export function HomePage() {
   }
 
   const handlePrimaryStudyAction = () => {
+    if (!canUseHomeData()) return;
     if (action === 'continue' && continuation) {
       void navigate(studyPath(continuation.sessionId));
     } else if (action === 'start') {
@@ -286,6 +352,7 @@ export function HomePage() {
     icon: IconName;
     title: string;
     subtitle: string;
+    requiresHome?: boolean;
     onClick: () => void;
   }> = active
     ? [
@@ -305,6 +372,7 @@ export function HomePage() {
         },
         {
           key: 'study',
+          requiresHome: true,
           icon: 'play',
           title: '背单词',
           subtitle:
@@ -314,6 +382,7 @@ export function HomePage() {
                 ? `可学 ${formatCount(available.new + available.review)} 词`
                 : '查看当前任务',
           onClick: () => {
+            if (!canUseHomeData()) return;
             if (action === 'continue' && continuation) {
               void navigate(studyPath(continuation.sessionId));
             } else {
@@ -323,6 +392,7 @@ export function HomePage() {
         },
         {
           key: 'learned',
+          requiresHome: true,
           icon: 'check',
           title: '已学习单词',
           subtitle: progress ? `${formatCount(progress.learned)} 词` : '查看已学',
@@ -330,6 +400,7 @@ export function HomePage() {
         },
         {
           key: 'unlearned',
+          requiresHome: true,
           icon: 'layers',
           title: '未学习单词',
           subtitle: progress ? `${formatCount(progress.unlearned)} 词` : '查看未学',
@@ -349,6 +420,9 @@ export function HomePage() {
     editingPlanField === 'newWordTarget'
       ? (plan?.completed.new ?? 0)
       : (plan?.completed.review ?? 0);
+  const displayedPlanNotice = planDraft && plan && planDraft.studyDate !== plan.studyDate
+    ? `编辑时的学习日为 ${planDraft.studyDate}。已进入新的学习日，请确认是否将草稿用于新一天。`
+    : planNotice;
 
   return (
     <div className={styles.page}>
@@ -359,6 +433,7 @@ export function HomePage() {
             <button
               type="button"
               className={styles.bookSwitcher}
+              disabled={switchingBook}
               aria-label={`切换当前单词本：${active.name}`}
               onClick={() => setPickerOpen(true)}
             >
@@ -398,7 +473,10 @@ export function HomePage() {
             <button
               type="button"
               className={styles.wordListBtn}
-              onClick={() => void navigate(bookPath(active.id))}
+              disabled={!homeReady}
+              onClick={() => {
+                if (canUseHomeData()) void navigate(bookPath(active.id));
+              }}
             >
               <span>词表</span>
               <Icon name="chevronRight" size={16} />
@@ -434,7 +512,19 @@ export function HomePage() {
               />
             </div>
 
-            {homeError && <p className={styles.heroError}>{homeError}</p>}
+            {homeError && (
+              <>
+                <p className={styles.heroError} role="alert">{homeError}</p>
+                <button
+                  type="button"
+                  className={styles.wordListBtn}
+                  disabled={pendingQuery === homeQuery}
+                  onClick={() => void fetchHomeData()}
+                >
+                  重新读取
+                </button>
+              </>
+            )}
           </div>
 
           <div className={styles.planGrid}>
@@ -442,7 +532,7 @@ export function HomePage() {
               type="button"
               className={styles.planTile}
               aria-label="修改今日新词计划"
-              disabled={!homeData}
+              disabled={!homeReady}
               onClick={() => openPlanEditor('newWordTarget')}
             >
               <span className={styles.planLabelRow}>
@@ -461,7 +551,7 @@ export function HomePage() {
               type="button"
               className={styles.planTile}
               aria-label="修改今日复习计划"
-              disabled={!homeData}
+              disabled={!homeReady}
               onClick={() => openPlanEditor('reviewTarget')}
             >
               <span className={styles.planLabelRow}>
@@ -489,11 +579,51 @@ export function HomePage() {
             ]
               .filter(Boolean)
               .join(' ')}
-            disabled={!homeData || action === 'none'}
+            disabled={!homeReady || action === 'none'}
             onClick={handlePrimaryStudyAction}
           >
             {ctaLabel}
           </button>
+        </Card>
+      )}
+
+      {currentSnapshot && (currentSnapshot.resumable.length > 0 || currentSnapshot.resumeError) && (
+        <Card className={styles.resumeCard}>
+          <section aria-labelledby="custom-recall-resume">
+            <h2 id="custom-recall-resume" className={styles.resumeTitle}>未完成的自选学习</h2>
+            {currentSnapshot.resumeError && (
+              <InlineMessage tone="error">
+                读取自选学习断点失败。{currentSnapshot.resumeError}
+              </InlineMessage>
+            )}
+            <ul className={styles.resumeList}>
+              {currentSnapshot.resumable.map((saved) => {
+                const label = saved.source === 'selected' ? '指定词学习' : '提前复习';
+                const pending = saved.pending.new + saved.pending.review + saved.pending.earlyReview;
+                return (
+                  <li key={saved.sessionId} className={styles.resumeRow}>
+                    <div className={styles.resumeCopy}>
+                      <strong>{label} · {saved.wordbookName}</strong>
+                      <span>
+                        {formatCount(pending)} 词待继续 · {formatDateTime(saved.updatedAt)}
+                        {saved.wordbookId !== active?.id ? ' · 需切回原单词本' : ''}
+                      </span>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      aria-label={`继续${label} · ${saved.wordbookName}`}
+                      disabled={!homeReady}
+                      onClick={() => {
+                        if (canUseHomeData()) void navigate(studyPath(saved.sessionId));
+                      }}
+                    >
+                      继续
+                    </Button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
         </Card>
       )}
 
@@ -506,7 +636,10 @@ export function HomePage() {
           <Button
             variant="secondary"
             compact
-            onClick={() => void navigate(bookImportPath(active.id))}
+            disabled={!homeReady}
+            onClick={() => {
+              if (canUseHomeData()) void navigate(bookImportPath(active.id));
+            }}
           >
             导入单词
           </Button>
@@ -520,7 +653,10 @@ export function HomePage() {
               key={entry.key}
               type="button"
               className={styles.quickCard}
-              onClick={entry.onClick}
+              disabled={entry.requiresHome && !homeReady}
+              onClick={() => {
+                if (!entry.requiresHome || canUseHomeData()) entry.onClick();
+              }}
             >
               <span className={styles.quickIconWrap}>
                 <Icon name={entry.icon} size={20} />
@@ -551,10 +687,7 @@ export function HomePage() {
         open={pickerOpen}
         title="切换当前单词本"
         selectedId={active?.id}
-        onSelect={async (book) => {
-          await selectActive(book.id);
-          showToast(`已切换为「${book.name}」`);
-        }}
+        onSelect={(book) => handleSelectBook(book.id)}
         onClose={() => setPickerOpen(false)}
         footerAction={
           <Button
@@ -611,7 +744,7 @@ export function HomePage() {
           className={styles.createForm}
           onSubmit={(event) => void handleSavePlan(event)}
         >
-          {planNotice && <InlineMessage tone="warning">{planNotice}</InlineMessage>}
+          {displayedPlanNotice && <InlineMessage tone="warning">{displayedPlanNotice}</InlineMessage>}
           {homeData && (
             <p className={styles.planMeta}>
               当前学习日：{homeData.plan.studyDate} · 今日已完成 {formatCount(editingCompleted)} 词
@@ -633,7 +766,7 @@ export function HomePage() {
             autoFocus
             disabled={savingPlan}
           />
-          <Button type="submit" fullWidth busy={savingPlan} disabled={!planInput.trim()}>
+          <Button type="submit" fullWidth busy={savingPlan} disabled={!planInput.trim() || !homeReady}>
             保存计划
           </Button>
         </form>

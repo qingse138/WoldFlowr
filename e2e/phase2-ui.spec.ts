@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { buildRealDictFixture, installFixtureDictRoutes } from './dict-fixture';
 import { phase2ScreenshotPath } from './screenshots';
+import type { RecallReview } from '../src/types';
 
 async function assertMobileInvariants(page: Page, options: { isSecondary: boolean; width: number }) {
   const metrics = await page.evaluate(({ isSecondary, width }) => {
@@ -61,6 +62,69 @@ async function assertMobileInvariants(page: Page, options: { isSecondary: boolea
     `No fixed bottom elements on secondary page at ${options.width}px`,
   ).toEqual([]);
 }
+
+test('首页从原指定词断点继续，评分流水绑定实际展示的单词和会话', async ({ page }) => {
+  await installFixtureDictRoutes(page, buildRealDictFixture());
+  await page.goto('');
+  await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
+
+  await page.getByRole('button', { name: '新建单词本' }).click();
+  await page.getByLabel('单词本名称').fill('指定学习验证');
+  await page.getByRole('button', { name: '创建单词本' }).click();
+  await page.getByRole('button', { name: '导入单词' }).click();
+  await page.getByRole('radio', { name: '批量粘贴' }).click();
+  await page.getByLabel('粘贴单词列表').fill('abandon, ability');
+  await page.getByRole('button', { name: '开始导入' }).click();
+  await expect(page.getByText('其中 2 个匹配词典')).toBeVisible();
+
+  await page.goto('#/');
+  await page.getByRole('button', { name: '词表', exact: true }).click();
+  await page.getByRole('button', { name: '选择', exact: true }).click();
+  await page.getByRole('checkbox', { name: /abandon/ }).check();
+  await page.getByRole('checkbox', { name: /ability/ }).check();
+  await page.getByRole('button', { name: '学习所选' }).click();
+  await expect(page.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
+  const studyUrl = page.url();
+  const sessionId = decodeURIComponent(new URL(studyUrl).hash.split('/').at(-1)!);
+  await page.getByRole('button', { name: '显示释义' }).click();
+  await page.getByRole('button', { name: /^熟练/ }).click();
+  await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
+  await expect(page.getByRole('region', { name: '词条释义' })).toHaveCount(0);
+
+  await page.getByRole('button', { name: '返回首页' }).click();
+  await page.reload();
+  await page.getByRole('button', { name: '继续指定词学习 · 指定学习验证' }).click();
+  await expect(page).toHaveURL(studyUrl);
+  await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '显示释义' }).click();
+  await page.getByRole('button', { name: /^熟练/ }).click();
+  await expect(page.getByRole('heading', { name: '本轮学习完成' })).toBeVisible();
+
+  const reviews = await page.evaluate(() => new Promise<RecallReview[]>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const transaction = db.transaction('recallReviews', 'readonly');
+      const records = transaction.objectStore('recallReviews').getAll();
+      transaction.oncomplete = () => {
+        db.close();
+        resolve(records.result);
+      };
+      transaction.onabort = () => {
+        db.close();
+        reject(transaction.error);
+      };
+    };
+  }));
+  expect(reviews.map(({ wordId, sessionId: id, rating }) => [wordId, id, rating])).toEqual(
+    expect.arrayContaining([
+      ['word:v1:abandon', sessionId, 'Easy'],
+      ['word:v1:ability', sessionId, 'Easy'],
+    ]),
+  );
+  expect(reviews).toHaveLength(2);
+});
 
 test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继续、断点恢复、零额度巩固、词表重置、详情历史与设置', async ({ page }, testInfo) => {
   const cleanShot = async (filename: string, options?: { fullPage?: boolean }) => {

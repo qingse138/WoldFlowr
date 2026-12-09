@@ -1,9 +1,10 @@
+import { Dexie } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
 import { createFsrsAdapter } from '../lib/fsrs';
-import { hasLearnedRecall, isRecallDue, recallDayProgress, recallStatus } from '../lib/recall-policy';
-import type { RecallTask, Wordbook } from '../types';
+import { hasLearnedRecall, isRecallDue, recallDayProgress, recallSource, recallStatus } from '../lib/recall-policy';
+import type { RecallTask, Wordbook, WordbookId } from '../types';
 import { readRecallDay, type DailyRecallPlan } from './daily-recall-plan';
 import { findActiveDailyRecall, inspectRecallCheckpoint, recallSessionTables } from './recall-checkpoint';
 import { RecallError, selectRecallQueue } from './recall-queue';
@@ -21,6 +22,16 @@ export interface HomeLearningData {
     pending: Record<RecallTask, number>;
   } | null;
   action: 'start' | 'continue' | 'none';
+}
+
+export interface ResumableRecallSession {
+  sessionId: string;
+  source: 'selected' | 'earlyReview';
+  wordbookId: WordbookId;
+  wordbookName: string;
+  state: 'ready' | 'awaiting-continuation' | 'book-changed';
+  pending: Record<RecallTask, number>;
+  updatedAt: number;
 }
 
 export function createHomeLearningService(database: WordFlowDatabase, clock = now) {
@@ -61,7 +72,67 @@ export function createHomeLearningService(database: WordFlowDatabase, clock = no
     });
   }
 
-  return { getHomeLearningData };
+  /** Read-only query of active selected/earlyReview recall checkpoints that still have valid pending work. */
+  async function listResumableRecallSessions(): Promise<ResumableRecallSession[]> {
+    return database.transaction('r', recallSessionTables(database), async () => {
+      const settings = await readAppSettings(database);
+      const at = clock();
+      const prefix = ['recall', 'wordbook', 'active'];
+      const rows = await database.learningSessions
+        .where('[mode+scope+status+updatedAt]')
+        .between([...prefix, Dexie.minKey], [...prefix, Dexie.maxKey])
+        .reverse()
+        .toArray();
+
+      const bookCache = new Map<WordbookId, Wordbook | undefined>();
+      const results: ResumableRecallSession[] = [];
+
+      for (const row of rows) {
+        if (row.mode !== 'recall') continue;
+        const source = recallSource(row.id, row.queue[0]?.task);
+        if (source !== 'selected' && source !== 'earlyReview') continue;
+
+        let book = bookCache.get(row.wordbookId);
+        if (!bookCache.has(row.wordbookId)) {
+          book = await database.wordbooks.get(row.wordbookId);
+          bookCache.set(row.wordbookId, book);
+        }
+        if (!book) continue;
+
+        // Inspect against the session's owning book so emptied/expired checkpoints are excluded even when inactive
+        const checked = await inspectRecallCheckpoint(
+          database,
+          row,
+          { ...settings, activeWordbookId: row.wordbookId },
+          at,
+        );
+        if (checked.state !== 'ready' && checked.state !== 'awaiting-continuation') continue;
+
+        const state: ResumableRecallSession['state'] =
+          settings.activeWordbookId === row.wordbookId ? checked.state : 'book-changed';
+
+        results.push({
+          sessionId: row.id,
+          source,
+          wordbookId: row.wordbookId,
+          wordbookName: book.name,
+          state,
+          pending: recallDayProgress(checked.session.queue.slice(checked.session.position)).completed,
+          updatedAt: row.updatedAt,
+        });
+      }
+
+      results.sort((a, b) => {
+        const aCurrent = a.state === 'book-changed' ? 1 : 0;
+        const bCurrent = b.state === 'book-changed' ? 1 : 0;
+        if (aCurrent !== bCurrent) return aCurrent - bCurrent;
+        return b.updatedAt - a.updatedAt;
+      });
+      return results;
+    });
+  }
+
+  return { getHomeLearningData, listResumableRecallSessions };
 }
 
-export const { getHomeLearningData } = createHomeLearningService(db);
+export const { getHomeLearningData, listResumableRecallSessions } = createHomeLearningService(db);

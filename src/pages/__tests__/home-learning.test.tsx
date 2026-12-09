@@ -1,14 +1,17 @@
 // @vitest-environment jsdom
-import { cleanup, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { updateDailyRecallPlan } from '../../services/daily-recall-plan';
+import { getDailyRecallPlan, updateDailyRecallPlan } from '../../services/daily-recall-plan';
+import type { HomeLearningData } from '../../services/home-learning';
 import {
   getRecallSession,
   rateRecall,
   startRecallSession,
+  startSelectedRecallSession,
 } from '../../services/recall-sessions';
-import { addWordbookWords, createWordbook } from '../../services/wordbooks';
+import { getWordLearningHistory } from '../../services/word-learning-history';
+import { addWordbookWords, createWordbook, setActiveWordbook } from '../../services/wordbooks';
 import { renderApp, resetDb, seedDictionary } from './helpers';
 import { dictionaryInitController } from './mock-dictionary-init';
 
@@ -17,11 +20,39 @@ vi.mock('../../services/dictionary-init', async () => {
   return mod.dictionaryInitMock;
 });
 
+const homeReads = vi.hoisted(() => ({
+  count: 0,
+  afterRead: null as ((data: HomeLearningData) => void | Promise<void>) | null,
+}));
+
+vi.mock('../../services/home-learning', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../services/home-learning')>();
+  return {
+    ...actual,
+    getHomeLearningData: async () => {
+      homeReads.count += 1;
+      const data = await actual.getHomeLearningData();
+      await homeReads.afterRead?.(data);
+      return data;
+    },
+  };
+});
+
+function setVisibility(value: DocumentVisibilityState) {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+  document.dispatchEvent(new Event('visibilitychange'));
+}
+
+const isDisabled = (button: HTMLElement) => (button as HTMLButtonElement).disabled;
+
 describe('首页正式学习卡片、每日计划与零额度到期巩固', () => {
   beforeEach(async () => {
     await resetDb();
     dictionaryInitController.reset();
     vi.useRealTimers();
+    setVisibility('visible');
+    homeReads.count = 0;
+    homeReads.afterRead = null;
   });
 
   afterEach(() => {
@@ -188,5 +219,136 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect(screen.getByText(/今日目标已满，仍有已学词到期可继续巩固/)).toBeTruthy();
     const startBtn = screen.getByRole('button', { name: '开始学习' }) as HTMLButtonElement;
     expect(startBtn.disabled).toBe(false);
+  });
+
+  it('前台每 30 秒刷新到期任务，后台不轮询，回到前台立即切换学习日并保留草稿确认', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(new Date(2026, 11, 8, 3, 40));
+    await seedDictionary([{ word: 'abandon' }]);
+    const book = await createWordbook('巩固与跨日');
+    await addWordbookWords(book.id, ['word:v1:abandon']);
+    await updateDailyRecallPlan({ newWordTarget: 1, reviewTarget: 0 });
+    const session = await startRecallSession(book.id);
+    if (session?.state !== 'ready') throw new Error('expected ready session');
+    await rateRecall({ sessionId: session.session.id, operationId: session.current.operationId, rating: 'Good' });
+
+    renderApp('/');
+    const noTasks = await screen.findByRole('button', { name: '暂无任务' });
+    expect(isDisabled(noTasks)).toBe(true);
+    expect(screen.getByText('1 / 1')).toBeTruthy();
+
+    vi.setSystemTime(new Date(2026, 11, 8, 3, 55));
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(await screen.findByText('到期巩固 1')).toBeTruthy();
+    expect(isDisabled(screen.getByRole('button', { name: '开始学习' }))).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: '修改今日新词计划' }));
+    const dialog = within(screen.getByRole('dialog', { name: '修改今日新词目标' }));
+    const input = dialog.getByLabelText('今日新词目标');
+    fireEvent.change(input, { target: { value: '7' } });
+    act(() => setVisibility('hidden'));
+    const readsBeforeHidden = homeReads.count;
+    vi.setSystemTime(new Date(2026, 11, 8, 4, 1));
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(homeReads.count).toBe(readsBeforeHidden);
+    act(() => setVisibility('visible'));
+    await dialog.findByText(/当前学习日：2026-12-08/);
+    expect(dialog.getByText(/编辑时的学习日为 2026-12-07/)).toBeTruthy();
+    expect((input as HTMLInputElement).value).toBe('7');
+    fireEvent.click(dialog.getByRole('button', { name: '保存计划' }));
+    expect((await getDailyRecallPlan()).targets.newWordTarget).toBe(20);
+    expect(dialog.getByText(/请确认后再次保存/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: '保存计划' }));
+    await screen.findByText('0 / 7');
+    expect((await getDailyRecallPlan()).targets.newWordTarget).toBe(7);
+  });
+
+  it('切本期间停用旧快照，合并同一查询并丢弃迟到的旧本结果，也同步其他标签页切本', async () => {
+    await seedDictionary([{ word: 'apple' }]);
+    const a = await createWordbook('词本 A');
+    const b = await createWordbook('词本 B');
+    await addWordbookWords(a.id, ['word:v1:apple']);
+    const session = await startRecallSession(a.id);
+    if (session?.state !== 'ready') throw new Error('expected ready session');
+
+    renderApp('/');
+    expect(await screen.findByRole('button', { name: '继续学习' })).toBeTruthy();
+
+    let returnA!: () => void;
+    let returnB!: () => void;
+    const oldRead = new Promise<void>((resolve) => { returnA = resolve; });
+    const newRead = new Promise<void>((resolve) => { returnB = resolve; });
+    const lateBooks: Array<string | undefined> = [];
+    homeReads.afterRead = (data) => {
+      const id = data.wordbook?.id;
+      lateBooks.push(id);
+      return id === a.id ? oldRead : newRead;
+    };
+    act(() => {
+      setVisibility('visible');
+      window.dispatchEvent(new Event('pageshow'));
+      setVisibility('visible');
+    });
+    await waitFor(() => expect(lateBooks).toEqual([a.id]));
+    expect(isDisabled(screen.getByRole('button', { name: '继续学习' }))).toBe(true);
+
+    fireEvent.click(screen.getByLabelText('切换当前单词本：词本 A'));
+    fireEvent.click(await screen.findByRole('option', { name: '词本 B' }));
+    await screen.findByLabelText('切换当前单词本：词本 B');
+    await waitFor(() => expect(lateBooks).toEqual([a.id, b.id]));
+    expect(screen.queryByText('已学习 0 / 总数 1')).toBeNull();
+    expect(isDisabled(screen.getByRole('button', { name: '词表' }))).toBe(true);
+    expect(screen.queryByRole('button', { name: '继续学习' })).toBeNull();
+
+    await act(async () => { returnA(); });
+    expect(screen.queryByText('已学习 0 / 总数 1')).toBeNull();
+    await act(async () => { returnB(); });
+    expect(await screen.findByText('已学习 0 / 总数 0')).toBeTruthy();
+
+    homeReads.afterRead = null;
+    await setActiveWordbook(a.id);
+    act(() => setVisibility('visible'));
+    expect(await screen.findByLabelText('切换当前单词本：词本 A')).toBeTruthy();
+    expect(await screen.findByText('已学习 0 / 总数 1')).toBeTruthy();
+    expect(isDisabled(screen.getByRole('button', { name: '继续学习' }))).toBe(false);
+  });
+
+  it.each(['指定词学习', '提前复习'])('首页继续%s时使用原会话 ID 并可给原断点的下一词评分', async (source) => {
+    const version = await seedDictionary([{ word: 'apple' }, { word: 'banana' }]);
+    dictionaryInitController.reset({ availability: { status: 'available', activeVersion: version } });
+    const book = await createWordbook('自选学习原词本');
+    const words = ['word:v1:apple', 'word:v1:banana'] as const;
+    await addWordbookWords(book.id, words);
+    if (source === '提前复习') {
+      const seed = await startSelectedRecallSession(book.id, words);
+      if (seed?.state !== 'ready') throw new Error('expected ready session');
+      await rateRecall({ sessionId: seed.session.id, operationId: seed.current.operationId, rating: 'Easy' });
+      const next = await getRecallSession(seed.session.id);
+      if (next.state !== 'ready') throw new Error('expected second word');
+      await rateRecall({ sessionId: seed.session.id, operationId: next.current.operationId, rating: 'Easy' });
+    }
+    const session = source === '指定词学习'
+      ? await startSelectedRecallSession(book.id, words)
+      : await startRecallSession(book.id, words);
+    if (session?.state !== 'ready') throw new Error('expected ready session');
+    await rateRecall({ sessionId: session.session.id, operationId: session.current.operationId, rating: 'Easy' });
+    if (source === '提前复习') {
+      const other = await createWordbook('当前词本');
+      await setActiveWordbook(other.id);
+    }
+
+    renderApp('/');
+    const resume = await screen.findByRole('button', { name: `继续${source} · 自选学习原词本` });
+    fireEvent.click(resume);
+    if (source === '提前复习') {
+      fireEvent.click(await screen.findByRole('button', { name: '切回原单词本并继续' }));
+    }
+    expect(await screen.findByRole('heading', { name: 'banana' })).toBeTruthy();
+    expect(screen.getByText('已答 1 / 2')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '显示释义' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^熟练/ }));
+    await screen.findByRole('heading', { name: '本轮学习完成' });
+    const history = await getWordLearningHistory(words[1]);
+    expect(history.recall.items.some((item) => item.sessionId === session.session.id)).toBe(true);
   });
 });
