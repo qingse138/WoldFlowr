@@ -33,7 +33,8 @@ import {
   type ResumableRecallSession,
 } from '../services/home-learning';
 import { RecallError } from '../services/recall-queue';
-import { createWordbook } from '../services/wordbooks';
+import { getRecallSession, startRecallSession } from '../services/recall-sessions';
+import { createWordbook, WordbookError } from '../services/wordbooks';
 import type { StudyDate, WordbookId } from '../types';
 import styles from './HomePage.module.css';
 
@@ -45,16 +46,21 @@ type HomeSnapshot = {
   resumable: ResumableRecallSession[];
   resumeError: string | null;
 };
+type HomeRequest = {
+  query: HomeQuery;
+  readAgain: boolean;
+  promise: Promise<HomeLearningData | null>;
+};
 
 const HOME_REFRESH_INTERVAL_MS = 30_000;
 const PLAN_DAY_CHANGED_NOTICE = '已进入新的学习日，已刷新今日计划，请确认后再次保存。';
 
-async function loadHomeWithRetry(): Promise<HomeLearningData> {
+async function withSettingsRetry<T>(operation: () => Promise<T>): Promise<T> {
   try {
-    return await getHomeLearningData();
+    return await operation();
   } catch (err: unknown) {
     if (err instanceof RecallError && err.code === 'settings-changed') {
-      return getHomeLearningData();
+      return operation();
     }
     throw err;
   }
@@ -72,6 +78,8 @@ export function HomePage() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [switchingBook, setSwitchingBook] = useState(false);
   const switchingBookRef = useRef(false);
+  const [startingStudy, setStartingStudy] = useState(false);
+  const startingStudyRef = useRef(false);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
@@ -96,7 +104,7 @@ export function HomePage() {
   );
   const queryRef = useRef(homeQuery);
   queryRef.current = homeQuery;
-  const requestRef = useRef<{ query: HomeQuery; promise: Promise<HomeLearningData | null> } | null>(null);
+  const requestRef = useRef<HomeRequest | null>(null);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -106,42 +114,70 @@ export function HomePage() {
     };
   }, []);
 
-  const fetchHomeData = useCallback(() => {
+  const fetchHomeData = useCallback((mode: 'refresh' | 'invalidate' = 'refresh') => {
     const query = queryRef.current;
     if (!aliveRef.current || query.blocked || switchingBookRef.current) return Promise.resolve(null);
-    if (requestRef.current?.query === query) return requestRef.current.promise;
+    if (mode === 'invalidate') {
+      setSnapshot(null);
+      setReadError(null);
+    }
+    const pending = requestRef.current;
+    if (pending?.query === query) {
+      if (mode === 'invalidate') pending.readAgain = true;
+      return pending.promise;
+    }
 
-    const ownsQuery = () => aliveRef.current && queryRef.current === query && !switchingBookRef.current;
+    const ownsQuery = (): boolean =>
+      aliveRef.current && requestRef.current === request &&
+      queryRef.current === query && !switchingBookRef.current;
     setPendingQuery(query);
-    const promise = Promise.allSettled([loadHomeWithRetry(), listResumableRecallSessions()])
-      .then(async ([home, sessions]) => {
-        if (!ownsQuery()) return null;
-        if (home.status === 'rejected') {
-          setSnapshot(null);
-          setReadError({ query, message: describeError(home.reason) });
+    const request: HomeRequest = {
+      query,
+      readAgain: false,
+      promise: Promise.resolve().then(async () => {
+        try {
+          while (ownsQuery()) {
+            request.readAgain = false;
+            const [home, sessions] = await Promise.allSettled([
+              withSettingsRetry(getHomeLearningData),
+              listResumableRecallSessions(),
+            ]);
+            if (!ownsQuery()) return null;
+            // Coalesce foreground invalidations into one fresh read after this one finishes.
+            if (request.readAgain) continue;
+
+            if (home.status === 'rejected') {
+              setSnapshot(null);
+              setReadError({ query, message: describeError(home.reason) });
+              return null;
+            }
+            const data = home.value;
+            if ((data.wordbook?.id ?? null) !== query.wordbookId) {
+              setSnapshot(null);
+              await refresh();
+              if (request.readAgain) continue;
+              return null;
+            }
+            setReadError(null);
+            setSnapshot({
+              query,
+              data,
+              resumable: sessions.status === 'fulfilled' ? sessions.value : [],
+              resumeError: sessions.status === 'rejected' ? describeError(sessions.reason) : null,
+            });
+            return data;
+          }
           return null;
+        } finally {
+          if (requestRef.current === request) {
+            requestRef.current = null;
+            if (aliveRef.current) setPendingQuery((previous) => previous === query ? null : previous);
+          }
         }
-        const data = home.value;
-        if ((data.wordbook?.id ?? null) !== query.wordbookId) {
-          setSnapshot(null);
-          await refresh();
-          return null;
-        }
-        setReadError(null);
-        setSnapshot({
-          query,
-          data,
-          resumable: sessions.status === 'fulfilled' ? sessions.value : [],
-          resumeError: sessions.status === 'rejected' ? describeError(sessions.reason) : null,
-        });
-        return data;
-      })
-      .finally(() => {
-        if (requestRef.current?.query === query) requestRef.current = null;
-        if (aliveRef.current) setPendingQuery((pending) => pending === query ? null : pending);
-      });
-    requestRef.current = { query, promise };
-    return promise;
+      }),
+    };
+    requestRef.current = request;
+    return request.promise;
   }, [refresh]);
 
   useEffect(() => {
@@ -149,18 +185,23 @@ export function HomePage() {
   }, [homeQuery, fetchHomeData]);
 
   useEffect(() => {
-    const refreshIfVisible = () => {
+    const pollIfVisible = () => {
       if (document.visibilityState === 'visible' && !savingPlanRef.current) {
         void fetchHomeData();
       }
     };
-    const timer = window.setInterval(refreshIfVisible, HOME_REFRESH_INTERVAL_MS);
-    document.addEventListener('visibilitychange', refreshIfVisible);
-    window.addEventListener('pageshow', refreshIfVisible);
+    const refreshOnReturn = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchHomeData('invalidate');
+      }
+    };
+    const timer = window.setInterval(pollIfVisible, HOME_REFRESH_INTERVAL_MS);
+    document.addEventListener('visibilitychange', refreshOnReturn);
+    window.addEventListener('pageshow', refreshOnReturn);
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', refreshIfVisible);
-      window.removeEventListener('pageshow', refreshIfVisible);
+      document.removeEventListener('visibilitychange', refreshOnReturn);
+      window.removeEventListener('pageshow', refreshOnReturn);
     };
   }, [fetchHomeData]);
 
@@ -262,7 +303,7 @@ export function HomePage() {
         { [planDraft.field]: parsed },
         planDraft.studyDate,
       );
-      await fetchHomeData();
+      await fetchHomeData('invalidate');
       if (!aliveRef.current) return;
       const label = planDraft.field === 'newWordTarget' ? '今日新词目标' : '今日复习目标';
       setPlanDraft(null);
@@ -270,7 +311,7 @@ export function HomePage() {
     } catch (err: unknown) {
       if (!aliveRef.current) return;
       if (err instanceof DailyRecallPlanError && err.code === 'study-date-changed') {
-        const refreshed = await fetchHomeData();
+        const refreshed = await fetchHomeData('invalidate');
         if (aliveRef.current) {
           if (refreshed) setPlanDraft({ ...planDraft, studyDate: refreshed.plan.studyDate });
           setPlanNotice(refreshed ? PLAN_DAY_CHANGED_NOTICE : '学习日已变化，请刷新今日计划后重试。');
@@ -338,12 +379,39 @@ export function HomePage() {
     ctaLabel = '开始学习';
   }
 
-  const handlePrimaryStudyAction = () => {
-    if (!canUseHomeData()) return;
-    if (action === 'continue' && continuation) {
-      void navigate(studyPath(continuation.sessionId));
-    } else if (action === 'start') {
-      void navigate(studyPath());
+  const handleStudyAction = async () => {
+    const bookId = homeData?.wordbook?.id;
+    if (!bookId || !canUseHomeData() || startingStudyRef.current) return;
+    startingStudyRef.current = true;
+    setStartingStudy(true);
+    const ownsAction = () =>
+      aliveRef.current && queryRef.current === homeQuery && !switchingBookRef.current;
+    try {
+      const view = continuation
+        ? await withSettingsRetry(() => getRecallSession(continuation.sessionId))
+        : await withSettingsRetry(() => startRecallSession(bookId));
+      if (view?.state === 'book-changed' || view?.state === 'book-deleted') {
+        throw new RecallError('book-changed');
+      }
+      if (!ownsAction()) return;
+      if (view) {
+        void navigate(studyPath(view.session.id));
+      } else {
+        showToast('当前暂无可学任务');
+        void fetchHomeData('invalidate');
+      }
+    } catch (err: unknown) {
+      if (!aliveRef.current) return;
+      if ((err instanceof RecallError && err.code === 'book-changed') ||
+          (err instanceof WordbookError && err.code === 'wordbook-not-found')) {
+        showToast(describeError(err));
+        void fetchHomeData('invalidate');
+      } else if (ownsAction()) {
+        showToast(describeError(err));
+      }
+    } finally {
+      startingStudyRef.current = false;
+      if (aliveRef.current) setStartingStudy(false);
     }
   };
 
@@ -353,6 +421,7 @@ export function HomePage() {
     title: string;
     subtitle: string;
     requiresHome?: boolean;
+    busy?: boolean;
     onClick: () => void;
   }> = active
     ? [
@@ -373,6 +442,7 @@ export function HomePage() {
         {
           key: 'study',
           requiresHome: true,
+          busy: startingStudy,
           icon: 'play',
           title: '背单词',
           subtitle:
@@ -381,14 +451,7 @@ export function HomePage() {
               : action === 'start' && available
                 ? `可学 ${formatCount(available.new + available.review)} 词`
                 : '查看当前任务',
-          onClick: () => {
-            if (!canUseHomeData()) return;
-            if (action === 'continue' && continuation) {
-              void navigate(studyPath(continuation.sessionId));
-            } else {
-              void navigate(studyPath());
-            }
-          },
+          onClick: () => void handleStudyAction(),
         },
         {
           key: 'learned',
@@ -579,8 +642,9 @@ export function HomePage() {
             ]
               .filter(Boolean)
               .join(' ')}
-            disabled={!homeReady || action === 'none'}
-            onClick={handlePrimaryStudyAction}
+            disabled={!homeReady || startingStudy || action === 'none'}
+            aria-busy={startingStudy || undefined}
+            onClick={() => void handleStudyAction()}
           >
             {ctaLabel}
           </button>
@@ -653,7 +717,8 @@ export function HomePage() {
               key={entry.key}
               type="button"
               className={styles.quickCard}
-              disabled={entry.requiresHome && !homeReady}
+              disabled={entry.busy || (entry.requiresHome && !homeReady)}
+              aria-busy={entry.busy || undefined}
               onClick={() => {
                 if (!entry.requiresHome || canUseHomeData()) entry.onClick();
               }}
