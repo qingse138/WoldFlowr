@@ -1,13 +1,17 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '../../App';
 import { studyPath } from '../../components/format';
+import { db } from '../../db/instance';
 import { saveWordNote } from '../../services/dictionary';
 import {
   getRecallSession,
   rateRecall,
   startRecallSession,
+  startSelectedRecallSession,
 } from '../../services/recall-sessions';
 import { getRecallSessionSummary } from '../../services/recall-summary';
 import { updateSettings } from '../../services/settings';
@@ -19,6 +23,7 @@ import {
 } from '../../services/wordbooks';
 import { renderApp, resetDb, seedDictionary } from './helpers';
 import { dictionaryInitController } from './mock-dictionary-init';
+import type { WordId } from '../../types';
 
 const rateInterceptor = vi.hoisted(() => ({
   calls: [] as Array<{ sessionId: string; operationId: string; rating: string; activeDurationMs?: number }>,
@@ -27,15 +32,44 @@ const rateInterceptor = vi.hoisted(() => ({
     | ((input: { sessionId: string; operationId: string; rating: 'Again' | 'Hard' | 'Good' | 'Easy'; activeDurationMs?: number }) => Promise<unknown> | null),
 }));
 
+const sessionGetInterceptor = vi.hoisted(() => ({
+  override: null as null | ((sessionId: string) => Promise<unknown> | null),
+}));
+
+const wordDetailsInterceptor = vi.hoisted(() => ({
+  override: null as null | ((wordId: WordId) => Promise<unknown> | null),
+}));
+
 vi.mock('../../services/dictionary-init', async () => {
   const mod = await import('./mock-dictionary-init');
   return mod.dictionaryInitMock;
+});
+
+vi.mock('../../services/dictionary', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../services/dictionary')>();
+  return {
+    ...actual,
+    getWordDetails: (wordId: WordId) => {
+      const custom = wordDetailsInterceptor.override?.(wordId) ?? null;
+      if (custom) {
+        return custom as ReturnType<typeof actual.getWordDetails>;
+      }
+      return actual.getWordDetails(wordId);
+    },
+  };
 });
 
 vi.mock('../../services/recall-sessions', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../services/recall-sessions')>();
   return {
     ...actual,
+    getRecallSession: (sessionId: string) => {
+      const custom = sessionGetInterceptor.override?.(sessionId) ?? null;
+      if (custom) {
+        return custom as ReturnType<typeof actual.getRecallSession>;
+      }
+      return actual.getRecallSession(sessionId);
+    },
     rateRecall: (input: {
       sessionId: string;
       operationId: string;
@@ -66,6 +100,8 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
     dictionaryInitController.reset();
     rateInterceptor.calls = [];
     rateInterceptor.override = null;
+    sessionGetInterceptor.override = null;
+    wordDetailsInterceptor.override = null;
     vi.useRealTimers();
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
@@ -76,6 +112,8 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
   afterEach(() => {
     vi.useRealTimers();
     rateInterceptor.override = null;
+    sessionGetInterceptor.override = null;
+    wordDetailsInterceptor.override = null;
     cleanup();
   });
 
@@ -316,5 +354,266 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
     renderApp(studyPath(sessionId));
     expect(await screen.findByRole('heading', { name: '起始单词本已删除' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '查看本轮总结' })).toBeTruthy();
+  });
+
+  it('切卡后绝不残留旧词拼写/音标/释义/笔记，详情失败时阻止评分并允许重试后写入正确 wordId', async () => {
+    const user = userEvent.setup();
+    const version = await seedDictionary([
+      {
+        word: 'apple',
+        phonetic: "'æpl",
+        translation: 'n. 苹果',
+      },
+      {
+        word: 'banana',
+        phonetic: "bə'nɑːnə",
+        translation: 'n. 香蕉',
+      },
+    ]);
+    dictionaryInitController.reset({
+      availability: { status: 'available', activeVersion: version },
+    });
+
+    await saveWordNote('word:v1:apple', { text: '苹果助记笔记', examples: [] });
+    await saveWordNote('word:v1:banana', { text: '香蕉助记笔记', examples: [] });
+
+    const book = await createWordbook('切卡安全本');
+    await addWordbookWords(book.id, ['word:v1:apple', 'word:v1:banana']);
+
+    let rejectBananaDetails!: (err: Error) => void;
+    let bananaIntercepted = false;
+    wordDetailsInterceptor.override = (wordId) => {
+      if (wordId === 'word:v1:banana' && !bananaIntercepted) {
+        bananaIntercepted = true;
+        return new Promise((_resolve, reject) => {
+          rejectBananaDetails = reject;
+        });
+      }
+      return null;
+    };
+
+    renderApp('/study');
+    expect(await screen.findByRole('heading', { level: 1, name: 'apple' })).toBeTruthy();
+    expect(await screen.findByText("/'æpl/")).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: '显示释义' }));
+    expect(screen.getByText('苹果')).toBeTruthy();
+    expect(screen.getByText('苹果助记笔记')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: /^认识/ }));
+
+    // 切卡至 banana 且详情仍在加载时：不得残留 apple 的任何信息，展开状态立即归零
+    expect(await screen.findByRole('heading', { level: 1, name: 'banana' })).toBeTruthy();
+    expect(screen.queryByText("/'æpl/")).toBeNull();
+    expect(screen.queryByText('苹果')).toBeNull();
+    expect(screen.queryByText('苹果助记笔记')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^认识/ })).toBeNull();
+
+    // 即使在详情加载期间点击显示释义，也必须停留在加载中且不允许评分
+    await user.click(screen.getByRole('button', { name: '显示释义' }));
+    expect(screen.getByText('正在加载释义…')).toBeTruthy();
+    expect(screen.queryByText('苹果')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^认识/ })).toBeNull();
+
+    // 详情读取失败 -> 展示明确重试入口，且禁止评分
+    await act(async () => {
+      rejectBananaDetails(new Error('词典分片读取中断'));
+    });
+    expect(await screen.findByText(/词条详情加载失败/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重试加载词条' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^认识/ })).toBeNull();
+
+    // 点击重试 -> 加载 banana 真实详情并完成评分
+    wordDetailsInterceptor.override = null;
+    await user.click(screen.getByRole('button', { name: '重试加载词条' }));
+    expect(await screen.findByText("/bə'nɑːnə/")).toBeTruthy();
+    expect(screen.getByText('香蕉')).toBeTruthy();
+    expect(screen.getByText('香蕉助记笔记')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: /^认识/ }));
+
+    await waitFor(async () => {
+      const reviews = await db.recallReviews.toArray();
+      expect(reviews).toHaveLength(2);
+      expect(reviews.map((r) => r.wordId)).toEqual(
+        expect.arrayContaining(['word:v1:apple', 'word:v1:banana']),
+      );
+    });
+  });
+
+  it('路由切换 A->B 及 A->B->A 竞态下，旧会话迟到响应与 completed 跳转均被丢弃，写入真实目标 sessionId', async () => {
+    const user = userEvent.setup();
+    const version = await seedDictionary([
+      { word: 'alpha', translation: 'n. 阿尔法' },
+      { word: 'beta', translation: 'n. 贝塔' },
+    ]);
+    dictionaryInitController.reset({
+      availability: { status: 'available', activeVersion: version },
+    });
+
+    const book = await createWordbook('多会话竞态本');
+    await addWordbookWords(book.id, ['word:v1:alpha', 'word:v1:beta']);
+
+    const sessionA = await startSelectedRecallSession(book.id, ['word:v1:alpha']);
+    const sessionB = await startSelectedRecallSession(book.id, ['word:v1:beta']);
+    if (!sessionA || !sessionB) {
+      throw new Error('expected sessions');
+    }
+    const idA = sessionA.session.id;
+    const idB = sessionB.session.id;
+
+    let releaseSlowB!: (view: Awaited<ReturnType<typeof getRecallSession>>) => void;
+    let interceptB = false;
+    sessionGetInterceptor.override = (sid) => {
+      if (sid === idB && interceptB) {
+        interceptB = false;
+        return new Promise((resolve) => {
+          releaseSlowB = resolve;
+        });
+      }
+      return null;
+    };
+
+    function RouteHarness() {
+      const navigate = useNavigate();
+      const location = useLocation();
+      return (
+        <>
+          <div data-testid="current-path">{location.pathname}</div>
+          <button type="button" onClick={() => void navigate(studyPath(idA))}>
+            切到A
+          </button>
+          <button type="button" onClick={() => void navigate(studyPath(idB))}>
+            切到B
+          </button>
+          <App />
+        </>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={[studyPath(idA)]}>
+        <RouteHarness />
+      </MemoryRouter>,
+    );
+
+    // 初始在 A
+    expect(await screen.findByRole('heading', { level: 1, name: 'alpha' })).toBeTruthy();
+
+    // 1. A -> B（慢请求挂起）-> A：回到 A 加载完成，再放行 B 的迟到响应（甚至伪造为 completed），不得覆盖 A 或跳到 B 的总结
+    interceptB = true;
+    await user.click(screen.getByRole('button', { name: '切到B' }));
+    await user.click(screen.getByRole('button', { name: '切到A' }));
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'alpha' })).toBeTruthy();
+
+    const realB = await getRecallSession(idB);
+    await act(async () => {
+      releaseSlowB({ ...realB, state: 'completed', current: null });
+    });
+
+    expect(screen.getByTestId('current-path').textContent).toBe(studyPath(idA));
+    expect(screen.getByRole('heading', { level: 1, name: 'alpha' })).toBeTruthy();
+
+    // 2. 在 A 提交评分，但拦截 A 评分后的重读，立刻切到 B -> A 迟到的 completed 重读不得打断 B
+    let releaseReloadA!: (view: Awaited<ReturnType<typeof getRecallSession>>) => void;
+    let interceptReloadA = false;
+    sessionGetInterceptor.override = (sid) => {
+      if (sid === idA && interceptReloadA) {
+        interceptReloadA = false;
+        return new Promise((resolve) => {
+          releaseReloadA = resolve;
+        });
+      }
+      return null;
+    };
+
+    await user.click(screen.getByRole('button', { name: '显示释义' }));
+    interceptReloadA = true;
+    await user.click(screen.getByRole('button', { name: /^认识/ }));
+
+    // 等待 A 的评分真正落库后，在 A 重读返回前切到 B
+    await waitFor(async () => {
+      const reviews = await db.recallReviews.toArray();
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0].sessionId).toBe(idA);
+      expect(reviews[0].wordId).toBe('word:v1:alpha');
+    });
+
+    await user.click(screen.getByRole('button', { name: '切到B' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'beta' })).toBeTruthy();
+
+    const completedA = await getRecallSession(idA);
+    await act(async () => {
+      releaseReloadA(completedA);
+    });
+
+    // 仍停留在 B，未被 A 的 completed 重读跳转到 A 的总结页
+    expect(screen.getByTestId('current-path').textContent).toBe(studyPath(idB));
+    expect(screen.getByRole('heading', { level: 1, name: 'beta' })).toBeTruthy();
+
+    // 在 B 上评分，确认落库的是 sessionB / beta
+    await user.click(screen.getByRole('button', { name: '显示释义' }));
+    await user.click(screen.getByRole('button', { name: /^认识/ }));
+
+    await waitFor(async () => {
+      const reviews = await db.recallReviews.toArray();
+      expect(reviews).toHaveLength(2);
+      expect(reviews.find((r) => r.sessionId === idA)?.wordId).toBe('word:v1:alpha');
+      expect(reviews.find((r) => r.sessionId === idB)?.wordId).toBe('word:v1:beta');
+    });
+  });
+
+  it('评分保存成功但重读会话失败时，锁定旧评分按钮并提供独立重新读取入口，不重复提交评分', async () => {
+    const user = userEvent.setup();
+    const version = await seedDictionary([
+      { word: 'first', translation: 'num. 第一' },
+      { word: 'second', translation: 'num. 第二' },
+    ]);
+    dictionaryInitController.reset({
+      availability: { status: 'available', activeVersion: version },
+    });
+
+    const book = await createWordbook('重读失败本');
+    await addWordbookWords(book.id, ['word:v1:first', 'word:v1:second']);
+
+    renderApp('/study');
+    expect(await screen.findByRole('heading', { level: 1, name: 'first' })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '显示释义' }));
+
+    // 放行 rateRecall，但令随后的 getRecallSession 失败一次
+    let failReloadOnce = true;
+    sessionGetInterceptor.override = () => {
+      if (failReloadOnce) {
+        failReloadOnce = false;
+        return Promise.reject(new Error('会话读取暂时失败'));
+      }
+      return null;
+    };
+
+    await user.click(screen.getByRole('button', { name: /^认识/ }));
+
+    expect(await screen.findByText(/本次评分已保存，但重新读取会话失败/)).toBeTruthy();
+    const reloadBtn = screen.getByRole('button', { name: '重新读取会话' });
+    expect(reloadBtn).toBeTruthy();
+
+    // 旧评分按钮全部锁定
+    for (const label of [/^不认识/, /^模糊/, /^认识/, /^熟练/]) {
+      const btn = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+    }
+
+    // 尝试再次点击旧按钮不触发额外提交
+    fireEvent.click(screen.getByRole('button', { name: /^认识/ }));
+    expect(rateInterceptor.calls).toHaveLength(1);
+
+    // 点击独立重读按钮 -> 正常前进至 second，数据库仅有 1 条 first 评分记录
+    sessionGetInterceptor.override = null;
+    await user.click(reloadBtn);
+    expect(await screen.findByRole('heading', { level: 1, name: 'second' })).toBeTruthy();
+
+    const reviews = await db.recallReviews.toArray();
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0].wordId).toBe('word:v1:first');
   });
 });

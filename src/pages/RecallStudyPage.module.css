@@ -357,3 +357,24 @@
   max-width: 320px;
   padding-top: var(--space-2);
 }
+
+.detailErrorBox {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--separator);
+}
+
+.reloadBanner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.reloadBannerActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
