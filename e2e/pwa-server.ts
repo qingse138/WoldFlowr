@@ -9,7 +9,7 @@ import type { E2EDictFixture } from './dict-fixture';
 
 const build = promisify(execFile);
 const basePath = '/WoldFlowr/';
-type Release = 'pwa-old' | 'pwa-new';
+export type Release = 'pwa-old' | 'pwa-new' | 'pwa-latest';
 const contentTypes: Record<string, string> = {
   '.css': 'text/css',
   '.html': 'text/html; charset=utf-8',
@@ -19,7 +19,7 @@ const contentTypes: Record<string, string> = {
   '.webmanifest': 'application/manifest+json',
 };
 
-interface PagesFixture {
+export interface PagesFixture {
   url: string;
   requests: string[];
   release: Release;
@@ -27,13 +27,14 @@ interface PagesFixture {
   dictionary: E2EDictFixture | null;
   blockedShard: string | null;
   shardOverride: { name: string; body: Promise<Buffer> } | null;
+  assetOverride: { path: string; body: Promise<Buffer | string | null> } | null;
 }
 
 export const test = baseTest.extend<{ pages: PagesFixture }, { builds: string }>({
   builds: [async ({}, use) => {
     const directory = await mkdtemp(join(tmpdir(), 'wordflow-pwa-'));
     try {
-      for (const release of ['pwa-old', 'pwa-new']) {
+      for (const release of ['pwa-old', 'pwa-new', 'pwa-latest']) {
         await build(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--outDir', join(directory, release)], {
           env: { ...process.env, VITE_BASE_PATH: basePath, VITE_BUILD_ID: release },
         });
@@ -52,23 +53,39 @@ export const test = baseTest.extend<{ pages: PagesFixture }, { builds: string }>
       dictionary: null,
       blockedShard: null,
       shardOverride: null,
+      assetOverride: null,
     };
     const server = createServer(async (req, res) => {
       const path = new URL(req.url!, 'http://localhost').pathname;
       fixture.requests.push(path);
       res.setHeader('Cache-Control', 'no-store');
+      if (path === '/outside') {
+        res.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>Outside WordFlow</title>');
+        return;
+      }
+      if (path === '/parent-sw.js') {
+        res.writeHead(200, { 'Content-Type': 'text/javascript' }).end('/* Independent root app */');
+        return;
+      }
       if (!path.startsWith(basePath)) {
         res.writeHead(404).end();
         return;
       }
 
-      // Serve the two build directories like static Pages artifacts, with no SPA fallback.
+      // Serve each build directory like a static Pages artifact.
       const relative = path.slice(basePath.length) || 'index.html';
       const current = fixture.staleIndex && relative === 'index.html' ? 'pwa-old' : fixture.release;
       const directory = resolve(builds, current);
       try {
         let body: Buffer | string;
-        if (fixture.dictionary && relative === 'dict/manifest.json') {
+        if (fixture.assetOverride?.path === relative) {
+          const replacement = await fixture.assetOverride.body;
+          if (replacement === null) {
+            res.destroy();
+            return;
+          }
+          body = replacement;
+        } else if (fixture.dictionary && relative === 'dict/manifest.json') {
           body = fixture.dictionary.manifestJson;
         } else if (fixture.dictionary && relative.startsWith('dict/shard-')) {
           const shard = relative.slice('dict/'.length);

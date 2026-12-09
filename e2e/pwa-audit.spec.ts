@@ -1,0 +1,338 @@
+import { expect, type BrowserContext, type Page } from '@playwright/test';
+import { readShellStatus, type ShellStatus } from '../src/pwa/protocol';
+import { buildRealDictFixture } from './dict-fixture';
+import { test, type PagesFixture, type Release } from './pwa-server';
+import { applyUpdate, checkUpdate, confirmUpdate, createBook, rateFirstWord, readLearningData, software } from './pwa-ui';
+
+const checkFailure = /无法完成软件更新检查|新版应用资源下载或校验失败/;
+const offlineReady = '可完整离线使用';
+const iconsPath = 'icons/wordflow-192.png';
+
+async function openShell(page: Page, pages: PagesFixture) {
+  pages.dictionary ??= buildRealDictFixture();
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText(offlineReady, { exact: true })).toBeVisible();
+}
+
+async function publishRelease(page: Page, pages: PagesFixture, release: Release) {
+  pages.release = release;
+  await checkUpdate(page).click();
+  await expect(applyUpdate(page)).toBeEnabled();
+  await confirmUpdate(page);
+  await expect(software(page).getByText(`WordFlow 0.2.0 · 构建 ${release}`, { exact: true })).toBeVisible();
+}
+
+async function outsidePage(context: BrowserContext, pages: PagesFixture) {
+  const other = await context.newPage();
+  await other.goto(new URL('/outside', pages.url).href);
+  return other;
+}
+
+function shellCaches(page: Page) {
+  return page.evaluate(async () => (await caches.keys()).filter((name) => name.startsWith('wordflow-shell:')));
+}
+
+function activeShellStatus(page: Page, url: string) {
+  return page.evaluate(async ({ scope, type }) => {
+    const reg = await navigator.serviceWorker.getRegistration(scope);
+    if (reg?.active?.state !== 'activated' || reg.waiting) return null;
+    return await new Promise<ShellStatus | null>((resolve) => {
+      const channel = new MessageChannel();
+      const timer = setTimeout(() => { channel.port1.close(); resolve(null); }, 2_000);
+      channel.port1.onmessage = (event) => {
+        clearTimeout(timer);
+        channel.port1.close();
+        resolve(event.data);
+      };
+      reg.active!.postMessage({ type }, [channel.port2]);
+    });
+  }, { scope: url, type: readShellStatus });
+}
+
+async function firstFsrsChunk(page: Page) {
+  const [name] = await shellCaches(page);
+  const chunk = await page.evaluate(async (cacheName) => {
+    const cache = await caches.open(cacheName);
+    return (await cache.keys()).find((request) => request.url.includes('/fsrs-6-'))?.url;
+  }, name);
+  expect(chunk).toBeDefined();
+  return chunk!;
+}
+
+function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'learningSessions') {
+  return page.evaluate((storeName) => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const transaction = db.transaction(storeName, 'readwrite');
+      const store = transaction.objectStore(storeName);
+      let locked = true;
+      Object.assign(window, { releaseWordFlowTestLock: () => { locked = false; } });
+      transaction.oncomplete = () => db.close();
+      transaction.onabort = () => {
+        db.close();
+        reject(transaction.error);
+      };
+      function keepAlive() {
+        store.count().onsuccess = () => {
+          resolve();
+          if (locked) keepAlive();
+        };
+      }
+      keepAlive();
+    };
+  }), name);
+}
+
+function releaseStore(page: Page) {
+  return page.evaluate(() => {
+    const release: unknown = Reflect.get(window, 'releaseWordFlowTestLock');
+    if (typeof release !== 'function') throw new Error('Missing IndexedDB test lock');
+    release();
+  });
+}
+
+test('审查回归：首次安装失败后手动检查可重新注册', async ({ pages, page }) => {
+  pages.dictionary = buildRealDictFixture();
+  pages.assetOverride = { path: iconsPath, body: Promise.resolve(null) };
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText(checkFailure)).toBeVisible();
+  await expect(software(page).getByText('当前已是最新版本。')).toHaveCount(0);
+  await expect(software(page).getByText(offlineReady)).toHaveCount(0);
+  expect(await page.evaluate(() => navigator.serviceWorker.controller === null)).toBe(true);
+
+  pages.assetOverride = null;
+  pages.requests.length = 0;
+  await checkUpdate(page).click();
+  await expect(software(page).getByText(offlineReady)).toBeVisible();
+  await expect(software(page).getByText('当前已是最新版本。')).toBeVisible();
+  expect(pages.requests).toContain('/WoldFlowr/sw.js');
+});
+
+test('审查回归：连续两次更新后旧页面仍能离线加载 FSRS 并评分', async ({ pages, page, context }) => {
+  await openShell(page, pages);
+  const oldChunk = await firstFsrsChunk(page);
+  const updater = await context.newPage();
+  await openShell(updater, pages);
+  await updater.goto(pages.url + '#/');
+  await createBook(updater);
+  await updater.goto(pages.url + '#/settings');
+  await publishRelease(updater, pages, 'pwa-new');
+  await publishRelease(updater, pages, 'pwa-latest');
+
+  await expect(software(page).getByText(/构建 pwa-old/)).toBeVisible();
+  expect(await shellCaches(page)).toHaveLength(3);
+  await context.setOffline(true);
+  await page.goto(pages.url + '#/');
+  await rateFirstWord(page);
+  expect(await page.evaluate(async (url) => Object.keys(await import(url)).length, oldChunk)).toBeGreaterThan(0);
+  expect((await readLearningData(page)).stores.recallReviews).toMatchObject([{ wordId: 'word:v1:abandon', rating: 'Easy' }]);
+});
+
+test('审查回归：HTTP 200 的错误 web manifest 不能完成安装', async ({ pages, page }) => {
+  pages.dictionary = buildRealDictFixture();
+  pages.assetOverride = { path: 'manifest.webmanifest', body: Promise.resolve('partial') };
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText(checkFailure)).toBeVisible();
+  await expect(software(page).getByText(offlineReady)).toHaveCount(0);
+  expect(await page.evaluate(async () =>
+    Boolean(await caches.match('/WoldFlowr/manifest.webmanifest')),
+  )).toBe(false);
+  pages.assetOverride = null;
+  await checkUpdate(page).click();
+  await expect(software(page).getByText(offlineReady)).toBeVisible();
+  expect(await page.evaluate(async () =>
+    (await (await caches.match('/WoldFlowr/manifest.webmanifest'))?.json())?.name,
+  )).toBe('WordFlow');
+});
+
+test('审查回归：等待缓存丢失后自然激活，离线启动完整旧版并可联网修复', async ({ pages, page, context }) => {
+  await openShell(page, pages);
+  const previous = await shellCaches(page);
+  pages.release = 'pwa-new';
+  await checkUpdate(page).click();
+  await expect(applyUpdate(page)).toBeEnabled();
+  const awaiting = (await shellCaches(page)).find((name) => !previous.includes(name))!;
+  expect(await page.evaluate((name) => caches.delete(name), awaiting)).toBe(true);
+
+  const outside = await outsidePage(context, pages);
+  await context.setOffline(true);
+  await page.close();
+  await expect.poll(() => activeShellStatus(outside, pages.url), { timeout: 30_000 }).toEqual({
+    build: 'pwa-old', ready: true, targetBuild: 'pwa-new', targetReady: false,
+  });
+
+  const reopened = await context.newPage();
+  await reopened.goto(pages.url + '#/settings');
+  await expect(software(reopened).getByText(/WordFlow .*构建 pwa-old/)).toBeVisible();
+  await expect(software(reopened).getByText(/备用构建 pwa-old/)).toBeVisible();
+  await expect(software(reopened).getByText(offlineReady)).toBeVisible();
+  await context.setOffline(false);
+  await expect(applyUpdate(reopened)).toBeEnabled();
+  await confirmUpdate(reopened);
+  await expect(software(reopened).getByText(/WordFlow .*构建 pwa-new/)).toBeVisible();
+  await expect(software(reopened).getByText(offlineReady)).toBeVisible();
+
+  // With no WordFlow client left, a later natural activation can collect old A.
+  pages.release = 'pwa-latest';
+  await checkUpdate(reopened).click();
+  await expect(applyUpdate(reopened)).toBeEnabled();
+  await reopened.close();
+  await expect.poll(() => activeShellStatus(outside, pages.url), { timeout: 30_000 })
+    .toMatchObject({ build: 'pwa-latest', ready: true, targetReady: true });
+  const remaining = await shellCaches(outside);
+  expect(remaining).toHaveLength(2);
+  expect(remaining).not.toContain(previous[0]);
+});
+
+test('审查回归：词本创建与查词快捷加入在离开页面后仍受保护', async ({ pages, page, context }) => {
+  await openShell(page, pages);
+  pages.release = 'pwa-new';
+  await checkUpdate(page).click();
+  await expect(applyUpdate(page)).toBeEnabled();
+  await page.goto(pages.url + '#/word/word%3Av1%3Aabandon');
+  await page.getByRole('button', { name: '加入单词本…' }).click();
+  await page.getByLabel('新建单词本', { exact: true }).fill('待保存的词本');
+  const locker = await outsidePage(context, pages);
+  await lockStore(locker, 'wordbooks');
+  try {
+    await page.getByRole('button', { name: '创建', exact: true }).click();
+    await page.goto(pages.url + '#/settings');
+    await expect(applyUpdate(page)).toBeDisabled();
+    await expect(software(page).getByText(/请等待保存或导入完成/)).toBeVisible();
+  } finally {
+    await releaseStore(locker);
+  }
+  await expect(applyUpdate(page)).toBeEnabled();
+  const created = await readLearningData(page);
+  expect(created.stores.wordbooks).toMatchObject([{ name: '待保存的词本' }]);
+  expect(created.stores.wordbookMembers).toMatchObject([{ wordId: 'word:v1:abandon' }]);
+
+  await page.goto(pages.url + '#/search');
+  await page.getByLabel('查词输入框').fill('ability');
+  const add = page.getByRole('region', { name: '完全匹配' }).getByRole('button', { name: /将 ability 加入/ });
+  await expect(add).toBeEnabled();
+  await lockStore(locker, 'wordbookMembers');
+  try {
+    await add.click();
+    await page.goto(pages.url + '#/settings');
+    await expect(applyUpdate(page)).toBeDisabled();
+  } finally {
+    await releaseStore(locker);
+  }
+  await expect(applyUpdate(page)).toBeEnabled();
+  const before = await readLearningData(page);
+  expect(before.stores.wordbookMembers).toMatchObject([
+    { wordId: 'word:v1:abandon' },
+    { wordId: 'word:v1:ability' },
+  ]);
+  await confirmUpdate(page);
+  await expect(software(page).getByText(/构建 pwa-new/)).toBeVisible();
+  expect(await readLearningData(page)).toEqual(before);
+});
+
+test('补充回归：恢复背诵会话的隐式断点写回完成前禁用更新', async ({ pages, page, context }) => {
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  await page.goto(pages.url + '#/');
+  await rateFirstWord(page);
+  const study = page.url();
+  await page.goto(pages.url + '#/settings');
+  pages.release = 'pwa-new';
+  await checkUpdate(page).click();
+  await expect(applyUpdate(page)).toBeEnabled();
+  const [{ id: bookId }] = (await readLearningData(page)).stores.wordbooks as Array<{ id: string }>;
+  await page.evaluate((id) => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('wordbookMembers', 'readwrite');
+      tx.objectStore('wordbookMembers').delete([id, 'word:v1:ability']);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  }), bookId);
+  const locker = await outsidePage(context, pages);
+  await lockStore(locker, 'learningSessions');
+  try {
+    await page.goto(study);
+    await expect(page.getByText('正在准备学习会话…')).toBeVisible();
+    await page.goto(pages.url + '#/settings');
+    await expect(applyUpdate(page)).toBeDisabled();
+  } finally {
+    await releaseStore(locker);
+  }
+  await expect(applyUpdate(page)).toBeEnabled();
+  const before = await readLearningData(page);
+  expect(before.stores.learningSessions).toMatchObject([{ status: 'completed', position: 1 }]);
+  await confirmUpdate(page);
+  await expect(software(page).getByText(/构建 pwa-new/)).toBeVisible();
+  expect(await readLearningData(page)).toEqual(before);
+});
+
+test('审查回归：安装超过界面等待时间，完成后仍自动提示', async ({ pages, page }) => {
+  await openShell(page, pages);
+  let release!: (body: Buffer) => void;
+  const bytes = await (await page.request.get(new URL(iconsPath, pages.url).href)).body();
+  const response = new Promise<Buffer>((resolve) => { release = resolve; });
+  pages.assetOverride = { path: iconsPath, body: response };
+  pages.release = 'pwa-new';
+  try {
+    await checkUpdate(page).click();
+    await expect(software(page).getByText(/资源仍在后台准备/)).toBeVisible({ timeout: 30_000 });
+    await expect(applyUpdate(page)).toHaveCount(0);
+  } finally {
+    release(bytes);
+    pages.assetOverride = null;
+  }
+  await expect(applyUpdate(page)).toBeEnabled();
+  await expect(software(page).getByText(checkFailure)).toHaveCount(0);
+});
+
+test('审查回归：同源根作用域不会遮蔽 WordFlow 自己的注册', async ({ pages, page }) => {
+  pages.dictionary = buildRealDictFixture();
+  await page.goto(new URL('/outside', pages.url).href);
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.register('/parent-sw.js', { scope: '/' });
+    await navigator.serviceWorker.ready;
+  });
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText(offlineReady)).toBeVisible();
+  const actual = await page.evaluate(async (scope) => ({
+    registration: (await navigator.serviceWorker.getRegistration(scope))?.scope,
+    controller: navigator.serviceWorker.controller?.scriptURL,
+    count: (await navigator.serviceWorker.getRegistrations()).length,
+  }), pages.url);
+  expect(actual).toEqual({ registration: pages.url, controller: pages.url + 'sw.js', count: 2 });
+});
+
+test('审查回归：B 安装失败不会抢占 A，启用 C 后 A 仍可进入背诵', async ({ pages, page, context }) => {
+  await openShell(page, pages);
+  const oldCache = await shellCaches(page);
+  const updater = await context.newPage();
+  await openShell(updater, pages);
+  await updater.goto(pages.url + '#/');
+  await createBook(updater);
+  await updater.goto(pages.url + '#/settings');
+  pages.assetOverride = { path: iconsPath, body: Promise.resolve(null) };
+  pages.release = 'pwa-new';
+  await checkUpdate(updater).click();
+  await expect(software(updater).getByText(checkFailure)).toBeVisible();
+  expect(await shellCaches(page)).toEqual(oldCache);
+  await context.setOffline(true);
+  await updater.reload();
+  await expect(software(updater).getByText(/构建 pwa-old/)).toBeVisible();
+  await expect(software(updater).getByText(offlineReady)).toBeVisible();
+
+  pages.assetOverride = null;
+  pages.release = 'pwa-latest';
+  await context.setOffline(false);
+  await publishRelease(updater, pages, 'pwa-latest');
+  expect(await shellCaches(page)).toHaveLength(2);
+  await context.setOffline(true);
+  await page.goto(pages.url + '#/study');
+  await expect(page.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
+});

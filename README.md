@@ -17,6 +17,9 @@ WordFlow 是面向考研英语的 iPhone 背单词软件。阶段 2F 手机测�
 - 应用启动、联网恢复及回到前台时检查软件更新，前台自动检查间隔至少五分钟。也可点「检查软件更新」。词典更新可在「离线词典」单独检查。
 - 点「稍后更新」可在当前页面继续使用旧版。完成背诵、导入、编辑与保存后，到设置点「立即更新」，并确认「已保存，更新」。确认只刷新当前页。其他标签页可继续手头操作，再各自确认更新。关闭所有 WordFlow 页面后，浏览器可在下次打开时直接启用已准备好的新版。
 - 如果更新失败，请保持当前页面，恢复联网后点「检查软件更新」重试。新版资源尚未发布齐全时，等部署成功后重试。若应用无法启动，先联网打开同一地址；如服务器构建损坏，依照下方发布恢复流程修复网站，保留设备的站点数据。
+- 如果软件检查等待超过 20 秒，浏览器仍会继续安装。资源下载和校验完成后，设置会自动显示更新。首次安装失败也可以直接在设置中联网重试。
+- 如果等待中的新版缓存丢失，离线启动会使用最近一套仍能通过完整性校验的已启用版本。设置会显示可用备用构建。联网后检查更新、确认更新即可修复新版并切换。
+- 只要浏览器仍有 WordFlow 页面在使用，应用就会保留相应的构建资源，包括后台或休眠页面。缓存回收在确认本站已无客户端时进行，保留最近两套完整的已启用构建。词本和学习数据由 IndexedDB 独立保存。
 
 ## GitHub Pages 发布与恢复
 
@@ -43,7 +46,7 @@ npm test
 npm run build
 ```
 
-如需运行 Playwright 端到端测试与多宽度布局验证，先安装项目锁定的 Chromium 和 WebKit。原有全量词典用例使用本机 Microsoft Edge。PWA 专项会在本地以 Pages 子路径服务两套生产构建，覆盖断网重启、跨版本保存数据、更新失败恢复和 375/390px 布局。
+如需运行 Playwright 端到端测试与多宽度布局验证，先安装项目锁定的 Chromium 和 WebKit。原有全量词典用例使用本机 Microsoft Edge。PWA 专项在独立临时目录生成三套生产构建，以 Pages 子路径提供断网重启、跨版本数据、多代缓存回退、更新故障注入和 375/390px 布局测试。
 
 ```powershell
 npx playwright install chromium webkit
@@ -90,3 +93,5 @@ npm run build:dict
 | `@types/node`、`@types/react`、`@types/react-dom` | MIT |
 | `@testing-library/react`、`@testing-library/dom`、`@testing-library/user-event`、`jsdom` | MIT |
 | TypeScript、Dexie.js、fake-indexeddb、`@playwright/test` | Apache-2.0 |
+
+构建依赖审计目前标记 `vite-plugin-pwa → workbox-build → glob → minimatch` 链上的 4 项中危，生产依赖审计为 0。后续在 Vite 兼容的上游补丁可用时，单独更新锁文件并重跑生产构建、完整 PWA 浏览器专项和 npm 审计。

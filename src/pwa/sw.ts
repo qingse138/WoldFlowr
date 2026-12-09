@@ -115,9 +115,9 @@ async function selectShell(shell: Shell, allowFallback: boolean) {
 }
 
 async function collectRetiredShells(current: Shell) {
-  const clients = await self.clients.matchAll({ includeUncontrolled: true });
+  const clients = await self.clients.matchAll({ includeUncontrolled: true, type: 'all' });
   // A background page does not have to respond or renew a lease to keep its build.
-  if (clients.some((client) => client.url.startsWith(scope))) return;
+  if (clients.some((client) => !client.url || client.url.startsWith(scope))) return;
   const catalog = await caches.open(catalogName);
   let intact = 0;
   for (const shell of await publishedShells()) {
