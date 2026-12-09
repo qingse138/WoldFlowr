@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { AppUpdateCard } from '../components/AppUpdateCard';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import {
@@ -196,6 +197,7 @@ export function SettingsPage() {
   return (
     <div className={styles.page}>
       <LargeTitle title="设置" />
+      <AppUpdateCard />
 
       {Boolean(settingsError) && (
         <InlineMessage tone="error">{describeError(settingsError)}</InlineMessage>

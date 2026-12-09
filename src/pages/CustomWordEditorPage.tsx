@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -108,7 +109,7 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
     };
   }, [isEditMode, validWordId, reload]);
 
-  const commitSave = async (spelling: string, ownsLock = false) => {
+  const commitSave = trackAppWrite(async (spelling: string, ownsLock = false) => {
     if (!ownsLock) {
       if (saving || savingRef.current) return;
       savingRef.current = true;
@@ -138,9 +139,9 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
       savingRef.current = false;
       if (aliveRef.current) setSaving(false);
     }
-  };
+  });
 
-  const handleSubmit = async (event: FormEvent) => {
+  const handleSubmit = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     if (saving || savingRef.current) return;
 
@@ -178,7 +179,7 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
     }
 
     await commitSave(trimmed, true);
-  };
+  });
 
   if (loading) {
     return (

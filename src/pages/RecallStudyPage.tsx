@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -300,9 +301,9 @@ export function RecallStudyPage() {
           return;
         }
 
-        const started = await callWithSettingsRetry(() =>
-          startRecallSession(currentBook.id),
-        );
+        const started = await trackAppWrite(() =>
+          callWithSettingsRetry(() => startRecallSession(currentBook.id)),
+        )();
         if (
           seq !== loadSeqRef.current ||
           !isOwnedByCurrentRoute(epoch, undefined, started?.session.id)
@@ -488,7 +489,7 @@ export function RecallStudyPage() {
     }
   };
 
-  const handleRate = async (rating: RecallRating) => {
+  const handleRate = trackAppWrite(async (rating: RecallRating) => {
     if (
       !activeSessionView ||
       activeSessionView.state !== 'ready' ||
@@ -603,9 +604,9 @@ export function RecallStudyPage() {
         }
       }
     }
-  };
+  });
 
-  const handleResumeContinuation = async () => {
+  const handleResumeContinuation = trackAppWrite(async () => {
     if (
       !activeSessionView ||
       activeSessionView.state !== 'awaiting-continuation' ||
@@ -647,9 +648,9 @@ export function RecallStudyPage() {
         }
       }
     }
-  };
+  });
 
-  const handleSwitchBackToBook = async () => {
+  const handleSwitchBackToBook = trackAppWrite(async () => {
     if (
       !activeSessionView ||
       activeSessionView.state !== 'book-changed' ||
@@ -681,7 +682,7 @@ export function RecallStudyPage() {
         }
       }
     }
-  };
+  });
 
   const pendingCounts = useMemo(() => {
     if (!activeSessionView) {

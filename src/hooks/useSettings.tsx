@@ -13,6 +13,7 @@ import {
   type AppSettingsPatch,
 } from '../services/settings';
 import type { AppSettings } from '../types';
+import { trackAppWrite } from '../lib/app-writes';
 
 export interface SettingsContextValue {
   settings: AppSettings | null;
@@ -21,6 +22,7 @@ export interface SettingsContextValue {
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
+const saveSettings = trackAppWrite(updateSettings);
 
 function applyResolvedTheme(resolved: 'light' | 'dark') {
   const root = document.documentElement;
@@ -95,7 +97,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }, [settings]);
 
   const update = useCallback(async (patch: AppSettingsPatch): Promise<AppSettings> => {
-    const next = await updateSettings(patch);
+    const next = await saveSettings(patch);
     setSettings(next);
     setError(null);
     return next;

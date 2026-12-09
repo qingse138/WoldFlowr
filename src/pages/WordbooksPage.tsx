@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router';
 import { Button } from '../components/Button';
@@ -64,7 +65,7 @@ export function WordbooksPage() {
     };
   }, [books]);
 
-  const handleCreate = async (event: FormEvent) => {
+  const handleCreate = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = newName.trim();
     if (!trimmed) {
@@ -88,7 +89,7 @@ export function WordbooksPage() {
       creatingRef.current = false;
       setCreating(false);
     }
-  };
+  });
 
   return (
     <div className={styles.page}>

@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import {
   createContext,
   useCallback,
@@ -135,6 +136,7 @@ export interface DictionaryStatusContextValue {
 }
 
 const DictionaryStatusContext = createContext<DictionaryStatusContextValue | null>(null);
+const prepareDictionary = trackAppWrite(initializeDictionary);
 
 export function DictionaryProvider({ children }: { children: ReactNode }) {
   const [availability, setAvailability] = useState<Readonly<DictionaryAvailability>>(initialAvailability);
@@ -155,7 +157,7 @@ export function DictionaryProvider({ children }: { children: ReactNode }) {
       }
     });
 
-    void initializeDictionary().then((result) => {
+    void prepareDictionary().then((result) => {
       if (aliveRef.current) {
         setLastResult(result);
       }
@@ -169,7 +171,7 @@ export function DictionaryProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const retry = useCallback(async (): Promise<DictionaryImportResult> => {
-    const result = await initializeDictionary();
+    const result = await prepareDictionary();
     if (aliveRef.current) {
       setLastResult(result);
     }

@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router';
 import { Button } from '../components/Button';
@@ -213,7 +214,7 @@ export function HomePage() {
   const canUseHomeData = () => homeReady && !switchingBookRef.current && requestRef.current?.query !== homeQuery;
   const editingPlanField = planDraft?.field ?? null;
 
-  const handleSelectBook = async (bookId: WordbookId) => {
+  const handleSelectBook = trackAppWrite(async (bookId: WordbookId) => {
     switchingBookRef.current = true;
     setSwitchingBook(true);
     try {
@@ -223,9 +224,9 @@ export function HomePage() {
       switchingBookRef.current = false;
       if (aliveRef.current) setSwitchingBook(false);
     }
-  };
+  });
 
-  const handleCreateFirstBook = async (event: FormEvent) => {
+  const handleCreateFirstBook = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = newName.trim();
     if (!trimmed) {
@@ -255,7 +256,7 @@ export function HomePage() {
         setCreating(false);
       }
     }
-  };
+  });
 
   const openPlanEditor = (field: PlanField) => {
     if (!homeData || !canUseHomeData()) return;
@@ -272,7 +273,7 @@ export function HomePage() {
     setPlanNotice(null);
   };
 
-  const handleSavePlan = async (event: FormEvent) => {
+  const handleSavePlan = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     if (!planDraft || !homeData || !canUseHomeData() || savingPlanRef.current) return;
 
@@ -325,7 +326,7 @@ export function HomePage() {
         setSavingPlan(false);
       }
     }
-  };
+  });
 
   const progress = homeData?.progress ?? null;
   const plan = homeData?.plan ?? null;
@@ -379,7 +380,7 @@ export function HomePage() {
     ctaLabel = '开始学习';
   }
 
-  const handleStudyAction = async () => {
+  const handleStudyAction = trackAppWrite(async () => {
     const bookId = homeData?.wordbook?.id;
     if (!bookId || !canUseHomeData() || startingStudyRef.current) return;
     startingStudyRef.current = true;
@@ -413,7 +414,7 @@ export function HomePage() {
       startingStudyRef.current = false;
       if (aliveRef.current) setStartingStudy(false);
     }
-  };
+  });
 
   const quickEntries: ReadonlyArray<{
     key: string;

@@ -1,3 +1,4 @@
+import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -486,7 +487,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     }
   };
 
-  const handleSetActive = async () => {
+  const handleSetActive = trackAppWrite(async () => {
     if (!book) return;
     setMenuOpen(false);
     try {
@@ -495,9 +496,9 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     } catch (err: unknown) {
       showToast(describeError(err));
     }
-  };
+  });
 
-  const handleRenameSubmit = async (event: FormEvent) => {
+  const handleRenameSubmit = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
     if (!book || renaming || renamingRef.current) return;
     const trimmed = renameValue.trim();
@@ -526,9 +527,9 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         setRenaming(false);
       }
     }
-  };
+  });
 
-  const handleCopyBook = async () => {
+  const handleCopyBook = trackAppWrite(async () => {
     if (!book || copyingBook || copyingBookRef.current) return;
     copyingBookRef.current = true;
     setCopyingBook(true);
@@ -549,9 +550,9 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         setCopyingBook(false);
       }
     }
-  };
+  });
 
-  const handleDeleteBook = async () => {
+  const handleDeleteBook = trackAppWrite(async () => {
     if (!book || deletingBook || deletingBookRef.current) return;
     deletingBookRef.current = true;
     setDeletingBook(true);
@@ -574,7 +575,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         setDeletingBook(false);
       }
     }
-  };
+  });
 
   const toggleItem = (wordId: WordId) => {
     if (!query || !listReady || batchBusy || resetBusy) return;
@@ -602,7 +603,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     clearSelection();
   };
 
-  const runStudyForSelection = async (mode: 'selected' | 'early', switchFirst: boolean) => {
+  const runStudyForSelection = trackAppWrite(async (mode: 'selected' | 'early', switchFirst: boolean) => {
     if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     batchBusyRef.current = true;
     setBatchBusy(true);
@@ -643,7 +644,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         setBatchBusy(false);
       }
     }
-  };
+  });
 
   const triggerStudyAction = (mode: 'selected' | 'early') => {
     if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
@@ -685,7 +686,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     }
   };
 
-  const handleConfirmReset = async () => {
+  const handleConfirmReset = trackAppWrite(async () => {
     if (!resetPreview || !resetTargetsVisible || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     resetBusyRef.current = true;
     setResetBusy(true);
@@ -746,9 +747,9 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         setResetBusy(false);
       }
     }
-  };
+  });
 
-  const handleTransferTargetPicked = async (destination: Wordbook) => {
+  const handleTransferTargetPicked = trackAppWrite(async (destination: Wordbook) => {
     if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
 
     if (transferMode === 'move') {
@@ -786,9 +787,9 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         }
       }
     }
-  };
+  });
 
-  const handleConfirmMove = async () => {
+  const handleConfirmMove = trackAppWrite(async () => {
     if (!book || !pendingMoveTarget || !canBatch || batchBusyRef.current || resetBusyRef.current) {
       return;
     }
@@ -826,9 +827,9 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         setBatchBusy(false);
       }
     }
-  };
+  });
 
-  const handleConfirmRemove = async () => {
+  const handleConfirmRemove = trackAppWrite(async () => {
     if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     batchBusyRef.current = true;
     setBatchBusy(true);
@@ -859,7 +860,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         setBatchBusy(false);
       }
     }
-  };
+  });
 
   const bookNameById = useMemo(() => {
     const map = new Map<string, string>();

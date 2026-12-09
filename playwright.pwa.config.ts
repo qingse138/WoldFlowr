@@ -1,0 +1,14 @@
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  testDir: 'e2e',
+  testMatch: 'pwa.spec.ts',
+  workers: 1,
+  timeout: 90_000,
+  expect: { timeout: 15_000 },
+  use: { trace: 'retain-on-failure' },
+  projects: [
+    { name: 'pwa-chromium', use: { ...devices['Desktop Chrome'] } },
+    { name: 'pwa-webkit', use: { ...devices['iPhone 13'], deviceScaleFactor: 2 } },
+  ],
+});
