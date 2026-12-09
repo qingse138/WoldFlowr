@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
@@ -9,7 +10,8 @@ import type { E2EDictFixture } from './dict-fixture';
 
 const build = promisify(execFile);
 const basePath = '/WoldFlowr/';
-export type Release = 'pwa-old' | 'pwa-new' | 'pwa-latest';
+export type Release = 'pwa-old' | 'pwa-new' | 'pwa-latest' | 'pwa-branded' | 'legacy-8ef536f';
+export const legacyDist = process.env.WORDFLOW_8EF536F_DIST;
 const contentTypes: Record<string, string> = {
   '.css': 'text/css',
   '.html': 'text/html; charset=utf-8',
@@ -30,6 +32,24 @@ export interface PagesFixture {
   assetOverride: { path: string; body: Promise<Buffer | string | null> } | null;
 }
 
+async function writeBrandedManifest(builds: string) {
+  const oldManifest = await readFile(join(builds, 'pwa-new', 'manifest.webmanifest'));
+  const manifest = JSON.parse(oldManifest.toString());
+  manifest.short_name = 'WordFlow B';
+  const newManifest = JSON.stringify(manifest);
+  const oldWorker = await readFile(join(builds, 'pwa-new', 'sw.js'), 'utf8');
+  const oldHash = createHash('sha256').update(oldManifest).digest('base64');
+  const entry = oldWorker.match(/"integrity":"([^"]+)","revision":"[^"]+","url":"manifest\.webmanifest"/);
+  if (entry?.[1] !== `sha256-${oldHash}`) throw new Error('Missing manifest integrity in test build');
+  const newHash = createHash('sha256').update(newManifest).digest('base64');
+  const branded = join(builds, 'pwa-branded');
+  await mkdir(branded);
+  await Promise.all([
+    writeFile(join(branded, 'manifest.webmanifest'), newManifest),
+    writeFile(join(branded, 'sw.js'), oldWorker.replace(entry[0], entry[0].replace(oldHash, newHash))),
+  ]);
+}
+
 export const test = baseTest.extend<{ pages: PagesFixture }, { builds: string }>({
   builds: [async ({}, use) => {
     const directory = await mkdtemp(join(tmpdir(), 'wordflow-pwa-'));
@@ -39,6 +59,7 @@ export const test = baseTest.extend<{ pages: PagesFixture }, { builds: string }>
           env: { ...process.env, VITE_BASE_PATH: basePath, VITE_BUILD_ID: release },
         });
       }
+      await writeBrandedManifest(directory);
       await use(directory);
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -75,7 +96,9 @@ export const test = baseTest.extend<{ pages: PagesFixture }, { builds: string }>
       // Serve each build directory like a static Pages artifact.
       const relative = path.slice(basePath.length) || 'index.html';
       const current = fixture.staleIndex && relative === 'index.html' ? 'pwa-old' : fixture.release;
-      const directory = resolve(builds, current);
+      const brandedAsset = relative === 'sw.js' || relative === 'manifest.webmanifest';
+      const releaseDir = current === 'pwa-branded' && !brandedAsset ? 'pwa-new' : current;
+      const directory = current === 'legacy-8ef536f' && legacyDist ? resolve(legacyDist) : resolve(builds, releaseDir);
       try {
         let body: Buffer | string;
         if (fixture.assetOverride?.path === relative) {
