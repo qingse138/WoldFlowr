@@ -21,7 +21,13 @@ export type IconName =
   | 'warning'
   | 'info'
   | 'refresh'
-  | 'note';
+  | 'note'
+  | 'play'
+  | 'clock'
+  | 'sliders'
+  | 'eye'
+  | 'layers'
+  | 'rotateCcw';
 
 export interface IconProps extends SVGProps<SVGSVGElement> {
   name: IconName;
@@ -157,6 +163,46 @@ function renderGlyph(name: IconName) {
         <>
           <rect x="4.5" y="4" width="15" height="16" rx="2.2" />
           <path d="M8 9h8M8 13h8M8 17h5" />
+        </>
+      );
+    case 'play':
+      return <path d="M7.5 5.5 18.5 12l-11 6.5z" />;
+    case 'clock':
+      return (
+        <>
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M12 7.5V12l3.2 2" />
+        </>
+      );
+    case 'sliders':
+      return (
+        <>
+          <path d="M4 7h16M4 12h16M4 17h16" />
+          <circle cx="9" cy="7" r="2" fill="var(--surface)" />
+          <circle cx="15" cy="12" r="2" fill="var(--surface)" />
+          <circle cx="10" cy="17" r="2" fill="var(--surface)" />
+        </>
+      );
+    case 'eye':
+      return (
+        <>
+          <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" />
+          <circle cx="12" cy="12" r="2.8" />
+        </>
+      );
+    case 'layers':
+      return (
+        <>
+          <path d="m12 4 8.5 4.5L12 13 3.5 8.5z" />
+          <path d="m3.5 12.5 8.5 4.5 8.5-4.5" />
+          <path d="m3.5 16.5 8.5 4.5 8.5-4.5" />
+        </>
+      );
+    case 'rotateCcw':
+      return (
+        <>
+          <path d="M5 12a7 7 0 1 0 2-4.9" />
+          <path d="M5 4.5v3.8h3.8" />
         </>
       );
   }
