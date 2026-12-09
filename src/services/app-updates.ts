@@ -4,15 +4,19 @@ import { activateUpdate, readShellStatus, type ShellStatus } from '../pwa/protoc
 import { appRelease } from '../pwa/release';
 
 const workers = import.meta.env.PROD && typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
-const scope = import.meta.env.BASE_URL;
+const scope = workers ? new URL(import.meta.env.BASE_URL, location.href).href : '';
+const scriptURL = workers ? new URL('sw.js', scope).href : '';
 const checkInterval = 5 * 60_000;
 const timeout = 20_000;
+const slowCheck = '无法完成软件更新检查，应用资源仍在后台准备。';
+const failedCheck = '无法完成软件更新检查。请确认网络连接后重新检查。';
 
 type CheckState = 'idle' | 'checking' | 'current' | 'failed';
 interface AppUpdateState {
   supported: boolean;
   online: boolean;
   shellReady: boolean;
+  fallbackBuild: string | null;
   pending: boolean;
   deferred: boolean;
   checking: CheckState;
@@ -24,6 +28,7 @@ let state: AppUpdateState = {
   supported: Boolean(workers),
   online: true,
   shellReady: false,
+  fallbackBuild: null,
   pending: false,
   deferred: false,
   checking: 'idle',
@@ -31,7 +36,7 @@ let state: AppUpdateState = {
   error: null,
 };
 const listeners = new Set<() => void>();
-const observed = new WeakSet<ServiceWorker>();
+const installations = new WeakMap<ServiceWorker, Promise<boolean>>();
 let registration: ServiceWorkerRegistration | undefined;
 let controllerStatus: ShellStatus | undefined;
 let controllerStatusFor: ServiceWorker | null | undefined;
@@ -52,20 +57,42 @@ export function subscribeAppUpdates(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
-function pendingWorker() {
-  if (registration?.waiting?.state === 'installed') return registration.waiting;
-  if (controllerStatusFor === workers?.controller && controllerStatus && controllerStatus.build !== appRelease.build) {
-    return workers?.controller ?? null;
-  }
-  return null;
+function ownWorker(worker: ServiceWorker | null | undefined): worker is ServiceWorker {
+  return Boolean(worker && worker.scriptURL === scriptURL && worker.state !== 'redundant');
 }
 
-function reflectWorkers() {
+function ownController() {
+  const worker = workers?.controller;
+  return ownWorker(worker) && registration?.scope === scope && registration.active === worker ? worker : null;
+}
+
+function ownRegistration(reg: ServiceWorkerRegistration | undefined) {
+  return Boolean(reg && reg.scope === scope && [reg.installing, reg.waiting, reg.active].some(ownWorker));
+}
+
+function verifiedControllerStatus() {
+  const controller = ownController();
+  return controller && controller === controllerStatusFor ? controllerStatus : undefined;
+}
+
+function pendingWorker() {
+  const waiting = registration?.waiting;
+  if (ownWorker(waiting) && waiting.state === 'installed') return waiting;
+  const shell = verifiedControllerStatus();
+  return shell && (shell.targetBuild ?? shell.build) !== appRelease.build ? ownController() : null;
+}
+
+function reflectWorkers(patch: Partial<AppUpdateState> = {}) {
   const pending = pendingWorker();
+  const shell = verifiedControllerStatus();
+  const checking = patch.checking ?? state.checking;
   publish({
-    shellReady: controllerStatusFor === workers?.controller && controllerStatus?.ready === true,
+    ...patch,
+    shellReady: shell?.ready === true,
+    fallbackBuild: shell?.ready && shell.targetReady === false ? shell.build : null,
     pending: pending !== null,
     deferred: pending !== null && pending === deferredWorker,
+    checking: checking === 'current' && (!shell?.ready || shell.targetReady === false) ? 'idle' : checking,
   });
 }
 
@@ -85,7 +112,7 @@ function queryShell(worker: ServiceWorker, repair = false): Promise<ShellStatus>
       resolve(event.data);
     };
     try {
-      worker.postMessage({ type: readShellStatus, repair }, [channel.port2]);
+      worker.postMessage({ type: readShellStatus, repair, clientBuild: appRelease.build }, [channel.port2]);
     } catch (error) {
       finish();
       reject(error);
@@ -95,10 +122,11 @@ function queryShell(worker: ServiceWorker, repair = false): Promise<ShellStatus>
 
 let shellQuery = 0;
 async function inspectShell(repair = false) {
-  const worker = workers?.controller;
+  const worker = ownController();
   const query = ++shellQuery;
   const status = worker ? await queryShell(worker, repair).catch(() => undefined) : undefined;
-  if (worker === workers?.controller && query === shellQuery) {
+  if (worker !== ownController()) return undefined;
+  if (query === shellQuery) {
     controllerStatusFor = worker;
     controllerStatus = status;
     reflectWorkers();
@@ -106,70 +134,104 @@ async function inspectShell(repair = false) {
   return status;
 }
 
-function waitForInstall(worker: ServiceWorker): Promise<void> {
-  return new Promise((resolve, reject) => {
-    function done(error?: Error) {
-      clearTimeout(timer);
-      worker.removeEventListener('statechange', inspect);
-      if (error) reject(error);
-      else resolve();
+function refreshController() {
+  reflectWorkers();
+  void inspectShell().then((shell) => {
+    if (shell?.ready && !state.pending && navigator.onLine && state.checking === 'idle') {
+      reflectWorkers({ checking: 'current' });
     }
-    function inspect() {
-      if (worker.state === 'redundant') done(new Error('Service worker installation failed'));
-      if (['installed', 'activating', 'activated'].includes(worker.state)) done();
-    }
-    const timer = setTimeout(() => done(new Error('Service worker installation timed out')), timeout);
-    worker.addEventListener('statechange', inspect);
-    inspect();
   });
 }
 
 function observeInstall() {
-  const worker = registration?.installing;
-  if (!worker || observed.has(worker)) return;
-  observed.add(worker);
-  void waitForInstall(worker).then(
-    reflectWorkers,
-    () => publish({ checking: 'failed', error: '新版应用资源下载或校验失败。请联网后重新检查更新。' }),
-  );
+  const reg = registration;
+  const worker = reg?.installing;
+  if (!ownWorker(worker)) return;
+  const existing = installations.get(worker);
+  if (existing) return existing;
+
+  // The UI deadline does not end the browser's install or detach this listener.
+  const result = new Promise<boolean>((resolve) => {
+    const inspect = () => {
+      if (worker.state === 'parsed' || worker.state === 'installing') return;
+      worker.removeEventListener('statechange', inspect);
+      resolve(worker.state !== 'redundant');
+    };
+    worker.addEventListener('statechange', inspect);
+    inspect();
+  });
+  installations.set(worker, result);
+  void result.then((installed) => {
+    if (reg !== registration) return;
+    if (installed) {
+      reflectWorkers(state.error === slowCheck ? { checking: 'idle', error: null } : {});
+      refreshController();
+    } else {
+      reflectWorkers({ checking: 'failed', error: '新版应用资源下载或校验失败。请联网后重新检查更新。' });
+    }
+  });
+  return result;
+}
+
+async function resolveRegistration(container: ServiceWorkerContainer) {
+  const match = await container.getRegistration(scope);
+  const reg = match && ownRegistration(match)
+    ? match
+    : await container.register(scriptURL, { scope, updateViaCache: 'none' });
+  if (!reg || reg.scope !== scope) throw new Error('Unexpected service worker scope');
+  if (registration !== reg) {
+    registration?.removeEventListener('updatefound', observeInstall);
+    registration = reg;
+    reg.addEventListener('updatefound', observeInstall);
+  }
+  return reg;
 }
 
 export function checkAppUpdate(manual = true) {
   if (!workers || checkInProgress) return checkInProgress;
   if (!manual && now().getTime() - lastCheck < checkInterval) return;
   lastCheck = now().getTime();
-  publish({ checking: 'checking', error: null });
+  if (manual) deferredWorker = null;
+  reflectWorkers({ checking: 'checking', error: null });
+  const timer = setTimeout(() => {
+    if (state.checking === 'checking') reflectWorkers({ checking: 'failed', error: slowCheck });
+  }, timeout);
   checkInProgress = (async () => {
     try {
-      if (!registration) {
-        registration = await workers.getRegistration(scope) ??
-          await workers.register(`${scope}sw.js`, { scope, updateViaCache: 'none' });
-        registration.addEventListener('updatefound', observeInstall);
-        observeInstall();
+      const reg = await resolveRegistration(workers);
+      let installing = observeInstall();
+      if (!installing && ownWorker(reg.active) && navigator.onLine) {
+        await reg.update();
+        installing = observeInstall();
       }
-      const initialInstall = registration.installing;
-      if (initialInstall) await waitForInstall(initialInstall);
-      if (registration.active && navigator.onLine) {
-        await registration.update();
-        if (registration.installing) await waitForInstall(registration.installing);
+      if (installing && !await installing) throw new Error('Service worker installation failed');
+      if (!ownRegistration(reg)) throw new Error('No valid registration');
+      const shell = await inspectShell(navigator.onLine && (manual || state.fallbackBuild !== null));
+      if (!shell?.ready) {
+        if (installing && !ownController()) {
+          // The first valid install may be between installed and clients.claim().
+          reflectWorkers({ checking: 'idle', error: null });
+          return;
+        }
+        throw new Error('No verified controller shell');
       }
-      const shell = await inspectShell(manual && navigator.onLine);
-      reflectWorkers();
-      if (workers.controller && !shell?.ready) throw new Error('Shell cache is unavailable');
       if (manual && !navigator.onLine && !state.pending) throw new Error('Offline');
-      if (manual) {
-        deferredWorker = null;
-        reflectWorkers();
-      }
-      publish({ checking: navigator.onLine ? 'current' : 'idle' });
+      reflectWorkers({ checking: navigator.onLine ? 'current' : 'idle', error: null });
     } catch {
+      if (!ownRegistration(registration)) {
+        registration?.removeEventListener('updatefound', observeInstall);
+        registration = undefined;
+      }
       await inspectShell();
-      publish({
+      reflectWorkers({
         checking: 'failed',
-        error: '无法完成软件更新检查。请确认网络连接后重新检查。',
+        error: !state.error || state.error === slowCheck ? failedCheck : state.error,
       });
     }
-  })().finally(() => { checkInProgress = undefined; });
+  })().finally(() => {
+    clearTimeout(timer);
+    checkInProgress = undefined;
+  });
   return checkInProgress;
 }
 
@@ -184,13 +246,9 @@ export function startAppUpdates() {
     void checkAppUpdate(false);
   });
   if (!workers) return;
-  workers.addEventListener('controllerchange', () => {
-    reflectWorkers();
-    void inspectShell();
-  });
+  workers.addEventListener('controllerchange', refreshController);
   const onForeground = () => {
-    reflectWorkers();
-    void inspectShell();
+    refreshController();
     void checkAppUpdate(false);
   };
   document.addEventListener('visibilitychange', () => {
@@ -244,12 +302,17 @@ export async function applyAppUpdate() {
   }
   publish({ applying: true, error: null });
   try {
-    if (!(await queryShell(target, navigator.onLine)).ready) throw new Error('Update shell is incomplete');
+    const staged = await queryShell(target, navigator.onLine);
+    if (!(staged.targetReady ?? staged.ready)) throw new Error('Update shell is incomplete');
     if (!canReload()) {
       publish({ error: savedWork });
       return;
     }
     await waitForControl(target, workers);
+    const launched = await queryShell(target);
+    if (!launched.ready || launched.build !== (staged.targetBuild ?? staged.build) || ownController() !== target) {
+      throw new Error('Updated shell cannot launch');
+    }
     if (!canReload()) {
       publish({ error: savedWork });
       return;

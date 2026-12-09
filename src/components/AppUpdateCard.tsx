@@ -28,6 +28,9 @@ export function AppUpdateCard() {
       <Card className={styles.card}>
         <p className={styles.version}>WordFlow {appRelease.version} · 构建 {appRelease.build}</p>
         <p role="status">{offlineStatus}</p>
+        {updates.fallbackBuild && (
+          <p role="status">可从备用构建 {updates.fallbackBuild} 离线启动。联网后可修复新版。</p>
+        )}
         {updates.supported && (
           <>
             {updates.pending && (
