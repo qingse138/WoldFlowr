@@ -1,6 +1,7 @@
 import { Dexie } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { runDataWrite, type DataGeneration } from './data-generation';
 import { now } from '../lib/clock';
 import { wordDistanceWithinTwo } from '../lib/word-distance';
 import { createWordId, getWordSpelling, matchWordId, normalizeWordForMatch } from '../lib/word-identity';
@@ -268,7 +269,7 @@ export function createDictionaryService(database: WordFlowDatabase) {
     throw new DictionaryError('VERSION_CHANGED', 'The dictionary changed during search. Please retry.');
   }
 
-  async function saveCustomWord(input: CustomWordInput, expected?: CustomWord | null): Promise<CustomWord> {
+  async function saveCustomWord(input: CustomWordInput, expected?: CustomWord | null, generation: DataGeneration = 0): Promise<CustomWord> {
     const word = cleanWord(input.word);
     if (typeof input.translation !== 'string' ||
       [input.definition, input.phonetic, input.partOfSpeech].some((value) => value !== undefined && typeof value !== 'string')) {
@@ -282,11 +283,11 @@ export function createDictionaryService(database: WordFlowDatabase) {
       partOfSpeech: input.partOfSpeech?.trim() ?? '',
     };
     if (expected === undefined) {
-      await database.customWords.put(entry);
+      await runDataWrite(database, generation, [database.customWords], () => database.customWords.put(entry));
       return entry;
     }
 
-    await database.transaction('rw', database.customWords, async () => {
+    await runDataWrite(database, generation, [database.customWords], async () => {
       const current = await database.customWords.get(entry.id);
       // The details view hides import placeholders when a matching dictionary entry exists.
       const unchanged = expected === null
@@ -304,9 +305,9 @@ export function createDictionaryService(database: WordFlowDatabase) {
     return entry;
   }
 
-  async function deleteCustomWord(wordId: WordId): Promise<boolean> {
+  async function deleteCustomWord(wordId: WordId, generation: DataGeneration = 0): Promise<boolean> {
     validateWordId(wordId);
-    return database.transaction('rw', wordIdentityTables(database), async () => {
+    return runDataWrite(database, generation, wordIdentityTables(database), async () => {
       if (!await database.customWords.get(wordId)) return false;
       const version = (await database.dictionaryImports.get('builtin'))?.activeVersion;
       const hasBuiltin = version && await database.dictionary.get([version, wordId]);
@@ -318,7 +319,7 @@ export function createDictionaryService(database: WordFlowDatabase) {
     });
   }
 
-  async function saveWordNote(wordId: WordId, input: WordNoteInput): Promise<WordNote> {
+  async function saveWordNote(wordId: WordId, input: WordNoteInput, generation: DataGeneration = 0): Promise<WordNote> {
     validateWordId(wordId);
     if (typeof input.text !== 'string' || !Array.isArray(input.examples) ||
       input.examples.some((example) => typeof example !== 'string')) {
@@ -333,16 +334,16 @@ export function createDictionaryService(database: WordFlowDatabase) {
     if (!note.text && note.examples.length === 0) {
       throw new DictionaryError('INVALID_INPUT', 'A note needs text or at least one example sentence.');
     }
-    await database.wordNotes.put(note);
+    await runDataWrite(database, generation, [database.wordNotes], () => database.wordNotes.put(note));
     return note;
   }
 
-  function deleteWordNote(wordId: WordId): Promise<void>;
-  function deleteWordNote(wordId: WordId, expected: WordNote): Promise<boolean>;
-  async function deleteWordNote(wordId: WordId, expected?: WordNote): Promise<void | boolean> {
+  function deleteWordNote(wordId: WordId, expected?: undefined, generation?: DataGeneration): Promise<void>;
+  function deleteWordNote(wordId: WordId, expected: WordNote, generation?: DataGeneration): Promise<boolean>;
+  async function deleteWordNote(wordId: WordId, expected?: WordNote, generation: DataGeneration = 0): Promise<void | boolean> {
     validateWordId(wordId);
     if (!expected) {
-      await database.wordNotes.delete(wordId);
+      await runDataWrite(database, generation, [database.wordNotes], () => database.wordNotes.delete(wordId));
       return;
     }
 
@@ -350,7 +351,7 @@ export function createDictionaryService(database: WordFlowDatabase) {
       throw new DictionaryError('INVALID_INPUT', 'The note does not match the word identity.');
     }
 
-    return database.transaction('rw', database.wordNotes, async () => {
+    return runDataWrite(database, generation, [database.wordNotes], async () => {
       const current = await database.wordNotes.get(wordId);
       if (!current) return true;
       if (current.updatedAt !== expected.updatedAt || current.text !== expected.text ||

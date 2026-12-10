@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import { expect, it } from 'vitest';
-import { WordFlowDatabase } from '../db/database';
+import { userStore, WordFlowDatabase } from '../db/database';
 import { createWordId } from '../lib/word-identity';
 import { createDictionaryService } from './dictionary';
 import { createWordbookService } from './wordbooks';
@@ -17,7 +17,7 @@ it('matches, adds and imports identities without walking tens of thousands of re
         ...core,
         table(name) {
           const table = core.table(name);
-          if (name !== 'recallReviews' && name !== 'spellingReviews') return table;
+          if (name !== userStore('recallReviews') && name !== userStore('spellingReviews')) return table;
           return {
             ...table,
             openCursor(request) {

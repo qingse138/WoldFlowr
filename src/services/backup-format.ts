@@ -1,8 +1,9 @@
+import { DEFAULT_MAXIMUM_INTERVAL, S_MAX, S_MIN, defaultLearningSteps, defaultRelearningSteps } from 'ts-fsrs';
 import { databaseVersion } from '../db/database';
 import { validRetention } from '../lib/recall-policy';
 import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
 import type { BackupPreview, BackupTables } from '../types/backup';
-import type { FsrsCardState, LearningSession, WordId } from '../types';
+import type { CustomWord, FsrsCardState, LearningSession, RecallCard, WordId } from '../types';
 
 export const backupTableNames = [
   'customWords', 'wordNotes', 'wordbooks', 'wordbookMembers', 'recallCards', 'recallReviews',
@@ -10,7 +11,7 @@ export const backupTableNames = [
 ] as const satisfies readonly (keyof BackupTables)[];
 
 type BackupVersion = Pick<BackupPreview, 'formatVersion' | 'databaseVersion'>;
-export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 1, databaseVersion });
+export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 2, databaseVersion });
 const format = 'wordflow-backup';
 const algorithm = 'SHA-256';
 
@@ -59,11 +60,9 @@ function wordId(value: unknown): value is WordId {
 
 const task = oneOf('new', 'review', 'earlyReview');
 const targets = { newWordTarget: whole, reviewTarget: whole, spellingTarget: whole };
-// Format v1 stores FSRS-6 memory state.
-const maxStability = 36_500;
 const fsrsFields = record({
   state: oneOf('new', 'learning', 'review', 'relearning'), dueAt: timestamp, lastReviewAt: nullable(timestamp),
-  stability: nonnegative, difficulty: nonnegative, elapsedDays: nonnegative, scheduledDays: nonnegative,
+  stability: nonnegative, difficulty: nonnegative, elapsedDays: whole, scheduledDays: whole,
   learningSteps: whole, reps: whole, lapses: whole,
 });
 function fsrs(value: unknown) {
@@ -71,10 +70,29 @@ function fsrs(value: unknown) {
   const card = value as FsrsCardState;
   if (card.state === 'new') {
     return card.stability === 0 && card.difficulty === 0 && card.lastReviewAt === null &&
-      card.reps === 0 && card.lapses === 0;
+      card.reps === 0 && card.lapses === 0 && card.elapsedDays === 0 &&
+      card.scheduledDays === 0 && card.learningSteps === 0;
   }
-  return card.stability > 0 && card.stability <= maxStability && card.difficulty >= 1 && card.difficulty <= 10 &&
-    card.lastReviewAt !== null && card.reps > 0 && card.lapses <= card.reps;
+  if (card.stability < S_MIN || card.stability > S_MAX || card.difficulty < 1 || card.difficulty > 10 ||
+      card.lastReviewAt === null || card.dueAt <= card.lastReviewAt || card.reps === 0 || card.lapses >= card.reps) return false;
+  if (card.state === 'review') {
+    return card.learningSteps === 0 && card.scheduledDays >= 1 && card.scheduledDays <= DEFAULT_MAXIMUM_INTERVAL;
+  }
+  if (card.state === 'learning') {
+    return card.lapses === 0 && card.scheduledDays === 0 && card.learningSteps < defaultLearningSteps.length;
+  }
+  return card.lapses > 0 && card.scheduledDays === 0 && card.learningSteps < defaultRelearningSteps.length;
+}
+
+const recallCardFields = record({
+  wordId, fsrs, firstLearnedAt: nullable(timestamp), learningCount: whole, reviewCount: whole,
+});
+function recallCard(value: unknown) {
+  if (!recallCardFields(value)) return false;
+  const row = value as RecallCard;
+  return row.fsrs.state === 'new'
+    ? row.firstLearnedAt === null && row.learningCount === 0 && row.reviewCount === 0
+    : row.firstLearnedAt !== null && row.learningCount > 0 && row.learningCount + row.reviewCount === row.fsrs.reps;
 }
 
 const reviewFields = { id: isNonblank, wordId, sessionId: isNonblank, studyDate, reviewedAt: timestamp };
@@ -93,16 +111,18 @@ function session(value: unknown) {
   const row = value as LearningSession;
   return row.status === 'active'
     ? row.completedAt === null && row.position < row.queue.length
-    : row.completedAt !== null && row.position <= row.queue.length;
+    : row.completedAt === row.updatedAt && row.position === row.queue.length;
 }
 
+const customTextFields = ['definition', 'phonetic', 'partOfSpeech'] as const;
+const optionalText = (value: unknown) => value === undefined || isString(value);
 const rowChecks = {
   customWords: record({ id: wordId, word: isNonblank, normalizedWord: isString, translation: isString },
-    { definition: isString, phonetic: isString, partOfSpeech: isString }),
+    { definition: optionalText, phonetic: optionalText, partOfSpeech: optionalText }),
   wordNotes: record({ wordId, text: isString, examples: arrayOf(isString), updatedAt: timestamp }),
   wordbooks: record({ id: isNonblank, name: isNonblank, createdAt: timestamp }),
   wordbookMembers: record({ wordbookId: isNonblank, wordId, position: whole }),
-  recallCards: record({ wordId, fsrs, firstLearnedAt: nullable(timestamp), learningCount: whole, reviewCount: whole }),
+  recallCards: recallCard,
   recallReviews: record({ ...reviewFields, task, rating: oneOf('Again', 'Hard', 'Good', 'Easy') }),
   spellingCards: record({ wordId, fsrs, status: oneOf('unpracticed', 'incorrect', 'correct', 'mastered'),
     consecutiveFirstTryWithoutHints: whole }),
@@ -160,17 +180,48 @@ export function validateBackupTables(value: unknown): asserts value is BackupTab
   // History may retain a deleted book, removed member or reset card. Word IDs can
   // also refer to a dictionary revision that has never been installed on this device.
   const sessionModes = new Map(tables.learningSessions.map(row => [row.id, row.mode]));
-  if (tables.recallReviews.some(row => sessionModes.get(row.sessionId) !== 'recall') ||
-      tables.spellingReviews.some(row => sessionModes.get(row.sessionId) !== 'spelling')) {
-    invalidData('评分记录引用了缺失或类型不符的学习会话。');
+  if (tables.recallReviews.some(row => sessionModes.get(row.sessionId) === 'spelling') ||
+      tables.spellingReviews.some(row => sessionModes.get(row.sessionId) === 'recall')) {
+    invalidData('评分记录与现存学习会话的模式不符。');
   }
 }
 
-/** Object keys are sorted recursively. Array order is significant in v1. */
+/** Object keys are sorted recursively. Array order is significant. */
 export function canonicalBackupJson(value: unknown): string {
   return JSON.stringify(value, (_key, entry: unknown) => isObject(entry)
     ? Object.fromEntries(Object.keys(entry).sort().map(key => [key, entry[key]]))
     : entry);
+}
+
+function wireBackupTables(tables: BackupTables) {
+  const customWords = tables.customWords.map(row => {
+    const wire: Record<string, unknown> = { ...row };
+    for (const field of customTextFields) {
+      if (Object.hasOwn(row, field) && row[field] === undefined) wire[field] = null;
+    }
+    return wire;
+  });
+  return { ...tables, customWords };
+}
+
+export function compareBackupSnapshot(tables: BackupTables) {
+  validateBackupTables(tables);
+  return canonicalBackupJson(wireBackupTables(tables));
+}
+
+function decodeCustomWords(tables: unknown, acceptsUndefinedMarker: boolean): unknown {
+  if (!isObject(tables) || !Array.isArray(tables.customWords)) return tables;
+  return {
+    ...tables,
+    customWords: tables.customWords.map((value: unknown) => {
+      if (!isObject(value) || !acceptsUndefinedMarker) return value;
+      const row = { ...value };
+      for (const field of customTextFields) {
+        if (row[field] === null) (row as Partial<CustomWord>)[field] = undefined;
+      }
+      return row;
+    }),
+  };
 }
 
 export async function backupDigest(value: unknown): Promise<string> {
@@ -190,7 +241,12 @@ export interface BackupMigration {
   migrate: (tables: unknown) => unknown;
 }
 
-const backupMigrations: readonly BackupMigration[] = [];
+const backupMigrations: readonly BackupMigration[] = [{
+  from: { formatVersion: 1, databaseVersion: 1 },
+  to: currentBackupVersion,
+  // v1 has only omitted or string-valued optional text.
+  migrate: tables => tables,
+}];
 
 export function backupMigrationPath(source: BackupVersion, target: BackupVersion,
     migrations: readonly BackupMigration[] = backupMigrations): BackupMigration[] {
@@ -212,7 +268,8 @@ export function backupMigrationPath(source: BackupVersion, target: BackupVersion
 
 export async function encodeBackup(tables: BackupTables, appVersion: string, exportedAt: number) {
   validateBackupTables(tables);
-  const payload = { format, ...currentBackupVersion, appVersion, exportedAt, counts: countRows(tables), tables };
+  const payload = { format, ...currentBackupVersion, appVersion, exportedAt, counts: countRows(tables),
+    tables: wireBackupTables(tables) };
   const sha256 = await backupDigest(payload);
   return JSON.stringify({ ...payload, integrity: { algorithm, sha256 } });
 }
@@ -258,7 +315,8 @@ export async function decodeBackup(text: string, migrations: readonly BackupMigr
   }
   if (integrity.sha256 !== digest) throw new BackupError('integrity-mismatch', '备份完整性校验失败，文件内容可能已损坏。');
 
-  const tables = path.reduce((data, migration) => migration.migrate(data), payload.tables);
+  const sourceTables = decodeCustomWords(payload.tables, formatVersion === 2);
+  const tables = path.reduce((data, migration) => migration.migrate(data), sourceTables);
   validateBackupTables(tables);
   return {
     preview: { formatVersion, databaseVersion, appVersion: payload.appVersion as string,

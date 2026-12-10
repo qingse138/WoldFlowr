@@ -16,7 +16,7 @@ export async function resetDb(): Promise<void> {
   if (typeof window !== 'undefined') {
     window.scrollTo = () => {};
   }
-  await Promise.all(db.tables.map((table) => table.clear()));
+  await Promise.all(db.tables.filter(table => table.name !== 'runtimeState').map(table => table.clear()));
 }
 
 export async function seedDictionary(

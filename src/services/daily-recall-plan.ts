@@ -1,5 +1,6 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { runDataWrite, type DataGeneration } from './data-generation';
 import { now } from '../lib/clock';
 import { defaultRecallTargets, recallDayProgress, recallSource } from '../lib/recall-policy';
 import { studyDateAt } from '../lib/study-day';
@@ -90,9 +91,9 @@ export function createDailyRecallPlanService(database: WordFlowDatabase, clock =
     });
   }
 
-  async function updateDailyRecallPlan(patch: Partial<RecallTargets>, expectedStudyDate?: StudyDate): Promise<DailyRecallPlan> {
+  async function updateDailyRecallPlan(patch: Partial<RecallTargets>, expectedStudyDate?: StudyDate, generation: DataGeneration = 0): Promise<DailyRecallPlan> {
     const changes = validateChanges(patch);
-    return database.transaction('rw', recallDayTables(database), async () => {
+    return runDataWrite(database, generation, recallDayTables(database), async () => {
       const settings = await readAppSettings(database);
       const studyDate = studyDateAt(clock(), settings.dayBoundaryMinutes);
       if (expectedStudyDate !== undefined && expectedStudyDate !== studyDate) {

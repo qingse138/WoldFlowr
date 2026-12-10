@@ -42,5 +42,5 @@ export interface RestorePreparation {
 }
 
 export type RestoreResult =
-  | { status: 'restored' }
+  | { status: 'restored'; syncWarning?: true }
   | { status: 'confirmation-expired'; preparation: RestorePreparation };
