@@ -21,6 +21,8 @@ interface StoredDictionaryEntry extends DictionaryEntry {
   version: string;
 }
 
+export const databaseVersion = 1;
+
 export class WordFlowDatabase extends Dexie {
   declare dictionary: Table<StoredDictionaryEntry, [string, WordId]>;
   declare dictionaryImports: EntityTable<DictionaryImportState, 'id'>;

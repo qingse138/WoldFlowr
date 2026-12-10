@@ -1,0 +1,278 @@
+import { Dexie } from 'dexie';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { WordFlowDatabase } from '../db/database';
+import { activateDictionaryVersion, commitDictionaryShard, stageDictionaryVersion } from '../db/dictionary-import';
+import { hasAppWrites } from '../lib/app-writes';
+import { createFsrsAdapter } from '../lib/fsrs';
+import { studyDateAt } from '../lib/study-day';
+import type { LearningSession } from '../types';
+import type { BackupPreview, BackupTables } from '../types/backup';
+import { createBackupService, isBackupReminderDue } from './backup';
+import { backupDigest, backupMigrationPath, backupTableNames, currentBackupVersion } from './backup-format';
+import { createDailyRecallPlanService } from './daily-recall-plan';
+import { createDictionaryService } from './dictionary';
+import { createRecallResetService } from './recall-reset';
+import { createRecallSessionService } from './recall-sessions';
+import { createSettingsService } from './settings';
+import { createWordImportService } from './word-import';
+import { createWordbookService } from './wordbooks';
+
+type Document = BackupPreview & { format: string; tables: BackupTables; integrity: { algorithm: string; sha256: string } };
+const at = new Date('2026-12-10T12:00:00');
+const wordId = 'word:v1:Alpha';
+const clock = () => at;
+let source: WordFlowDatabase;
+let target: WordFlowDatabase;
+let origin: ReturnType<typeof createBackupService>;
+let receiver: ReturnType<typeof createBackupService>;
+
+beforeEach(() => {
+  source = new WordFlowDatabase('source-backup-test');
+  target = new WordFlowDatabase('target-backup-test');
+  origin = createBackupService(source, clock, '0.2.0');
+  receiver = createBackupService(target, clock, '0.2.1');
+});
+afterEach(async () => {
+  await Promise.all([source.delete(), target.delete()]);
+});
+
+async function seedLearning(database: WordFlowDatabase, name: string) {
+  const { id } = await createWordbookService(database).createWordbook(name);
+  await createWordImportService(database).importWords(id, ['Alpha', 'Beta']);
+  await createDictionaryService(database).saveWordNote(wordId, { text: name, examples: ['An example.'] });
+  await createDailyRecallPlanService(database, clock).updateDailyRecallPlan({ newWordTarget: 2 });
+  await createSettingsService(database).updateSettings({ backupReminderDays: 14, desiredRetention: 0.88 });
+  const recall = createRecallSessionService(database, clock);
+  const session = await recall.startRecallSession(id);
+  if (session?.state !== 'ready') throw new Error('Expected an active recall session');
+  await recall.rateRecall({ sessionId: session.session.id, operationId: session.current.operationId,
+    rating: 'Good', activeDurationMs: 12_345 });
+
+  // Spelling business logic is a later phase. Use the existing public row types
+  // and scheduler to exercise persistence of spelling reviews and checkpoints.
+  const adapter = await createFsrsAdapter();
+  const fsrs = adapter.review(wordId, adapter.newCard(wordId, at), 'Good', at);
+  const studyDate = studyDateAt(at);
+  await database.spellingCards.add({ wordId, fsrs, status: 'correct', consecutiveFirstTryWithoutHints: 1 });
+  const spellingSession: LearningSession = {
+    id: 'spelling-session', wordbookId: id, studyDate, mode: 'spelling', spellingMode: 'dictation',
+    scope: 'wordbook', status: 'active', completedAt: null, startedAt: +at, updatedAt: +at,
+    queue: [wordId, 'word:v1:Beta'], position: 1, activeDurationMs: 456,
+  };
+  await database.learningSessions.add(spellingSession);
+  await database.spellingReviews.add({ id: 'spelling-review', wordId, sessionId: 'spelling-session', studyDate,
+    rating: 'Good', reviewedAt: +at });
+  return { id, recallId: session.session.id };
+}
+
+async function readStores(database: WordFlowDatabase, names = [...backupTableNames] as string[]) {
+  return Object.fromEntries(await Promise.all(names.map(async name => [name, await database.table(name).toArray()] as const)));
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function seedDictionary(database: WordFlowDatabase) {
+  await stageDictionaryVersion(database, undefined, 'local', [{ id: 'piece', entryCount: 1 }]);
+  await commitDictionaryShard(database, 'local', 'piece', [{
+    word: 'local', translation: '本地', definition: '', phonetic: '', partOfSpeech: '', tags: [],
+    inflections: [], collins: 0, oxford: false,
+  }]);
+  await activateDictionaryVersion(database, 'local');
+}
+
+async function prepare() {
+  const file = await origin.exportBackup();
+  return receiver.prepareRestore(await receiver.validateBackup(file.text));
+}
+
+describe('complete backup and atomic restore', () => {
+  it('round-trips all eleven raw stores after clearing them, preserving live checkpoints and both FSRS cards', async () => {
+    const { recallId } = await seedLearning(source, '原设备');
+    await seedDictionary(source);
+    const expected = await readStores(source);
+    expect(Object.values(expected).every(rows => rows.length > 0)).toBe(true);
+    const file = await origin.exportBackup();
+    const { preview } = await origin.validateBackup(file.text);
+    expect(preview).toMatchObject({ ...currentBackupVersion, appVersion: '0.2.0', exportedAt: +at,
+      counts: { wordbooks: 1, recallReviews: 1, spellingReviews: 1 } });
+    expect(Object.keys((JSON.parse(file.text) as Document).tables).sort()).toEqual([...backupTableNames].sort());
+
+    const dictionary = await readStores(source, ['dictionary', 'dictionaryImports']);
+    await source.transaction('rw', backupTableNames.map(name => source.table(name)), async () => {
+      for (const name of backupTableNames) await source.table(name).clear();
+    });
+    expect(Object.values(await readStores(source)).every(rows => rows.length === 0)).toBe(true);
+    const protection = await origin.prepareRestore(await origin.validateBackup(file.text));
+    expect((await origin.validateBackup(protection.protectionBackup.text)).preview.counts.wordbooks).toBe(0);
+    await expect(origin.restoreBackup(protection, true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(source)).toEqual(expected);
+    expect(await readStores(source, ['dictionary', 'dictionaryImports'])).toEqual(dictionary);
+    await expect(createRecallSessionService(source, clock).getRecallSession(recallId))
+      .resolves.toMatchObject({ state: 'ready', session: { position: 1 }, current: { wordId: 'word:v1:Beta' } });
+  });
+
+  it('restores a v1 file on a fresh device and accepts history after a reset and deleted book', async () => {
+    const { id, recallId } = await seedLearning(source, '即将删除');
+    const reset = createRecallResetService(source, clock);
+    const preview = await reset.previewRecallReset(id, [wordId]);
+    await reset.resetWordRecall({ ...preview, confirmed: true });
+    await createWordbookService(source).deleteWordbook(id);
+    expect(await source.recallCards.count()).toBe(0);
+    expect(await source.recallReviews.count()).toBe(1);
+    expect(await source.learningSessions.get(recallId)).toMatchObject({ wordbookId: id });
+    await expect(receiver.restoreBackup(await prepare(), true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(await readStores(source));
+    expect(await target.dictionary.count()).toBe(0);
+  });
+
+  it('preserves known optional settings as stored and lets the settings service supply defaults', async () => {
+    await source.table('settings').add({ id: 'app', theme: 'dark' });
+    await receiver.restoreBackup(await prepare(), true);
+    expect(await target.settings.toArray()).toEqual([{ id: 'app', theme: 'dark' }]);
+    expect(await createSettingsService(target).getSettings()).toMatchObject({
+      theme: 'dark', backupReminderDays: 7, lastBackupAt: null,
+    });
+  });
+
+  it('never writes for preview or cancellation and replaces protection after a concurrent settings and note write', async () => {
+    await seedLearning(source, '来源');
+    await seedLearning(target, '原词本');
+    const before = await readStores(target);
+    const protection = await prepare();
+    expect(await readStores(target)).toEqual(before);
+    await expect(receiver.restoreBackup({ ...protection }, true)).rejects.toMatchObject({ code: 'confirmation-required' });
+
+    const otherTab = new WordFlowDatabase(target.name);
+    try {
+      await createSettingsService(otherTab).updateSettings({ theme: 'dark' });
+      await createDictionaryService(otherTab).saveWordNote(wordId, { text: '另一标签页的新笔记', examples: [] });
+    } finally {
+      otherTab.close();
+    }
+    const changed = await readStores(target);
+    const result = await receiver.restoreBackup(protection, true);
+    expect(result.status).toBe('confirmation-expired');
+    if (result.status !== 'confirmation-expired') throw new Error('Expected new protection backup');
+    expect((JSON.parse(result.preparation.protectionBackup.text) as Document).tables).toEqual(changed);
+    expect(await readStores(target)).toEqual(changed);
+    await expect(receiver.restoreBackup(protection, true)).rejects.toMatchObject({ code: 'confirmation-required' });
+    await expect(receiver.restoreBackup(result.preparation, true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(await readStores(source));
+  });
+
+  it('rolls back every changed store when the last store fails and releases update protection', async () => {
+    await seedLearning(source, '来源');
+    await seedLearning(target, '目标');
+    const before = await readStores(target);
+    const protection = await prepare();
+    const fail = () => { throw new Error('injected settings write failure'); };
+    target.settings.hook('creating', fail);
+    try {
+      const pending = receiver.restoreBackup(protection, true);
+      expect(hasAppWrites()).toBe(true);
+      await expect(pending).rejects.toThrow('injected settings write failure');
+      expect(hasAppWrites()).toBe(false);
+      expect(await readStores(target)).toEqual(before);
+    } finally {
+      target.settings.hook('creating').unsubscribe(fail);
+    }
+  });
+
+  it('uses one read snapshot when a writer spans wordbooks and settings', async () => {
+    await seedLearning(source, '原词本');
+    const otherTab = new WordFlowDatabase(source.name);
+    const changed = deferred();
+    const finish = deferred();
+    const write = otherTab.transaction('rw', [otherTab.wordbooks, otherTab.settings], async () => {
+      await otherTab.wordbooks.add({ id: 'new', name: '新词本', createdAt: +at });
+      changed.resolve();
+      await Dexie.waitFor(finish.promise);
+      await otherTab.settings.update('app', { activeWordbookId: 'new' });
+    });
+    try {
+      await changed.promise;
+      const backup = origin.exportBackup();
+      finish.resolve();
+      await write;
+      const { tables } = JSON.parse((await backup).text) as Document;
+      expect(tables.settings[0]?.activeWordbookId).toBe('new');
+      expect(tables.wordbooks.map(book => book.id)).toContain('new');
+    } finally {
+      finish.resolve();
+      await write;
+      otherTab.close();
+    }
+  });
+
+  it('records the snapshot time only after an issued export is explicitly acknowledged', async () => {
+    let time = +at;
+    const service = createBackupService(source, () => new Date(time));
+    const old = await service.exportBackup();
+    time += 1000;
+    const latest = await service.exportBackup();
+    expect(await source.settings.count()).toBe(0);
+    await expect(service.confirmBackupSaved({ ...latest }, true)).rejects.toMatchObject({ code: 'confirmation-required' });
+    await service.confirmBackupSaved(latest, true);
+    await service.confirmBackupSaved(old, true);
+    expect(await source.settings.get('app')).toMatchObject({ lastBackupAt: time, backupReminderDays: 7 });
+    expect(isBackupReminderDue({ lastBackupAt: time, backupReminderDays: 2 }, new Date(time + 172_800_000))).toBe(false);
+    expect(isBackupReminderDue({ lastBackupAt: time, backupReminderDays: 2 }, new Date(time + 172_800_001))).toBe(true);
+  });
+});
+
+describe('backup format validation', () => {
+  it('distinguishes malformed JSON, another format, a future version and a bad digest', async () => {
+    await seedLearning(source, 'WordFlow');
+    const { text } = await origin.exportBackup();
+    await expect(receiver.validateBackup(text.slice(0, -9))).rejects.toMatchObject({ code: 'invalid-json' });
+    await expect(receiver.validateBackup('{"tables":{}}')).rejects.toMatchObject({ code: 'invalid-format' });
+    for (const field of ['formatVersion', 'databaseVersion']) {
+      await expect(receiver.validateBackup(JSON.stringify({ ...JSON.parse(text), [field]: 99 })))
+        .rejects.toMatchObject({ code: 'incompatible-version' });
+    }
+    await expect(receiver.validateBackup(text.replace('"0.2.0"', '"0.2.9"')))
+      .rejects.toMatchObject({ code: 'integrity-mismatch' });
+    await expect(receiver.validateBackup('\uFEFF' + JSON.stringify(JSON.parse(text), null, 2))).resolves.toBeDefined();
+    expect(await readStores(target)).toEqual(Object.fromEntries(backupTableNames.map(name => [name, []])));
+  });
+
+  it.each<[string, (tables: BackupTables) => void]>([
+    ['复合主键重复', tables => { tables.wordbookMembers.push(tables.wordbookMembers[0]); }],
+    ['不存在的成员词本', tables => { tables.wordbookMembers[0].wordbookId = 'missing'; }],
+    ['会话断点越界', tables => { tables.learningSessions[0].position = 100; }],
+    ['评分归属的会话不存在', tables => { tables.recallReviews[0].sessionId = 'missing'; }],
+    ['拼写禁用 Easy', tables => { Object.assign(tables.spellingReviews[0], { rating: 'Easy' }); }],
+    ['FSRS 稳定性非法', tables => { tables.recallCards[0].fsrs.stability = -1; }],
+    ['FSRS 难度非法', tables => { tables.spellingCards[0].fsrs.difficulty = 11; }],
+    ['学习日期无效', tables => { tables.dailyPlans[0].studyDate = '2026-02-30'; }],
+    ['设置无效', tables => { tables.settings[0].desiredRetention = 1; }],
+  ])('即使摘要匹配也拒绝：%s', async (_name, corrupt) => {
+    await seedLearning(source, 'WordFlow');
+    const { integrity, ...payload } = JSON.parse((await origin.exportBackup()).text) as Document;
+    corrupt(payload.tables);
+    const counts = Object.fromEntries(backupTableNames.map(name => [name, payload.tables[name].length]));
+    const changed = { ...payload, counts };
+    await expect(receiver.validateBackup(JSON.stringify({
+      ...changed, integrity: { ...integrity, sha256: await backupDigest(changed) },
+    }))).rejects.toMatchObject({ code: 'invalid-data' });
+  });
+
+  it('builds a migration path across independent version numbers and rejects missing or cyclic steps', () => {
+    const v1 = { formatVersion: 1, databaseVersion: 1 };
+    const nextFormat = { formatVersion: 2, databaseVersion: 1 };
+    const nextDatabase = { formatVersion: 2, databaseVersion: 2 };
+    const steps = [
+      { from: v1, to: nextFormat, migrate: (data: unknown) => [data] },
+      { from: nextFormat, to: nextDatabase, migrate: (data: unknown) => ({ data }) },
+    ];
+    const path = backupMigrationPath(v1, nextDatabase, steps);
+    expect(path.reduce((data, step) => step.migrate(data), 'example' as unknown)).toEqual({ data: ['example'] });
+    expect(backupMigrationPath(v1, v1)).toEqual([]);
+    expect(() => backupMigrationPath(v1, nextDatabase, steps.slice(0, 1))).toThrow();
+    expect(() => backupMigrationPath(v1, nextDatabase, [{ ...steps[0], to: v1 }, ...steps])).toThrow();
+  });
+});
