@@ -23,6 +23,13 @@
 - **词典与备份**。词典行使用 `[version+id]`，小写候选按 `[version+normalizedWord]` 查找。设备本地 `dictionaryImports` 保存当前有效版本、待导入版本、预期分片及已提交检查点。分片的数据和检查点同一事务提交。后续导入须在所有预期分片成功后切换有效版本。用户备份和恢复的表清单排除 `dictionary`、`dictionaryImports`，恢复用户数据时保留这两张表。
 - **计划与会话**。设置中的 `defaultDailyTargets` 提供默认目标，`null` 表示尚未配置。`DailyPlan` 保存某个学习日的目标。会话保存起始单词本、学习范围、队列、位置、状态和更新时间，拼写会话另存训练模式。跨本背诵仍保留起始单词本，以区分当时选中的单词本与复习范围。
 
+## 用户数据写入保护
+
+- 从 `src/services/data-generation.ts` 导入 `getDataGeneration()`、`DataGeneration` 和 `DataGenerationError`。在取得业务状态或形成操作意图前读取代次，为表单、确认框、评分和异步流程保留原值。React 入口通过 `useDataGeneration()` 获取当前路由挂载时的代次。
+- 将该代次作为业务写入函数最后一个参数。可选参数在代次之前时用 `undefined` 跳过。仍使用原先调用方式的客户端只兼容初始代次 0，写入在恢复后会明确失败。`getRecallSession` 可以隐式写回检查点，调用方同样需传入代次。
+- 核心层使用 `runDataWrite(database, generation, tables, work)` 建立写事务，将元数据表与业务表锁在同一事务内，并在任何业务写入前核对代次。旧代次返回 `DataGenerationError` 的 `generation-changed`，不得用新代次重试旧意图。今日巩固、拼写和统计沿用此契约。
+- Dexie v2 在同一升级事务内迁移 11 张用户表并初始化代次。数据库对象的逻辑表属性指向 `user2_*` 物理表。旧名称保留为隔离表，旧构建重开后只写隔离表。元数据 `runtimeState` 从各版本备份中排除。恢复成功时推进代次，写入失败时用户表及代次同时回滚。
+
 ## 查词与个人内容
 
 从 `src/services/dictionary.ts` 导入。
@@ -57,11 +64,11 @@ lookupWord(word: string): Promise<WordLookupResult>
 getWordDetails(wordId: WordId): Promise<WordDetails | null>
 searchWordsByPrefix(prefix: string, options?: WordSearchOptions): Promise<WordSearchHit[]>
 searchWordsFuzzy(word: string, options?: WordSearchOptions): Promise<FuzzyWordSearchHit[]>
-saveCustomWord(input: CustomWordInput, expected?: CustomWord | null): Promise<CustomWord>
-deleteCustomWord(wordId: WordId): Promise<boolean>
-saveWordNote(wordId: WordId, input: WordNoteInput): Promise<WordNote>
-deleteWordNote(wordId: WordId): Promise<void>
-deleteWordNote(wordId: WordId, expected: WordNote): Promise<boolean>
+saveCustomWord(input: CustomWordInput, expected?: CustomWord | null, generation?: DataGeneration): Promise<CustomWord>
+deleteCustomWord(wordId: WordId, generation?: DataGeneration): Promise<boolean>
+saveWordNote(wordId: WordId, input: WordNoteInput, generation?: DataGeneration): Promise<WordNote>
+deleteWordNote(wordId: WordId, expected?: undefined, generation?: DataGeneration): Promise<void>
+deleteWordNote(wordId: WordId, expected: WordNote, generation?: DataGeneration): Promise<boolean>
 ```
 
 - `lookupWord` 优先返回精确拼写，随后尝试唯一的大小写候选。多个候选时以 `kind: 'ambiguous'` 返回所有候选，界面应让用户选择具体的 `wordId`。已保存的成员、学习数据及个人内容中的标识也参与匹配。
@@ -83,13 +90,13 @@ if (lookup.kind === 'ambiguous') {
   showCustomWordEditor('Us')
 }
 
-await saveWordNote(selectedWordId, { text: '复习用法', examples: userExamples })
+await saveWordNote(selectedWordId, { text: '复习用法', examples: userExamples }, generation)
 ```
 
 ```ts
-await removeWordbookWords(book.id, [mistakenWordId])
+await removeWordbookWords(book.id, [mistakenWordId], generation)
 try {
-  await deleteCustomWord(mistakenWordId)
+  await deleteCustomWord(mistakenWordId, generation)
 } catch (error) {
   if (!(error instanceof DictionaryError) || error.code !== 'WORD_IN_USE') throw error
   showReferenceMessage()
@@ -172,20 +179,20 @@ interface WordbookStats {
 }
 interface WordbookTransferResult { added: number; alreadyInDestination: number; missing: number; removed: number }
 
-createWordbook(name: string): Promise<Wordbook>
+createWordbook(name: string, generation?: DataGeneration): Promise<Wordbook>
 getWordbook(id: WordbookId): Promise<Wordbook | null>
 listWordbooks(): Promise<Wordbook[]>
-renameWordbook(id: WordbookId, name: string): Promise<Wordbook>
-copyWordbook(id: WordbookId, name?: string): Promise<Wordbook>
-deleteWordbook(id: WordbookId): Promise<{ removed: number; activeWordbookId: WordbookId | null }>
+renameWordbook(id: WordbookId, name: string, generation?: DataGeneration): Promise<Wordbook>
+copyWordbook(id: WordbookId, name?: string, generation?: DataGeneration): Promise<Wordbook>
+deleteWordbook(id: WordbookId, generation?: DataGeneration): Promise<{ removed: number; activeWordbookId: WordbookId | null }>
 getActiveWordbook(): Promise<Wordbook | null>
-setActiveWordbook(id: WordbookId): Promise<Wordbook>
+setActiveWordbook(id: WordbookId, generation?: DataGeneration): Promise<Wordbook>
 listWordbookWords(id: WordbookId, options?: { offset?: number; limit?: number }): Promise<WordbookWordPage>
 getWordbookStats(id: WordbookId): Promise<WordbookStats>
-addWordbookWords(id: WordbookId, wordIds: readonly WordId[]): Promise<{ added: number; duplicate: number }>
-removeWordbookWords(id: WordbookId, wordIds: readonly WordId[]): Promise<{ removed: number }>
-copyWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[]): Promise<WordbookTransferResult>
-moveWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[]): Promise<WordbookTransferResult>
+addWordbookWords(id: WordbookId, wordIds: readonly WordId[], generation?: DataGeneration): Promise<{ added: number; duplicate: number }>
+removeWordbookWords(id: WordbookId, wordIds: readonly WordId[], generation?: DataGeneration): Promise<{ removed: number }>
+copyWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[], generation?: DataGeneration): Promise<WordbookTransferResult>
+moveWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[], generation?: DataGeneration): Promise<WordbookTransferResult>
 ```
 
 - 名称去除首尾空白后保存，非空即可，可重名。复制默认追加「（副本）」并保持词序。单词本列表按创建时间排序。首次创建时自动选中，删除当前本时选中最早创建的剩余本，最后一本删除后返回 `null`。
@@ -195,9 +202,10 @@ moveWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: read
 - `WordbookError.code` 为 `invalid-input`、`wordbook-not-found` 或 `word-not-found`。数据库失败通过 Promise 拒绝传递。每次写入操作使用事务，异常时本次变更回滚。
 
 ```ts
-const book = await createWordbook('考研英语')
-await setActiveWordbook(book.id)
-await addWordbookWords(book.id, [selectedWordId])
+const generation = await getDataGeneration()
+const book = await createWordbook('考研英语', generation)
+await setActiveWordbook(book.id, generation)
+await addWordbookWords(book.id, [selectedWordId], generation)
 const { total, items } = await listWordbookWords(book.id, { limit: 50 })
 ```
 
@@ -233,10 +241,10 @@ parseWordImport(input: WordImportInput): string[]
 parseWordImportFile(file: File, options?: WordImportFileOptions): Promise<string[]>
 previewWordImportCsv(text: string, options?: WordImportInputOptions): WordImportCsvPreview
 previewWordImportCsvFile(file: File, options?: WordImportFileOptions): Promise<WordImportCsvPreview>
-importWordInput(wordbookId: WordbookId, input: WordImportInput, options?: WordImportOptions): Promise<WordImportResult>
-importWordFile(wordbookId: WordbookId, file: File, options?: WordImportFileOptions & WordImportOptions): Promise<WordImportResult>
-importWords(wordbookId: WordbookId, spellings: readonly string[], options?: WordImportOptions): Promise<WordImportResult>
-removeUnmatchedImportWord(wordbookId: WordbookId, wordId: WordId): Promise<{ removed: boolean; placeholderDeleted: boolean }>
+importWordInput(wordbookId: WordbookId, input: WordImportInput, options?: WordImportOptions, generation?: DataGeneration): Promise<WordImportResult>
+importWordFile(wordbookId: WordbookId, file: File, options?: WordImportFileOptions & WordImportOptions, generation?: DataGeneration): Promise<WordImportResult>
+importWords(wordbookId: WordbookId, spellings: readonly string[], options?: WordImportOptions, generation?: DataGeneration): Promise<WordImportResult>
+removeUnmatchedImportWord(wordbookId: WordbookId, wordId: WordId, generation?: DataGeneration): Promise<{ removed: boolean; placeholderDeleted: boolean }>
 ```
 
 - 手动输入把整项视为一个拼写。粘贴和 TXT 使用换行、空格、英文及全角逗号和分号分隔。CSV 支持标准引号和转义，默认逗号分隔，可通过 `csvDelimiter` 选择分号或制表符。
@@ -248,17 +256,17 @@ removeUnmatchedImportWord(wordbookId: WordbookId, wordId: WordId): Promise<{ rem
 - `WordImportError.code` 为 `invalid-input`、`unsupported-format`、`invalid-encoding`、`invalid-selection` 或 `csv-column-required`。缺少单词列时可指定列后重新导入。单词本已删除时返回 `WordbookError`。解析失败时没有写入；失效候选或事务异常导致当次导入回滚。
 
 ```ts
-const result = await importWordInput(book.id, { format: 'paste', text: pastedWords })
+const result = await importWordInput(book.id, { format: 'paste', text: pastedWords }, undefined, generation)
 const pending = result.items.filter((item) => item.status === 'ambiguous')
 // selections 是界面根据用户选择组装的 Map<item.input, WordId>。
-await importWords(book.id, pending.map((item) => item.input), { selections })
+await importWords(book.id, pending.map((item) => item.input), { selections }, generation)
 ```
 
 ```ts
 const options = { encoding: 'gb18030', csvHeader: true } as const
 const preview = await previewWordImportCsvFile(file, options)
 const column = preview.selectedColumn ?? await chooseWordColumn(preview.columns, preview.sampleRows)
-await importWordFile(book.id, file, { ...options, csvWordColumn: column })
+await importWordFile(book.id, file, { ...options, csvWordColumn: column }, generation)
 ```
 
 ## 设置
@@ -272,7 +280,7 @@ type AppSettingsPatch = Partial<Pick<AppSettings,
 >>
 
 getSettings(): Promise<AppSettings>
-updateSettings(patch: AppSettingsPatch): Promise<AppSettings>
+updateSettings(patch: AppSettingsPatch, generation?: DataGeneration): Promise<AppSettings>
 subscribeSettings(next: (settings: AppSettings) => void, error: (reason: unknown) => void): () => void
 ```
 
@@ -284,7 +292,7 @@ subscribeSettings(next: (settings: AppSettings) => void, error: (reason: unknown
 
 ```ts
 const { theme, pronunciation } = await getSettings()
-const updated = await updateSettings({ theme: 'dark', pronunciation: 'en-US' })
+const updated = await updateSettings({ theme: 'dark', pronunciation: 'en-US' }, generation)
 ```
 
 ## 完整备份与恢复
@@ -295,26 +303,27 @@ const updated = await updateSettings({ theme: 'dark', pronunciation: 'en-US' })
 exportBackup(): Promise<BackupFile>
 confirmBackupSaved(file: BackupFile, confirmed: true): Promise<void>
 validateBackup(text: string): Promise<ValidatedBackup>
-prepareRestore(backup: ValidatedBackup): Promise<RestorePreparation>
+prepareRestore(backup: ValidatedBackup, expected?: DataGeneration): Promise<RestorePreparation>
 restoreBackup(preparation: RestorePreparation, confirmed: true): Promise<RestoreResult>
 isBackupReminderDue(settings: Pick<AppSettings, 'lastBackupAt' | 'backupReminderDays'>, at?: Date): boolean
 getDataRestoreRevision(): number
 subscribeDataRestore(listener: () => void): () => void
 ```
 
-- `BackupFile` 提供 `filename`、`text` 和毫秒时间戳 `exportedAt`。导出读取同一份跨表快照，生成与传送文件由调用方分步处理。用户明确确认已将文件保存后，传入本服务返回的原始对象。服务记录较新的快照时间。
+- `BackupFile` 提供 `filename`、`text` 和毫秒时间戳 `exportedAt`。导出读取同一份跨表快照，生成与传送文件由调用方分步处理。用户明确确认已将文件保存后，传入本服务返回的原始对象。服务在设置写事务内校验导出代次并记录较新的快照时间。
 - `ValidatedBackup.preview` 提供源格式版本、数据库版本、应用版本、导出时间和逐表记录数。读取预览与生成保护备份均无写入。服务实例内保存已验证数据，后续调用传入实例返回的原始对象。
-- `RestorePreparation.protectionBackup` 是恢复前的完整本地快照。确认已保存它并取得用户全量替换确认后，方可调用 `restoreBackup(preparation, true)`。结果为 `{ status: 'restored' }` 或 `{ status: 'confirmation-expired', preparation }`。过期时使用返回的新快照重新保存和确认。重试写入失败的恢复时，重新准备保护快照。
+- `RestorePreparation.protectionBackup` 是恢复前的完整本地快照，绑定准备时的代次。确认已保存它并取得用户全量替换确认后，方可调用 `restoreBackup(preparation, true)`。同代次数据变化返回 `{ status: 'confirmation-expired', preparation }`，使用新快照重新保存和确认。代次变化返回 `generation-changed`。成功结果为 `{ status: 'restored', syncWarning?: true }`。同步警告表示写事务已提交，其他页面可能需要重新打开。
 - `BackupError.code` 区分 `invalid-json`、`invalid-format`、`incompatible-version`、`invalid-data`、`integrity-mismatch`、`integrity-unavailable` 和 `confirmation-required`。存储错误通过 Promise 拒绝传递。完整性依赖 HTTPS 或本机安全上下文提供的 Web Crypto。
 - 单例服务在恢复事务提交后通过 `subscribeDataRestore` 通知本页，并通过 BroadcastChannel 通知同源、同存储分区内支持该协议的标签页。界面将内容和设置重新载入，已打开的背诵路由返回首页，可由用户继续恢复后的会话。恢复与确认备份时间的写入接入应用更新保护。
 
-### 文件格式 v1
+### 文件格式 v2 及 v1 兼容
 
-- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 1`、`databaseVersion: 1`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。版本号独立递增，应用版本用于显示来源。
+- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 2`、`databaseVersion: 2`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。版本号独立递增，应用版本用于显示来源。v1/v1 文件按原始信封校验后也可恢复。
 - `tables` 与 `counts` 均使用以下 11 个表名。记录的导出顺序为 IndexedDB 主键顺序。表可为空。现有词本约束仅适用于成员和当前词本设置，历史会话可引用已删除的词本，评分可引用已重置卡片的单词。词条标识可来自另一版本的词典。
   `customWords`、`wordNotes`、`wordbooks`、`wordbookMembers`、`recallCards`、`recallReviews`、`spellingCards`、`spellingReviews`、`dailyPlans`、`learningSessions`、`settings`。
-- 摘要覆盖除 `integrity` 外的根对象。使用 UTF-8 编码 JSON，递归排序对象键，保持数组顺序，使用紧凑序列化，摘要为 64 位小写十六进制。摘要用于检测意外损坏。
-- `backup-format.ts` 的 `BackupMigration` 按源和目标的格式版本、数据库版本注册逐步转换。先核对原版本的信封及摘要，再迁移表数据，最后验证当前结构。预览显示文件内的源版本和可恢复记录数。当前仅支持 v1/v1，新增版本时须提供相应旧格式文件测试。Dexie 本机数据库升级单独通过版本迁移实现。
+- v2 中 `customWords` 的 `definition`、`phonetic`、`partOfSpeech` 以 JSON `null` 表示显式 `undefined` 属性，省略字段依旧省略，字符串原样保留。保护快照使用同一表示。带有显式字段的旧词条仍视为用户保存的记录。
+- 摘要覆盖除 `integrity` 外的根对象。使用 UTF-8 编码 JSON，递归排序对象键，保持数组顺序，使用紧凑序列化，摘要为 64 位小写十六进制。摘要用于检测意外损坏。历史流水允许缺少对应会话，包括 `legacy`。存在会话时要求背诵和拼写模式相符。
+- `backup-format.ts` 的 `BackupMigration` 按源和目标的格式版本、数据库版本注册逐步转换。先核对原版本的信封及摘要，再解码和迁移表数据，最后验证当前结构。校验按照 `ts-fsrs@6.0.1` 的 FSRS-6 状态、参数及实际会话写入契约核对卡片和断点。预览显示文件内的源版本和可恢复记录数。
 
 ## 背诵队列与会话
 
@@ -322,11 +331,11 @@ subscribeDataRestore(listener: () => void): () => void
 
 ```ts
 getRecallQueue(wordbookId: WordbookId, earlyWords?: readonly WordId[]): Promise<RecallQueue>
-startRecallSession(wordbookId: WordbookId, earlyWords?: readonly WordId[]): Promise<RecallSessionView | null>
-startSelectedRecallSession(wordbookId: WordbookId, wordIds: readonly WordId[]): Promise<RecallSessionView | null>
-getRecallSession(id: string): Promise<RecallSessionView>
-resumeRecallSession(id: string): Promise<RecallSessionView>
-rateRecall(input: RecallScore): Promise<RecallReview>
+startRecallSession(wordbookId: WordbookId, earlyWords?: readonly WordId[], generation?: DataGeneration): Promise<RecallSessionView | null>
+startSelectedRecallSession(wordbookId: WordbookId, wordIds: readonly WordId[], generation?: DataGeneration): Promise<RecallSessionView | null>
+getRecallSession(id: string, generation?: DataGeneration): Promise<RecallSessionView>
+resumeRecallSession(id: string, generation?: DataGeneration): Promise<RecallSessionView>
+rateRecall(input: RecallScore, generation?: DataGeneration): Promise<RecallReview>
 ```
 
 - `RecallQueue` 提供 `wordbookId`、`scope`、`studyDate`、`targets`（新词、复习目标）、`completed`（`new / review / earlyReview` 各自的去重完成量）和 `items: { wordId, task }[]`。目标依次取当天计划、设置默认值、20/100。完成量按设备本地学习日跨本汇总。
@@ -340,11 +349,11 @@ rateRecall(input: RecallScore): Promise<RecallReview>
 - `RecallError.code` 为 `stale-operation` 时丢弃旧展示，重新读取会话；`settings-changed` 表示调度器准备期间保持率发生变化，重新读取；`book-changed` 表示启动请求的起始本已切换；`session-not-found` 表示未找到对应背诵会话；`invalid-input` 表示评分请求无效。目标本不存在时启动和队列查询抛出既有的 `WordbookError('wordbook-not-found')`。存储失败会使整个评分事务回滚。
 
 ```ts
-const view = await startRecallSession(currentBook.id)
+const view = await startRecallSession(currentBook.id, undefined, generation)
 if (view?.state === 'ready') {
   const request = { sessionId: view.session.id, operationId: view.current.operationId, rating: 'Good' } as const
-  await rateRecall(request)
-  const next = await getRecallSession(view.session.id)
+  await rateRecall(request, generation)
+  const next = await getRecallSession(view.session.id, generation)
   renderRecallState(next)
 }
 ```
@@ -370,7 +379,7 @@ interface ResumableRecallSession {
   updatedAt: number
 }
 getDailyRecallPlan(): Promise<DailyRecallPlan>
-updateDailyRecallPlan(patch: Partial<DailyRecallPlan['targets']>, expectedStudyDate?: StudyDate): Promise<DailyRecallPlan>
+updateDailyRecallPlan(patch: Partial<DailyRecallPlan['targets']>, expectedStudyDate?: StudyDate, generation?: DataGeneration): Promise<DailyRecallPlan>
 getHomeLearningData(): Promise<HomeLearningData>
 listResumableRecallSessions(): Promise<ResumableRecallSession[]>
 ```
@@ -385,7 +394,7 @@ listResumableRecallSessions(): Promise<ResumableRecallSession[]>
 
 ```ts
 const home = await getHomeLearningData()
-const updatedPlan = await updateDailyRecallPlan({ reviewTarget: 50 }, home.plan.studyDate)
+const updatedPlan = await updateDailyRecallPlan({ reviewTarget: 50 }, home.plan.studyDate, generation)
 ```
 
 ## 完整学习词表
@@ -412,7 +421,7 @@ const page = await listLearningWords(book.id, { search: 'apple', filter: 'due', 
 
 ```ts
 previewRecallReset(wordbookId: WordbookId, wordIds: readonly WordId[]): Promise<RecallResetPreview>
-resetWordRecall(input: Pick<RecallResetPreview, 'wordbookId' | 'wordIds' | 'confirmation'> & { confirmed: true }):
+resetWordRecall(input: Pick<RecallResetPreview, 'wordbookId' | 'wordIds' | 'confirmation'> & { confirmed: true }, generation?: DataGeneration):
   Promise<{ reset: number; removedPending: number }>
 ```
 
