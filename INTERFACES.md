@@ -14,6 +14,7 @@
 | 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview` |
 | 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`、`LearningScope`、`SpellingMode` |
 | 设置 | `AppSettings` |
+| 完整备份与恢复 | `BackupTables`、`BackupPreview`、`BackupFile`、`ValidatedBackup`、`RestorePreparation`、`RestoreResult`（`src/types/backup.ts`） |
 
 ## 数据约定
 
@@ -272,17 +273,48 @@ type AppSettingsPatch = Partial<Pick<AppSettings,
 
 getSettings(): Promise<AppSettings>
 updateSettings(patch: AppSettingsPatch): Promise<AppSettings>
+subscribeSettings(next: (settings: AppSettings) => void, error: (reason: unknown) => void): () => void
 ```
 
-- 设置统一保存在 IndexedDB `settings` 的 `app` 记录中，可纳入后续备份。缺失字段使用默认值。默认主题为 `system`、发音为 `en-GB`、记忆保持率为 0.9、日界线为 240 分钟、备份提醒为 7 天。跨本复习默认关闭，默认日目标、当前单词本和上次备份时间初始均为 `null`。
+- 设置统一保存在 IndexedDB `settings` 的 `app` 记录中，完整备份保留实际存储内容。缺失字段使用默认值。默认主题为 `system`、发音为 `en-GB`、记忆保持率为 0.9、日界线为 240 分钟、备份提醒为 7 天。跨本复习默认关闭，默认日目标、当前单词本和上次备份时间初始均为 `null`。
 - 更新在事务中仅合并指定字段。`theme` 为 `light`、`dark` 或 `system`，`pronunciation` 为 `en-GB` 或 `en-US`，`reviewAcrossWordbooks` 为布尔值。默认日目标接受 `null` 或三项完整的非负安全整数；记忆保持率为 0.80–0.95，日界线为 0–1439 的整数分钟，提醒天数为正安全整数。
 - 未知字段、显式 `undefined` 和越界值抛出 `SettingsError`，其 `code` 为 `invalid-input`。`id`、`activeWordbookId` 和 `lastBackupAt` 由对应流程拥有，在此接口中只读。空补丁仅返回当前设置，数据库异常通过 Promise 拒绝传递。
 - 阶段 2 设置页使用 `getSettings` 读取上述学习设置，用 `updateSettings({ desiredRetention, dayBoundaryMinutes, reviewAcrossWordbooks })` 提交其中任意字段。保持率对后续评分生效，卡片现有到期时间在下一次评分时更新。日界线决定之后的学习日，已保存流水沿用原学习日。跨本开关只影响普通到期复习的范围，并切换所对应的普通断点。
+- `subscribeSettings` 先读取当前值，随后观察 IndexedDB 设置变更，包括确认保存备份时间和其他标签页的设置变更。卸载时调用返回的退订函数。
 
 ```ts
 const { theme, pronunciation } = await getSettings()
 const updated = await updateSettings({ theme: 'dark', pronunciation: 'en-US' })
 ```
+
+## 完整备份与恢复
+
+从 `src/services/backup.ts` 导入服务，从 `src/types/backup.ts` 导入数据类型。
+
+```ts
+exportBackup(): Promise<BackupFile>
+confirmBackupSaved(file: BackupFile, confirmed: true): Promise<void>
+validateBackup(text: string): Promise<ValidatedBackup>
+prepareRestore(backup: ValidatedBackup): Promise<RestorePreparation>
+restoreBackup(preparation: RestorePreparation, confirmed: true): Promise<RestoreResult>
+isBackupReminderDue(settings: Pick<AppSettings, 'lastBackupAt' | 'backupReminderDays'>, at?: Date): boolean
+getDataRestoreRevision(): number
+subscribeDataRestore(listener: () => void): () => void
+```
+
+- `BackupFile` 提供 `filename`、`text` 和毫秒时间戳 `exportedAt`。导出读取同一份跨表快照，生成与传送文件由调用方分步处理。用户明确确认已将文件保存后，传入本服务返回的原始对象。服务记录较新的快照时间。
+- `ValidatedBackup.preview` 提供源格式版本、数据库版本、应用版本、导出时间和逐表记录数。读取预览与生成保护备份均无写入。服务实例内保存已验证数据，后续调用传入实例返回的原始对象。
+- `RestorePreparation.protectionBackup` 是恢复前的完整本地快照。确认已保存它并取得用户全量替换确认后，方可调用 `restoreBackup(preparation, true)`。结果为 `{ status: 'restored' }` 或 `{ status: 'confirmation-expired', preparation }`。过期时使用返回的新快照重新保存和确认。重试写入失败的恢复时，重新准备保护快照。
+- `BackupError.code` 区分 `invalid-json`、`invalid-format`、`incompatible-version`、`invalid-data`、`integrity-mismatch`、`integrity-unavailable` 和 `confirmation-required`。存储错误通过 Promise 拒绝传递。完整性依赖 HTTPS 或本机安全上下文提供的 Web Crypto。
+- 单例服务在恢复事务提交后通过 `subscribeDataRestore` 通知本页，并通过 BroadcastChannel 通知同源、同存储分区内支持该协议的标签页。界面将内容和设置重新载入，已打开的背诵路由返回首页，可由用户继续恢复后的会话。恢复与确认备份时间的写入接入应用更新保护。
+
+### 文件格式 v1
+
+- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 1`、`databaseVersion: 1`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。版本号独立递增，应用版本用于显示来源。
+- `tables` 与 `counts` 均使用以下 11 个表名。记录的导出顺序为 IndexedDB 主键顺序。表可为空。现有词本约束仅适用于成员和当前词本设置，历史会话可引用已删除的词本，评分可引用已重置卡片的单词。词条标识可来自另一版本的词典。
+  `customWords`、`wordNotes`、`wordbooks`、`wordbookMembers`、`recallCards`、`recallReviews`、`spellingCards`、`spellingReviews`、`dailyPlans`、`learningSessions`、`settings`。
+- 摘要覆盖除 `integrity` 外的根对象。使用 UTF-8 编码 JSON，递归排序对象键，保持数组顺序，使用紧凑序列化，摘要为 64 位小写十六进制。摘要用于检测意外损坏。
+- `backup-format.ts` 的 `BackupMigration` 按源和目标的格式版本、数据库版本注册逐步转换。先核对原版本的信封及摘要，再迁移表数据，最后验证当前结构。预览显示文件内的源版本和可恢复记录数。当前仅支持 v1/v1，新增版本时须提供相应旧格式文件测试。Dexie 本机数据库升级单独通过版本迁移实现。
 
 ## 背诵队列与会话
 

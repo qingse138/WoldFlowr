@@ -5,12 +5,14 @@
 - Codex 统一负责开发、修复、测试和交付。
 - 核心层：src/db/、src/services/、src/lib/、src/types/ 及对应测试。
 - 界面层：src/pages/、src/components/、src/hooks/、src/styles/、src/App.tsx 及对应测试。界面通过服务接口访问数据。
+- 按 SPEC 第十四节推进 2G、2H、3A、4A、4B、5A、5B、5C。核心业务和数据层优先。核心服务独立于 React、页面和路由，每个核心模块交付时验证服务、真实持久存储及调用入口的集成。非紧急体验优化留在阶段 5。
 - src/types/ 和 INTERFACES.md 是公共接口，修改须在 PR 中说明，并经用户确认
 - 根目录配置文件（package.json、vite.config.ts、tsconfig.json、index.html 等）、src/main.tsx 及根目录文档按需修改，并在 PR 中说明变更原因。
 
 ## 规则
 - 界面只调用 src/services/ 提供的函数，不直接 import Dexie
 - 所有时间通过 src/lib/clock.ts 获取
+- 完整恢复使用带保护快照的原子替换，验证与预览不得写入用户数据。备份格式版本独立于 Dexie 版本。
 - 每个任务一个分支（codex/… 或 ag/…），通过 PR 合并到 main；不得推送到 main，不得强制推送
 - 提交前运行 npm test 和 npm run build，全部通过才能提交；不得伪造测试结果
 - 不得擅自删除已有功能，维护核心服务与界面层的架构边界
