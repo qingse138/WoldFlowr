@@ -12,6 +12,7 @@ import { backupDigest, backupMigrationPath, backupTableNames, currentBackupVersi
 import { createDailyRecallPlanService } from './daily-recall-plan';
 import { readDataGeneration } from './data-generation';
 import { createDictionaryService } from './dictionary';
+import { createRecallQueueService } from './recall-queue';
 import { createRecallResetService } from './recall-reset';
 import { createRecallSessionService } from './recall-sessions';
 import { createSettingsService } from './settings';
@@ -194,6 +195,47 @@ describe('complete backup and atomic restore', () => {
       sessionId: view.session.id, operationId: view.current.operationId, rating: 'Good',
     }, 1)).resolves.toMatchObject({ wordId, rating: 'Good' });
     expect(await target.recallCards.get(wordId)).toMatchObject({ fsrs: { reps: old.fsrs.reps + 1 } });
+  });
+
+  it('rejects a signed first-rating timestamp mismatch and restores an actual Again as a new task', async () => {
+    const { id } = await createWordbookService(source).createWordbook('首次评分');
+    await createWordImportService(source).importWords(id, ['Alpha']);
+    const service = createRecallSessionService(source, clock);
+    const session = await service.startRecallSession(id);
+    if (session?.state !== 'ready') throw new Error('Expected a new recall');
+    await service.rateRecall({ sessionId: session.session.id, operationId: session.current.operationId, rating: 'Again' });
+
+    const file = await origin.exportBackup();
+    const { integrity, ...payload } = JSON.parse(file.text) as Document;
+    const [card] = payload.tables.recallCards;
+    expect(card).toMatchObject({ firstLearnedAt: +at, fsrs: { reps: 1, lastReviewAt: +at, state: 'learning' } });
+    const due = () => new Date(card.fsrs.dueAt);
+    const taskFor = async (database: WordFlowDatabase) =>
+      (await createRecallQueueService(database, due).getRecallQueue(id)).items;
+    expect(await taskFor(source)).toEqual([{ wordId, task: 'new' }]);
+
+    card.firstLearnedAt = +at + 1;
+    const forged = JSON.stringify({ ...payload, integrity: { ...integrity, sha256: await backupDigest(payload) } });
+    await expect(receiver.validateBackup(forged)).rejects.toMatchObject({ code: 'invalid-data' });
+    expect(await target.recallCards.count()).toBe(0);
+    await source.recallCards.put(card);
+    expect(await taskFor(source)).toEqual([{ wordId, task: 'review' }]);
+    await source.recallCards.put({ ...card, firstLearnedAt: +at });
+
+    const verified = await receiver.validateBackup(file.text);
+    await expect(receiver.restoreBackup(await receiver.prepareRestore(verified), true)).resolves.toEqual({ status: 'restored' });
+    expect(await target.recallCards.get(wordId)).toEqual(await source.recallCards.get(wordId));
+    expect(await taskFor(target)).toEqual([{ wordId, task: 'new' }]);
+
+    const adjustedClock = () => new Date(+at - 1_000);
+    const afterClockChange = createRecallSessionService(source, adjustedClock);
+    const next = await afterClockChange.startSelectedRecallSession(id, [wordId]);
+    if (next?.state !== 'ready') throw new Error('Expected an early recall');
+    await afterClockChange.rateRecall({ sessionId: next.session.id, operationId: next.current.operationId, rating: 'Good' });
+    expect(await source.recallCards.get(wordId)).toMatchObject({ firstLearnedAt: +at,
+      fsrs: { reps: 2, lastReviewAt: +at - 1_000 } });
+    await expect(receiver.restoreBackup(await prepare(), true)).resolves.toEqual({ status: 'restored' });
+    expect(await target.recallCards.get(wordId)).toEqual(await source.recallCards.get(wordId));
   });
 
   it('preserves known optional settings as stored and lets the settings service supply defaults', async () => {

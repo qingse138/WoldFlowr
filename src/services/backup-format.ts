@@ -1,5 +1,5 @@
 import { DEFAULT_MAXIMUM_INTERVAL, S_MAX, S_MIN, defaultLearningSteps, defaultRelearningSteps } from 'ts-fsrs';
-import { databaseVersion } from '../db/database';
+import { databaseVersion } from '../db/version';
 import { validRetention } from '../lib/recall-policy';
 import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
 import type { BackupPreview, BackupTables } from '../types/backup';
@@ -92,7 +92,8 @@ function recallCard(value: unknown) {
   const row = value as RecallCard;
   return row.fsrs.state === 'new'
     ? row.firstLearnedAt === null && row.learningCount === 0 && row.reviewCount === 0
-    : row.firstLearnedAt !== null && row.learningCount > 0 && row.learningCount + row.reviewCount === row.fsrs.reps;
+    : row.firstLearnedAt !== null && row.learningCount > 0 && row.learningCount + row.reviewCount === row.fsrs.reps &&
+      (row.fsrs.reps !== 1 || row.firstLearnedAt === row.fsrs.lastReviewAt);
 }
 
 const reviewFields = { id: isNonblank, wordId, sessionId: isNonblank, studyDate, reviewedAt: timestamp };
