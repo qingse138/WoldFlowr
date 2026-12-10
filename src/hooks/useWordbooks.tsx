@@ -1,3 +1,4 @@
+import { useDataGeneration } from './useDataGeneration';
 import {
   createContext,
   useCallback,
@@ -27,6 +28,7 @@ export interface WordbooksContextValue {
 const WordbooksContext = createContext<WordbooksContextValue | null>(null);
 
 export function WordbooksProvider({ children }: { children: ReactNode }) {
+  const generation = useDataGeneration();
   const [books, setBooks] = useState<Wordbook[]>([]);
   const [active, setActive] = useState<Wordbook | null>(null);
   const [loading, setLoading] = useState(true);
@@ -65,11 +67,11 @@ export function WordbooksProvider({ children }: { children: ReactNode }) {
 
   const selectActive = useCallback(
     async (id: WordbookId): Promise<Wordbook> => {
-      const selected = await setActiveWordbook(id);
+      const selected = await setActiveWordbook(id, generation);
       await refresh();
       return selected;
     },
-    [refresh],
+    [generation, refresh],
   );
 
   const value = useMemo<WordbooksContextValue>(

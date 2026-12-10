@@ -1,3 +1,4 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router';
@@ -69,6 +70,7 @@ async function withSettingsRetry<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 export function HomePage() {
+  const generation = useDataGeneration();
   const navigate = useNavigate();
   const { settings } = useSettings();
   const { active: currentBook, loading, error: booksError, refresh, selectActive } = useWordbooks();
@@ -241,7 +243,7 @@ export function HomePage() {
     setCreating(true);
     setCreateError(null);
     try {
-      const created = await createWordbook(trimmed);
+      const created = await createWordbook(trimmed, generation);
       await refresh();
       if (!aliveRef.current) return;
       setNewName('');
@@ -303,7 +305,7 @@ export function HomePage() {
     try {
       await updateDailyRecallPlan(
         { [planDraft.field]: parsed },
-        planDraft.studyDate,
+        planDraft.studyDate, generation,
       );
       await fetchHomeData('invalidate');
       if (!aliveRef.current) return;
@@ -390,8 +392,8 @@ export function HomePage() {
       aliveRef.current && queryRef.current === homeQuery && !switchingBookRef.current;
     try {
       const view = continuation
-        ? await withSettingsRetry(() => getRecallSession(continuation.sessionId))
-        : await withSettingsRetry(() => startRecallSession(bookId));
+        ? await withSettingsRetry(() => getRecallSession(continuation.sessionId, generation))
+        : await withSettingsRetry(() => startRecallSession(bookId, undefined, generation));
       if (view?.state === 'book-changed' || view?.state === 'book-deleted') {
         throw new RecallError('book-changed');
       }

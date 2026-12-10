@@ -1,3 +1,4 @@
+import { useDataGeneration } from './useDataGeneration';
 import {
   createContext,
   useCallback,
@@ -35,6 +36,7 @@ function applyResolvedTheme(resolved: 'light' | 'dark') {
 }
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
+  const generation = useDataGeneration();
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [error, setError] = useState<unknown>(null);
 
@@ -82,11 +84,11 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }, [settings]);
 
   const update = useCallback(async (patch: AppSettingsPatch): Promise<AppSettings> => {
-    const next = await saveSettings(patch);
+    const next = await saveSettings(patch, generation);
     setSettings(next);
     setError(null);
     return next;
-  }, []);
+  }, [generation]);
 
   const value = useMemo<SettingsContextValue>(
     () => ({ settings, error, update }),

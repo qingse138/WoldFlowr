@@ -1,14 +1,28 @@
 // @vitest-environment jsdom
-import { cleanup, screen } from '@testing-library/react';
+import { act, cleanup, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getSettings } from '../../services/settings';
+import type { AppSettings } from '../../types';
 import { renderApp, resetDb } from './helpers';
 import { dictionaryInitController, dictionaryInitMock } from './mock-dictionary-init';
 
 vi.mock('../../services/dictionary-init', async () => {
   const mod = await import('./mock-dictionary-init');
   return mod.dictionaryInitMock;
+});
+
+const settingsFeed = vi.hoisted(() => ({
+  override: null as null | ((next: (settings: AppSettings) => void, error: (reason: unknown) => void) => () => void),
+}));
+
+vi.mock('../../services/settings', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../services/settings')>();
+  return {
+    ...actual,
+    subscribeSettings: (...args: Parameters<typeof actual.subscribeSettings>) =>
+      (settingsFeed.override ?? actual.subscribeSettings)(...args),
+  };
 });
 
 describe('设置页：主题、发音持久化、无 localStorage 写入与词典检查更新', () => {
@@ -36,7 +50,29 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
 
   afterEach(() => {
     cleanup();
+    settingsFeed.override = null;
     vi.restoreAllMocks();
+  });
+
+  it(' distinguishes a pending settings read, a failed read, no confirmed file, and a confirmed file', async () => {
+    const settings = await getSettings();
+    let next!: (value: AppSettings) => void;
+    let error!: (reason: unknown) => void;
+    settingsFeed.override = (onNext, onError) => {
+      next = onNext;
+      error = onError;
+      return () => {};
+    };
+    renderApp('/settings');
+    const panel = within(await screen.findByRole('region', { name: '数据备份与恢复' }));
+    expect(panel.getByText('正在读取上次备份时间…')).toBeTruthy();
+    expect(panel.queryByText('尚无已确认保存的备份。')).toBeNull();
+    act(() => error(new Error('settings read failed')));
+    expect(panel.getByRole('alert').textContent).toBe('无法读取上次备份时间。');
+    act(() => next(settings));
+    expect(panel.getByText('尚无已确认保存的备份。')).toBeTruthy();
+    act(() => next({ ...settings, lastBackupAt: 1_782_000_000_000 }));
+    expect(panel.getByText(/^上次备份：.*（已确认保存）$/)).toBeTruthy();
   });
 
   it('切换主题和发音偏好持久化到 IndexedDB，且不写入 localStorage', async () => {

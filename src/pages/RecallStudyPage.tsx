@@ -1,3 +1,4 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
@@ -57,7 +58,7 @@ async function callWithSettingsRetry<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 // Opening a saved session can reconcile its queue and persist the checkpoint.
-const readRecallCheckpoint = trackAppWrite((id: string) => callWithSettingsRetry(() => getRecallSession(id)));
+const readRecallCheckpoint = trackAppWrite((id: string, generation: number) => callWithSettingsRetry(() => getRecallSession(id, generation)));
 
 function renderMeaningLine(line: string, index: number, className: string) {
   const match = /^([a-z]{1,5}\.)\s+(.+)$/i.exec(line);
@@ -115,6 +116,7 @@ interface PostScoreReloadFailure {
 }
 
 export function RecallStudyPage() {
+  const generation = useDataGeneration();
   const { sessionId: rawSessionId } = useParams();
   const sessionId = rawSessionId ? rawSessionId : undefined;
   const navigate = useNavigate();
@@ -275,7 +277,7 @@ export function RecallStudyPage() {
 
       try {
         if (targetSessionId) {
-          const loaded = await readRecallCheckpoint(targetSessionId);
+          const loaded = await readRecallCheckpoint(targetSessionId, generation);
           if (
             seq !== loadSeqRef.current ||
             loaded.session.id !== targetSessionId ||
@@ -303,7 +305,7 @@ export function RecallStudyPage() {
         }
 
         const started = await trackAppWrite(() =>
-          callWithSettingsRetry(() => startRecallSession(currentBook.id)),
+          callWithSettingsRetry(() => startRecallSession(currentBook.id, undefined, generation)),
         )();
         if (
           seq !== loadSeqRef.current ||
@@ -345,7 +347,7 @@ export function RecallStudyPage() {
         setLoading(false);
       }
     },
-    [applySessionView, isOwnedByCurrentRoute, navigate, setSessionView],
+    [applySessionView, generation, isOwnedByCurrentRoute, navigate, setSessionView],
   );
 
   // Route changes immediately invalidate all previous session requests (except /study -> /study/:id adoption)
@@ -438,7 +440,7 @@ export function RecallStudyPage() {
   const reloadCurrentSession = useCallback(
     async (targetSessionId: string, epoch: number): Promise<boolean> => {
       const seq = ++loadSeqRef.current;
-      const refreshed = await readRecallCheckpoint(targetSessionId);
+      const refreshed = await readRecallCheckpoint(targetSessionId, generation);
       if (
         seq !== loadSeqRef.current ||
         refreshed.session.id !== targetSessionId ||
@@ -448,7 +450,7 @@ export function RecallStudyPage() {
       }
       return applySessionView(refreshed, epoch, targetSessionId);
     },
-    [applySessionView, isOwnedByCurrentRoute],
+    [applySessionView, generation, isOwnedByCurrentRoute],
   );
 
   const handleRetryPostScoreReload = async () => {
@@ -526,7 +528,7 @@ export function RecallStudyPage() {
         operationId: targetOpId,
         rating,
         activeDurationMs,
-      });
+      }, generation);
       scoreSaved = true;
     } catch (err: unknown) {
       if (!isOwnedByCurrentRoute(epoch, targetSessionId)) return;
@@ -622,7 +624,7 @@ export function RecallStudyPage() {
 
     try {
       const next = await callWithSettingsRetry(() =>
-        resumeRecallSession(targetSessionId),
+        resumeRecallSession(targetSessionId, generation),
       );
       if (
         next.session.id !== targetSessionId ||

@@ -1,4 +1,5 @@
 import { DailyRecallPlanError } from '../services/daily-recall-plan';
+import { DataGenerationError } from '../services/data-generation';
 import { DictionaryError, type WordDetails } from '../services/dictionary';
 import type { DictionaryImportError } from '../services/dictionary-init';
 import type { LearningWordFilter } from '../services/learning-word-list';
@@ -211,6 +212,7 @@ export function describeImportError(code: DictionaryImportError['code']): string
 }
 
 export function describeError(error: unknown): string {
+  if (error instanceof DataGenerationError) return error.message;
   if (error instanceof DictionaryError) {
     switch (error.code) {
       case 'INVALID_INPUT':

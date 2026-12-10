@@ -1,3 +1,4 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { Button } from '../components/Button';
@@ -79,6 +80,7 @@ function HitRow({
 }
 
 export function SearchPage() {
+  const generation = useDataGeneration();
   const navigate = useNavigate();
   const { view } = useDictionaryStatus();
   const { active } = useWordbooks();
@@ -206,7 +208,7 @@ export function SearchPage() {
       addingLockRef.current = true;
       setAddingId(wordId);
       try {
-        const result = await addWordbookWords(active.id, [wordId]);
+        const result = await addWordbookWords(active.id, [wordId], generation);
         if (result.added > 0) {
           showToast(`已加入「${active.name}」`);
         } else {

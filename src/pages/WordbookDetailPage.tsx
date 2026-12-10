@@ -1,3 +1,4 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
@@ -150,6 +151,7 @@ export function WordbookDetailPage() {
 }
 
 function WordbookDetail({ bookId }: { bookId: string | undefined }) {
+  const generation = useDataGeneration();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { view } = useDictionaryStatus();
@@ -511,7 +513,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     setRenameError(null);
     const targetBookId = book.id;
     try {
-      const updated = await renameWordbook(targetBookId, trimmed);
+      const updated = await renameWordbook(targetBookId, trimmed, generation);
       await refresh();
       if (!aliveRef.current) return;
       setBook(updated);
@@ -535,7 +537,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     setCopyingBook(true);
     setMenuOpen(false);
     try {
-      const copied = await copyWordbook(book.id);
+      const copied = await copyWordbook(book.id, undefined, generation);
       await refresh();
       if (aliveRef.current) {
         showToast(`已复制为「${copied.name}」`);
@@ -558,7 +560,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     setDeletingBook(true);
     const targetBookName = book.name;
     try {
-      await deleteWordbook(book.id);
+      await deleteWordbook(book.id, generation);
       await refresh();
       if (!aliveRef.current) return;
       setDeleteBookOpen(false);
@@ -616,8 +618,8 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       }
       const session =
         mode === 'selected'
-          ? await startSelectedRecallSession(targetBookId, ids)
-          : await startRecallSession(targetBookId, ids);
+          ? await startSelectedRecallSession(targetBookId, ids, generation)
+          : await startRecallSession(targetBookId, ids, generation);
       if (!aliveRef.current || query !== queryRef.current) return;
       setPendingStudyAction(null);
       if (!session) {
@@ -700,7 +702,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
         wordIds: currentPreview.wordIds,
         confirmation: currentPreview.confirmation,
         confirmed: true,
-      });
+      }, generation);
       if (!aliveRef.current) return;
       if (query === queryRef.current) {
         setResetPreview(null);
@@ -762,7 +764,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       setBatchBusy(true);
       const sourceBookId = book.id;
       try {
-        const res = await copyWordbookWords(sourceBookId, destination.id, [...selectedIds]);
+        const res = await copyWordbookWords(sourceBookId, destination.id, [...selectedIds], generation);
         if (aliveRef.current) {
           showToast(
             res.alreadyInDestination > 0
@@ -798,7 +800,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     const sourceBookId = book.id;
     const destBook = pendingMoveTarget;
     try {
-      const res = await moveWordbookWords(sourceBookId, destBook.id, [...selectedIds]);
+      const res = await moveWordbookWords(sourceBookId, destBook.id, [...selectedIds], generation);
       const parts = [`已移动 ${res.added} 个到「${destBook.name}」`];
       if (res.alreadyInDestination > 0) {
         parts.push(`${res.alreadyInDestination} 个目标本已存在`);
@@ -836,7 +838,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     const sourceBookId = book.id;
     const sourceBookName = book.name;
     try {
-      const res = await removeWordbookWords(sourceBookId, [...selectedIds]);
+      const res = await removeWordbookWords(sourceBookId, [...selectedIds], generation);
       if (aliveRef.current) {
         showToast(`已从「${sourceBookName}」移出 ${res.removed} 个单词`);
       }
