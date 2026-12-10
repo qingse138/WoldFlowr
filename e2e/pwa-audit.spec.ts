@@ -2,7 +2,7 @@ import { expect, type BrowserContext, type Page } from '@playwright/test';
 import { readShellStatus, type ShellStatus } from '../src/pwa/protocol';
 import { buildRealDictFixture } from './dict-fixture';
 import { test, type PagesFixture, type Release } from './pwa-server';
-import { applyUpdate, checkUpdate, confirmUpdate, createBook, rateFirstWord, readLearningData, software } from './pwa-ui';
+import { applyUpdate, checkUpdate, confirmUpdate, createBook, lockStore, rateFirstWord, readLearningData, releaseStore, software } from './pwa-ui';
 
 const checkFailure = /无法完成软件更新检查|新版应用资源下载或校验失败/;
 const offlineReady = '可完整离线使用';
@@ -57,40 +57,6 @@ async function firstFsrsChunk(page: Page) {
   }, name);
   expect(chunk).toBeDefined();
   return chunk!;
-}
-
-function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'learningSessions') {
-  return page.evaluate((storeName) => new Promise<void>((resolve, reject) => {
-    const open = indexedDB.open('WordFlow');
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
-      const db = open.result;
-      const transaction = db.transaction(storeName, 'readwrite');
-      const store = transaction.objectStore(storeName);
-      let locked = true;
-      Object.assign(window, { releaseWordFlowTestLock: () => { locked = false; } });
-      transaction.oncomplete = () => db.close();
-      transaction.onabort = () => {
-        db.close();
-        reject(transaction.error);
-      };
-      function keepAlive() {
-        store.count().onsuccess = () => {
-          resolve();
-          if (locked) keepAlive();
-        };
-      }
-      keepAlive();
-    };
-  }), name);
-}
-
-function releaseStore(page: Page) {
-  return page.evaluate(() => {
-    const release: unknown = Reflect.get(window, 'releaseWordFlowTestLock');
-    if (typeof release !== 'function') throw new Error('Missing IndexedDB test lock');
-    release();
-  });
 }
 
 test('审查回归：首次安装失败后手动检查可重新注册', async ({ pages, page }) => {
@@ -200,7 +166,7 @@ test('审查回归：词本创建与查词快捷加入在离开页面后仍受�
     await page.getByRole('button', { name: '创建', exact: true }).click();
     await page.goto(pages.url + '#/settings');
     await expect(applyUpdate(page)).toBeDisabled();
-    await expect(software(page).getByText(/请等待保存或导入完成/)).toBeVisible();
+    await expect(software(page).getByText(/请等待保存、导入或恢复完成/)).toBeVisible();
   } finally {
     await releaseStore(locker);
   }

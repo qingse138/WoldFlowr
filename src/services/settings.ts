@@ -1,3 +1,4 @@
+import { liveQuery } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { defaultRetention, validRetention } from '../lib/recall-policy';
@@ -98,3 +99,8 @@ export function createSettingsService(database: WordFlowDatabase) {
 }
 
 export const { getSettings, updateSettings } = createSettingsService(db);
+
+export function subscribeSettings(next: (settings: AppSettings) => void, error: (reason: unknown) => void) {
+  const subscription = liveQuery(getSettings).subscribe({ next, error });
+  return () => subscription.unsubscribe();
+}

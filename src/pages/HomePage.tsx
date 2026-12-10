@@ -1,6 +1,6 @@
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { DictionaryStatusCard } from '../components/DictionaryStatusCard';
@@ -23,6 +23,7 @@ import { useToast } from '../components/Toast';
 import { WordbookPicker } from '../components/WordbookPicker';
 import { useSettings } from '../hooks/useSettings';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { isBackupReminderDue } from '../services/backup';
 import {
   DailyRecallPlanError,
   updateDailyRecallPlan,
@@ -747,6 +748,12 @@ export function HomePage() {
         />
       )}
 
+      {settings && isBackupReminderDue(settings) && (
+        <InlineMessage tone="info">
+          {settings.lastBackupAt === null ? '尚无已确认保存的备份。' : '已超过设定的备份提醒间隔。'}
+          {' '}<Link to="/settings">前往设置备份</Link>
+        </InlineMessage>
+      )}
       <DictionaryStatusCard />
 
       <WordbookPicker

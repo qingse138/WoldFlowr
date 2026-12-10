@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  getSettings,
+  subscribeSettings,
   updateSettings,
   type AppSettingsPatch,
 } from '../services/settings';
@@ -38,25 +38,10 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [error, setError] = useState<unknown>(null);
 
-  useEffect(() => {
-    let alive = true;
-    void getSettings().then(
-      (loaded) => {
-        if (alive) {
-          setSettings(loaded);
-          setError(null);
-        }
-      },
-      (err: unknown) => {
-        if (alive) {
-          setError(err);
-        }
-      },
-    );
-    return () => {
-      alive = false;
-    };
-  }, []);
+  useEffect(() => subscribeSettings((loaded) => {
+    setSettings(loaded);
+    setError(null);
+  }, setError), []);
 
   useEffect(() => {
     if (!settings) {

@@ -48,3 +48,37 @@ export async function readLearningData(page: Page) {
     };
   }));
 }
+
+export function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'learningSessions') {
+  return page.evaluate((storeName) => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const transaction = db.transaction(storeName, 'readwrite');
+      const store = transaction.objectStore(storeName);
+      let locked = true;
+      Object.assign(window, { releaseWordFlowTestLock: () => { locked = false; } });
+      transaction.oncomplete = () => db.close();
+      transaction.onabort = () => {
+        db.close();
+        reject(transaction.error);
+      };
+      function keepAlive() {
+        store.count().onsuccess = () => {
+          resolve();
+          if (locked) keepAlive();
+        };
+      }
+      keepAlive();
+    };
+  }), name);
+}
+
+export function releaseStore(page: Page) {
+  return page.evaluate(() => {
+    const release: unknown = Reflect.get(window, 'releaseWordFlowTestLock');
+    if (typeof release !== 'function') throw new Error('Missing IndexedDB test lock');
+    release();
+  });
+}

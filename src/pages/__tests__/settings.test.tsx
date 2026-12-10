@@ -71,12 +71,11 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     // Must never use localStorage as a second settings store
     expect(setItemSpy).not.toHaveBeenCalled();
 
-    // Unimplemented phase 3-4 controls must not be shown
+    // Keep future modules hidden and expose the two functional backup controls.
     expect(screen.queryByText(/拼写/)).toBeNull();
     expect(screen.queryByText(/统计/)).toBeNull();
-    expect(screen.queryByRole('button', { name: /备份/ })).toBeNull();
-    expect(screen.queryByRole('link', { name: /备份/ })).toBeNull();
-    expect(screen.getByText(/备份功能上线前，请仅使用测试词本/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '完整备份' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '选择备份文件恢复' })).toBeTruthy();
   });
 
   it('支持修改 FSRS 期望记忆保持率、学习日切换时间与跨词本到期复习开关，且不写入 localStorage', async () => {
