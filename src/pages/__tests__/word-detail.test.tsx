@@ -194,10 +194,11 @@ describe('词条详情页：空字段隐藏、加入单词本、笔记与自定�
     await user.click(screen.getByRole('button', { name: '添加笔记' }));
     await user.type(screen.getByLabelText('笔记'), '临时助记');
     await user.click(screen.getByRole('button', { name: '保存笔记' }));
+    const noteRegion = screen.getByRole('region', { name: '我的笔记' });
+    const edit = await within(noteRegion).findByRole('button', { name: '编辑' });
     expect((await db.wordNotes.get(saved.id))?.text).toBe('临时助记');
 
-    const noteRegion = screen.getByRole('region', { name: '我的笔记' });
-    await user.click(within(noteRegion).getByRole('button', { name: '编辑' }));
+    await user.click(edit);
     await user.clear(within(noteRegion).getByLabelText('笔记'));
     await user.click(within(noteRegion).getByRole('button', { name: '保存笔记' }));
 

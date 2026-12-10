@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, screen, within } from '@testing-library/react';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getSettings } from '../../services/settings';
@@ -67,6 +67,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     const panel = within(await screen.findByRole('region', { name: '数据备份与恢复' }));
     expect(panel.getByText('正在读取上次备份时间…')).toBeTruthy();
     expect(panel.queryByText('尚无已确认保存的备份。')).toBeNull();
+    await waitFor(() => expect(error).toBeTypeOf('function'));
     act(() => error(new Error('settings read failed')));
     expect(panel.getByRole('alert').textContent).toBe('无法读取上次备份时间。');
     act(() => next(settings));
