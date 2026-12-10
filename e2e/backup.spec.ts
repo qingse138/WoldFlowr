@@ -1,8 +1,10 @@
 import { readFile } from 'node:fs/promises';
-import { expect, type Page } from '@playwright/test';
+import { createHash } from 'node:crypto';
+import { expect, type Locator, type Page } from '@playwright/test';
 import type { BackupTables } from '../src/types/backup';
+import { canonicalBackupJson } from '../src/services/backup-format';
 import { buildRealDictFixture } from './dict-fixture';
-import { legacyDist, test } from './pwa-server';
+import { deployedDist, legacyDist, test } from './pwa-server';
 import { applyUpdate, checkUpdate, confirmUpdate, createBook, lockStore, rateFirstWord,
   readLearningData, releaseStore, software } from './pwa-ui';
 
@@ -53,12 +55,13 @@ async function writeRows(page: Page, rows: Partial<BackupTables>) {
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction(Object.keys(values), 'readwrite');
+      const names = Object.keys(values).map(name => db.objectStoreNames.contains('runtimeState') ? 'user2_' + name : name);
+      const tx = db.transaction(names, 'readwrite');
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onabort = () => { db.close(); reject(tx.error); };
-      for (const [name, records] of Object.entries(values)) {
-        for (const record of records) tx.objectStore(name).put(record);
-      }
+      Object.values(values).forEach((records, i) => {
+        for (const record of records) tx.objectStore(names[i]).put(record);
+      });
     };
   }), rows);
 }
@@ -135,7 +138,7 @@ test('真实 IndexedDB：文件导出、全新设备预览及 11 张表逐项恢
     await loadFile(receiver, file.subarray(0, file.length - 7));
     await expect(panel(receiver).getByRole('alert')).toContainText(/截断|损坏|不完整/);
     await loadFile(receiver, file);
-    await expect(panel(receiver).getByText('格式 v1 · 数据库 v1')).toBeVisible();
+    await expect(panel(receiver).getByText('格式 v2 · 数据库 v2')).toBeVisible();
     await expect(panel(receiver).getByText('1 条背诵 · 1 条拼写')).toBeVisible();
     const protection = await prepareProtection(receiver);
     expect(JSON.parse(protection.toString()).tables).toEqual(empty.stores);
@@ -145,7 +148,7 @@ test('真实 IndexedDB：文件导出、全新设备预览及 11 张表逐项恢
     await acknowledgeProtection(receiver);
     await finalConfirm(receiver).click();
     await expect(receiver.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible();
-    expect(await readLearningData(receiver)).toEqual(before);
+    expect(await readLearningData(receiver)).toEqual({ ...before, generation: 1 });
     expect(await readLocalResources(receiver)).toEqual(resources);
     expect(await receiver.evaluate(async url => (await (await caches.open('unrelated-cache')).match(url))?.text(),
       pages.url + 'test/sentinel')).toBe('unchanged');
@@ -204,10 +207,10 @@ test('真实 IndexedDB：确认过期后以新保护备份重试，恢复期间�
   await expect(page.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible();
   await expect(observer).toHaveURL(pages.url + '#/');
   await expect(observer.getByRole('button', { name: '继续学习', exact: true })).toBeVisible();
-  expect(await readLearningData(page)).toEqual(before);
+  expect(await readLearningData(page)).toEqual({ ...before, generation: 1 });
   await confirmUpdate(page);
   await expect(software(page).getByText(/构建 pwa-new/)).toBeVisible();
-  expect(await readLearningData(page)).toEqual(before);
+  expect(await readLearningData(page)).toEqual({ ...before, generation: 1 });
   await page.goto(studyUrl);
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
 });
@@ -240,7 +243,7 @@ test('真实 IndexedDB：最后一张表的约束失败回滚所有清空和写�
     IDBObjectStore.prototype.add = function (value, key) {
       const result = add.call(this, value, key);
       // The second request uses the same real IndexedDB key.
-      return this.name === 'settings' ? add.call(this, value, key) : result;
+      return this.name === 'user2_settings' ? add.call(this, value, key) : result;
     };
   });
   await finalConfirm(page).click();
@@ -248,7 +251,7 @@ test('真实 IndexedDB：最后一张表的约束失败回滚所有清空和写�
   expect(await page.evaluate(() => Reflect.get(window, 'restoreClearedStores'))).toEqual([
     'customWords', 'wordNotes', 'wordbooks', 'wordbookMembers', 'recallCards', 'recallReviews',
     'spellingCards', 'spellingReviews', 'dailyPlans', 'learningSessions', 'settings',
-  ]);
+  ].map(name => 'user2_' + name));
   expect(await readLearningData(page)).toEqual(before);
 });
 
@@ -273,7 +276,7 @@ test('先前 8ef536f 软件产物的用户数据升级后可完整备份', async
   await expect(applyUpdate(page)).toBeEnabled();
   await confirmUpdate(page);
   await expect(software(page).getByText(/构建 pwa-new/)).toBeVisible();
-  expect(await readLearningData(page)).toEqual(before);
+  expect(await readLearningData(page)).toEqual({ ...before, version: 20, generation: 0 });
   expect(JSON.parse((await exportFile(page)).toString()).tables).toEqual(before.stores);
   await page.goto(studyUrl);
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
@@ -321,4 +324,290 @@ test('分享取消及分享返回均等待用户确认，持久化与可调整�
   await page.clock.setFixedTime(new Date(time + 2 * 86_400_000 + 1));
   await page.reload();
   await expect(page.getByText('已超过设定的备份提醒间隔。')).toBeVisible();
+});
+
+async function disableRestoreBroadcast(page: Page) {
+  await page.addInitScript(() => {
+    const post = BroadcastChannel.prototype.postMessage;
+    BroadcastChannel.prototype.postMessage = function (value) {
+      if (this.name !== 'wordflow:data-restore') post.call(this, value);
+    };
+  });
+}
+
+async function traceTransactions(page: Page) {
+  // Dexie binds the native transaction method when it opens the connection.
+  await page.addInitScript(() => {
+    const transact = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (names, access, options) {
+      const tx = transact.call(this, names, access, options);
+      const filter = Reflect.get(window, 'userTransactionFilter') as { table: string; mode: IDBTransactionMode } | undefined;
+      if (this.name === 'WordFlow' && filter && tx.mode === filter.mode && tx.objectStoreNames.contains(filter.table)) {
+        Reflect.set(window, 'observedUserTransaction', true);
+      }
+      return tx;
+    };
+  });
+}
+
+async function observeTransaction(page: Page, table: string, mode: IDBTransactionMode) {
+  await page.evaluate(filter => {
+    Reflect.set(window, 'userTransactionFilter', filter);
+    Reflect.set(window, 'observedUserTransaction', false);
+  }, { table, mode });
+}
+
+const awaitTransaction = (page: Page) =>
+  expect.poll(() => page.evaluate(() => Reflect.get(window, 'observedUserTransaction'))).toBe(true);
+const staleNotice = /数据已恢复，旧操作未执行/;
+
+async function openDelete(page: Page, bookUrl: string) {
+  await page.goto(bookUrl);
+  await page.getByRole('button', { name: '单词本更多操作' }).click();
+  await page.getByRole('button', { name: '删除单词本' }).click();
+  await expect(page.getByRole('dialog', { name: /^删除「/ })).toBeVisible();
+}
+
+const confirmDelete = (page: Page) =>
+  page.getByRole('dialog', { name: /^删除「/ }).getByRole('button', { name: '删除单词本' }).click();
+
+const deleteConfirmation = (page: Page) =>
+  page.getByRole('dialog', { name: /^删除「/ }).getByRole('button', { name: '删除单词本' });
+
+async function clickDuringLock(button: Locator) {
+  // The native keepalive transaction makes pointer hit-testing slow in WebKit.
+  // Click the same enabled DOM button without waiting for a paint.
+  await button.evaluate((element: HTMLButtonElement) => {
+    if (element.disabled) throw new Error('The action must be enabled before clicking');
+    element.click();
+  });
+}
+
+async function authorizeRestore(page: Page, file: Buffer) {
+  await loadFile(page, file);
+  await prepareProtection(page);
+  await acknowledgeProtection(page);
+}
+
+for (const kind of ['删除词本', '背诵评分', '写入设置'] as const) {
+  test(`禁用恢复广播时，同一写锁后排队的旧操作被拒绝：${kind}`, async ({ pages, page, context }) => {
+    test.setTimeout(120_000);
+    pages.dictionary = buildRealDictFixture();
+    await traceTransactions(page);
+    await disableRestoreBroadcast(page);
+    await disableFileShare(page);
+    await page.goto(pages.url + '#/settings');
+    await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+    await page.goto(pages.url + '#/');
+    await createBook(page);
+    await page.goto(pages.url + '#/');
+    await rateFirstWord(page);
+    const studyUrl = page.url();
+    await page.goto(pages.url + '#/settings');
+    const before = await readLearningData(page);
+    const [book] = before.stores.wordbooks as BackupTables['wordbooks'];
+    const file = await exportFile(page);
+    await authorizeRestore(page, file);
+
+    const other = await context.newPage();
+    await traceTransactions(other);
+    if (kind === '删除词本') {
+      await openDelete(other, pages.url + '#/books/' + book.id);
+      await observeTransaction(other, 'user2_wordbooks', 'readwrite');
+    } else if (kind === '背诵评分') {
+      await other.goto(studyUrl);
+      await other.getByRole('button', { name: '显示释义' }).click();
+      await observeTransaction(other, 'user2_settings', 'readonly');
+    } else {
+      await other.goto(pages.url + '#/settings');
+      await panel(other).getByLabel('备份提醒间隔（天）').fill('21');
+      await observeTransaction(other, 'user2_settings', 'readwrite');
+    }
+
+    const locker = await context.newPage();
+    await locker.goto(new URL('/outside', pages.url).href);
+    await observeTransaction(page, 'user2_wordbooks', 'readwrite');
+    const oldAction = kind === '删除词本' ? deleteConfirmation(other) : kind === '背诵评分'
+      ? other.getByRole('button', { name: /^熟练/ })
+      : panel(other).getByRole('button', { name: '保存提醒间隔' });
+    await expect(oldAction).toBeEnabled();
+    await lockStore(locker, 'wordbooks');
+    try {
+      await clickDuringLock(finalConfirm(page));
+      await awaitTransaction(page);
+      await clickDuringLock(oldAction);
+      await awaitTransaction(other);
+    } finally {
+      await releaseStore(locker);
+    }
+    await Promise.all([
+      expect(other.getByText(staleNotice)).toBeVisible(),
+      expect(page.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible(),
+    ]);
+    expect(await readLearningData(page)).toEqual({ ...before, generation: 1 });
+  });
+}
+
+test('恢复前打开的删除确认与两次恢复之间导出的文件都保留原代次', async ({ pages, page, context }) => {
+  pages.dictionary = buildRealDictFixture();
+  await disableRestoreBroadcast(page);
+  await disableFileShare(page);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  await page.goto(pages.url + '#/settings');
+  const before = await readLearningData(page);
+  const [book] = before.stores.wordbooks as BackupTables['wordbooks'];
+  const file = await exportFile(page);
+  const other = await context.newPage();
+  await disableFileShare(other);
+  await openDelete(other, pages.url + '#/books/' + book.id);
+
+  await page.bringToFront();
+  await authorizeRestore(page, file);
+  await finalConfirm(page).click();
+  await expect(page.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible();
+  await other.bringToFront();
+  await confirmDelete(other);
+  await expect(other.getByText(staleNotice)).toBeVisible();
+  expect(await readLearningData(page)).toEqual({ ...before, generation: 1 });
+  await other.goto(pages.url + '#/settings');
+  await other.reload(); // Bind the next export to generation 1.
+  await exportFile(other);
+
+  await page.bringToFront();
+  await authorizeRestore(page, file);
+  await finalConfirm(page).click();
+  await expect.poll(async () => (await readLearningData(page)).generation).toBe(2);
+  await other.bringToFront();
+  await panel(other).getByRole('button', { name: '我已保存完整备份' }).click();
+  await expect(panel(other).getByRole('alert')).toContainText(staleNotice);
+  expect(await readLearningData(page)).toEqual({ ...before, generation: 2 });
+});
+
+async function traceOpens(page: Page) {
+  await page.addInitScript(() => {
+    const trace: string[] = [];
+    Reflect.set(window, 'wordFlowDatabaseTrace', trace);
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (name, version) {
+      const request = version === undefined ? open.call(this, name) : open.call(this, name, version);
+      if (name !== 'WordFlow') return request;
+      trace.push(`request:${version ?? 'latest'}`);
+      request.addEventListener('error', () => trace.push(`error:${request.error?.name}`));
+      request.addEventListener('success', () => {
+        const conn = request.result;
+        trace.push(`open:${conn.version}`);
+        conn.addEventListener('versionchange', event => trace.push(`versionchange:${event.oldVersion}:${event.newVersion}`));
+      });
+      return request;
+    };
+    const close = IDBDatabase.prototype.close;
+    IDBDatabase.prototype.close = function () {
+      if (this.name === 'WordFlow') trace.push(`close:${this.version}`);
+      return close.call(this);
+    };
+  });
+}
+
+function databaseTrace(page: Page) {
+  return page.evaluate(() => Reflect.get(window, 'wordFlowDatabaseTrace') as string[]);
+}
+
+function makeV1File(stores: Record<string, unknown[]>) {
+  const payload = { format: 'wordflow-backup', formatVersion: 1, databaseVersion: 1, appVersion: '0.2.0',
+    exportedAt: +new Date('2026-12-10T12:00:00Z'),
+    counts: Object.fromEntries(Object.entries(stores).map(([name, rows]) => [name, rows.length])), tables: stores };
+  const sha256 = createHash('sha256').update(canonicalBackupJson(payload)).digest('hex');
+  return Buffer.from(JSON.stringify({ ...payload, integrity: { algorithm: 'SHA-256', sha256 } }));
+}
+
+test('部署版 c68e674 的排队写随 v1 迁移保留，旧连接重开后的写入与恢复结果隔离', async ({ pages, page, context }) => {
+  test.skip(!deployedDist, 'Requires deployed Pages artifact via WORDFLOW_C68E674_DIST');
+  test.setTimeout(150_000);
+  pages.dictionary = buildRealDictFixture();
+  pages.release = 'deployed-c68e674';
+  await traceTransactions(page);
+  await traceOpens(page);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText(/构建 c68e674/)).toBeVisible();
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  await page.goto(pages.url + '#/');
+  await rateFirstWord(page);
+  const before = await readLearningData(page);
+  expect(before).toMatchObject({ version: 10, generation: null });
+  const [book] = before.stores.wordbooks as BackupTables['wordbooks'];
+  const renamed = { ...book, name: '升级排队中的旧写入' };
+  const expected = { ...before.stores, wordbooks: [renamed] };
+  await page.goto(pages.url + '#/books/' + book.id);
+  await page.getByRole('button', { name: '单词本更多操作' }).click();
+  await page.getByRole('button', { name: '重命名', exact: true }).click();
+  await page.getByLabel('新名称').fill(renamed.name);
+
+  const updater = await context.newPage();
+  await traceOpens(updater);
+  await disableFileShare(updater);
+  await updater.addInitScript(() => {
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function (value, key) {
+      if (this.name === 'runtimeState' && sessionStorage.getItem('failGenerationMigration') === 'yes') {
+        sessionStorage.removeItem('failGenerationMigration');
+        throw new Error('Injected failure in generation initialization');
+      }
+      return add.call(this, value, key);
+    };
+  });
+  await updater.goto(pages.url + '#/settings');
+  await updater.evaluate(() => sessionStorage.setItem('failGenerationMigration', 'yes'));
+  pages.release = 'pwa-new';
+  await checkUpdate(updater).click();
+  await expect(applyUpdate(updater)).toBeEnabled();
+
+  const locker = await context.newPage();
+  await locker.goto(new URL('/outside', pages.url).href);
+  await observeTransaction(page, 'wordbooks', 'readwrite');
+  await page.evaluate(() => { Reflect.get(window, 'wordFlowDatabaseTrace').length = 0; });
+  await lockStore(locker, 'wordbooks');
+  try {
+    await clickDuringLock(page.getByRole('button', { name: '保存名称' }));
+    await awaitTransaction(page);
+    const reloaded = updater.waitForEvent('domcontentloaded');
+    await clickDuringLock(applyUpdate(updater));
+    await clickDuringLock(updater.getByRole('dialog', { name: '确认更新 WordFlow' })
+      .getByRole('button', { name: '已保存，更新' }));
+    await reloaded;
+    await expect.poll(() => databaseTrace(updater)).toContain('request:20');
+    await expect.poll(() => databaseTrace(page)).toContain('versionchange:10:20');
+    await expect.poll(() => databaseTrace(page)).toContain('close:10');
+    await expect(updater.getByRole('alert')).toContainText('关闭其他 WordFlow 页面');
+    await expect(panel(updater)).toHaveCount(0);
+  } finally {
+    await releaseStore(locker);
+  }
+  await expect(updater.getByRole('alert')).toContainText('本地数据库暂时无法打开');
+  expect(await readLearningData(locker)).toEqual({ ...before, stores: expected });
+
+  await updater.reload();
+  await expect(software(updater).getByText(/构建 pwa-new/)).toBeVisible();
+  expect(await readLearningData(updater)).toEqual({ version: 20, generation: 0, stores: expected });
+  expect(Object.values((await readLearningData(locker, true)).stores).every(rows => rows.length === 0)).toBe(true);
+  const file = makeV1File(before.stores);
+  await authorizeRestore(updater, file);
+  await finalConfirm(updater).click();
+  await expect(updater.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible();
+  const restored = { version: 20, generation: 1, stores: before.stores };
+  expect(await readLearningData(updater)).toEqual(restored);
+
+  await page.bringToFront();
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  await expect.poll(() => databaseTrace(page)).toEqual(expect.arrayContaining([
+    'request:10', 'error:VersionError', 'request:latest', 'open:20',
+  ]));
+  expect((await readLearningData(locker, true)).stores.wordbooks).toHaveLength(1);
+  expect((await readLearningData(locker, true)).stores.wordbooks[0]).not.toHaveProperty('id', book.id);
+  expect(await readLearningData(updater)).toEqual(restored);
 });

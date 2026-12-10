@@ -10,8 +10,9 @@ import type { E2EDictFixture } from './dict-fixture';
 
 const build = promisify(execFile);
 const basePath = '/WoldFlowr/';
-export type Release = 'pwa-old' | 'pwa-new' | 'pwa-latest' | 'pwa-branded' | 'legacy-8ef536f';
+export type Release = 'pwa-old' | 'pwa-new' | 'pwa-latest' | 'pwa-branded' | 'legacy-8ef536f' | 'deployed-c68e674';
 export const legacyDist = process.env.WORDFLOW_8EF536F_DIST;
+export const deployedDist = process.env.WORDFLOW_C68E674_DIST;
 const contentTypes: Record<string, string> = {
   '.css': 'text/css',
   '.html': 'text/html; charset=utf-8',
@@ -98,7 +99,8 @@ export const test = baseTest.extend<{ pages: PagesFixture }, { builds: string }>
       const current = fixture.staleIndex && relative === 'index.html' ? 'pwa-old' : fixture.release;
       const brandedAsset = relative === 'sw.js' || relative === 'manifest.webmanifest';
       const releaseDir = current === 'pwa-branded' && !brandedAsset ? 'pwa-new' : current;
-      const directory = current === 'legacy-8ef536f' && legacyDist ? resolve(legacyDist) : resolve(builds, releaseDir);
+      const artifact = current === 'deployed-c68e674' ? deployedDist : current === 'legacy-8ef536f' ? legacyDist : null;
+      const directory = artifact ? resolve(artifact) : resolve(builds, releaseDir);
       try {
         let body: Buffer | string;
         if (fixture.assetOverride?.path === relative) {

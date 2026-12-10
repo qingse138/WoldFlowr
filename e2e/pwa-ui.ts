@@ -1,4 +1,5 @@
 import { expect, type Page } from '@playwright/test';
+import { userTableNames } from '../src/db/database';
 
 export const software = (page: Page) => page.getByRole('region', { name: '软件与离线' });
 export const checkUpdate = (page: Page) => software(page).getByRole('button', { name: '检查软件更新' });
@@ -28,17 +29,20 @@ export async function rateFirstWord(page: Page) {
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
 }
 
-export async function readLearningData(page: Page) {
-  return page.evaluate(() => new Promise<{ version: number; stores: Record<string, unknown[]> }>((done, reject) => {
+export async function readLearningData(page: Page, legacy = false) {
+  return page.evaluate(({ names, legacy }) => new Promise<{ version: number; generation: number | null; stores: Record<string, unknown[]> }>((done, reject) => {
     const open = indexedDB.open('WordFlow');
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const names = Array.from(db.objectStoreNames).filter((name) => !name.startsWith('dictionary'));
-      const transaction = db.transaction(names, 'readonly');
-      const requests = names.map((name) => transaction.objectStore(name).getAll());
+      const hasGeneration = db.objectStoreNames.contains('runtimeState');
+      const stores = names.map(name => hasGeneration && !legacy ? 'user2_' + name : name);
+      const transaction = db.transaction(hasGeneration ? [...stores, 'runtimeState'] : stores, 'readonly');
+      const requests = stores.map((name) => transaction.objectStore(name).getAll());
+      const generation = hasGeneration ? transaction.objectStore('runtimeState').get('generation') : null;
       transaction.oncomplete = () => {
-        done({ version: db.version, stores: Object.fromEntries(names.map((name, i) => [name, requests[i].result])) });
+        done({ version: db.version, generation: generation?.result?.value ?? null,
+          stores: Object.fromEntries(names.map((name, i) => [name, requests[i].result])) });
         db.close();
       };
       transaction.onabort = () => {
@@ -46,7 +50,7 @@ export async function readLearningData(page: Page) {
         reject(transaction.error);
       };
     };
-  }));
+  }), { names: userTableNames, legacy });
 }
 
 export function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'learningSessions') {
@@ -55,15 +59,16 @@ export function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'l
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const transaction = db.transaction(storeName, 'readwrite');
-      const store = transaction.objectStore(storeName);
+      const name = db.objectStoreNames.contains('runtimeState') ? 'user2_' + storeName : storeName;
+      const transaction = db.transaction(name, 'readwrite');
+      const store = transaction.objectStore(name);
       let locked = true;
-      Object.assign(window, { releaseWordFlowTestLock: () => { locked = false; } });
-      transaction.oncomplete = () => db.close();
-      transaction.onabort = () => {
-        db.close();
-        reject(transaction.error);
-      };
+      const done = new Promise<void>((unlocked, failed) => {
+        transaction.oncomplete = () => { db.close(); unlocked(); };
+        transaction.onabort = () => { db.close(); failed(transaction.error); };
+      });
+      Object.assign(window, { releaseWordFlowTestLock: () => { locked = false; return done; } });
+      void done.catch(reject);
       function keepAlive() {
         store.count().onsuccess = () => {
           resolve();
@@ -76,9 +81,9 @@ export function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'l
 }
 
 export function releaseStore(page: Page) {
-  return page.evaluate(() => {
+  return page.evaluate(async () => {
     const release: unknown = Reflect.get(window, 'releaseWordFlowTestLock');
     if (typeof release !== 'function') throw new Error('Missing IndexedDB test lock');
-    release();
+    await release();
   });
 }

@@ -480,8 +480,9 @@ async function countIndexedDbRecords(
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
         const db = open.result;
-        const transaction = db.transaction(table, insertLegacyNote ? 'readwrite' : 'readonly');
-        const store = transaction.objectStore(table);
+        const name = 'user2_' + table;
+        const transaction = db.transaction(name, insertLegacyNote ? 'readwrite' : 'readonly');
+        const store = transaction.objectStore(name);
         if (insertLegacyNote) store.put({ wordId, text: '', examples: [], updatedAt: 1 });
         const count = store.count(wordId);
         transaction.oncomplete = () => {
