@@ -14,6 +14,10 @@ export async function createBook(page: Page) {
   await page.getByRole('button', { name: '新建单词本' }).click();
   await page.getByLabel('单词本名称').fill('手机测试词本');
   await page.getByRole('button', { name: '创建单词本' }).click();
+  await importTestWords(page);
+}
+
+export async function importTestWords(page: Page) {
   await page.getByRole('button', { name: '导入单词' }).click();
   await page.getByRole('radio', { name: '批量粘贴' }).click();
   await page.getByLabel('粘贴单词列表').fill('abandon, ability');

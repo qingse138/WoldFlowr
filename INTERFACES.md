@@ -28,7 +28,8 @@
 - 从 `src/services/data-generation.ts` 导入 `getDataGeneration()`、`DataGeneration` 和 `DataGenerationError`。在取得业务状态或形成操作意图前读取代次，为表单、确认框、评分和异步流程保留原值。React 入口通过 `useDataGeneration()` 获取当前路由挂载时的代次。
 - 将该代次作为业务写入函数最后一个参数。可选参数在代次之前时用 `undefined` 跳过。仍使用原先调用方式的客户端只兼容初始代次 0，写入在恢复后会明确失败。`getRecallSession` 可以隐式写回检查点，调用方同样需传入代次。
 - 核心层使用 `runDataWrite(database, generation, tables, work)` 建立写事务，将元数据表与业务表锁在同一事务内，并在任何业务写入前核对代次。旧代次返回 `DataGenerationError` 的 `generation-changed`，不得用新代次重试旧意图。今日巩固、拼写和统计沿用此契约。
-- Dexie v2 在同一升级事务内迁移 11 张用户表并初始化代次。数据库对象的逻辑表属性指向 `user2_*` 物理表。旧名称保留为隔离表，旧构建重开后只写隔离表。元数据 `runtimeState` 从各版本备份中排除。恢复成功时推进代次，写入失败时用户表及代次同时回滚。
+- Dexie v2 在同一升级事务内迁移 11 张用户表、初始化代次和封闭旧存储。数据库对象的逻辑表属性指向 `user2_*`。旧名称的空表保留索引并改用保留主键路径，旧构建重开数据库时使用原主键写入会失败。元数据 `runtimeState` 从各版本备份中排除。恢复成功时推进代次，写入失败时用户表及代次同时回滚。
+- `initializeData` 在挂载业务界面前检查原生 IndexedDB 版本，实际 v1 须取得活动 Service Worker 的 `WORDFLOW_DATA_CUTOVER` 许可后才能发起升级。Worker 以 Web Lock 串行化旧版导航准入与切换许可，持久记录封闭状态及尚未解决的旧版导航。仍有旧构建或不能证明兼容的本站客户端时延后迁移。普通兼容更新沿用 `WORDFLOW_ACTIVATE_UPDATE`，不等待其他兼容构建关闭。`WordFlowSchemaCutover` 是 Worker 的内部元数据，不属于用户备份。
 
 ## 查词与个人内容
 
@@ -324,6 +325,7 @@ subscribeDataRestore(listener: () => void): () => void
 - v2 中 `customWords` 的 `definition`、`phonetic`、`partOfSpeech` 以 JSON `null` 表示显式 `undefined` 属性，省略字段依旧省略，字符串原样保留。保护快照使用同一表示。带有显式字段的旧词条仍视为用户保存的记录。
 - 摘要覆盖除 `integrity` 外的根对象。使用 UTF-8 编码 JSON，递归排序对象键，保持数组顺序，使用紧凑序列化，摘要为 64 位小写十六进制。摘要用于检测意外损坏。历史流水允许缺少对应会话，包括 `legacy`。存在会话时要求背诵和拼写模式相符。
 - `backup-format.ts` 的 `BackupMigration` 按源和目标的格式版本、数据库版本注册逐步转换。先核对原版本的信封及摘要，再解码和迁移表数据，最后验证当前结构。校验按照 `ts-fsrs@6.0.1` 的 FSRS-6 状态、参数及实际会话写入契约核对卡片和断点。预览显示文件内的源版本和可恢复记录数。
+- 背诵卡仅评分一次时，`firstLearnedAt` 等于 `fsrs.lastReviewAt`。多次评分允许设备校时导致的时序变化。当前拼写卡类型没有 `firstLearnedAt`。
 
 ## 背诵队列与会话
 
