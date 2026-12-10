@@ -75,8 +75,12 @@ async function readManifest(page: Page) {
 async function stopAndReadManifest(page: Page, pages: PagesFixture) {
   const session = await page.context().newCDPSession(page);
   const versions = new Map<string, { versionId: string; scriptURL: string; status: string; runningStatus: string }>();
+  const transitions: Array<{ versionId: string; runningStatus: string }> = [];
   session.on('ServiceWorker.workerVersionUpdated', ({ versions: updated }) => {
-    for (const version of updated) versions.set(version.versionId, version);
+    for (const version of updated) {
+      versions.set(version.versionId, version);
+      transitions.push(version);
+    }
   });
   try {
     await session.send('ServiceWorker.enable');
@@ -86,10 +90,16 @@ async function stopAndReadManifest(page: Page, pages: PagesFixture) {
     );
     await expect.poll(() => current()?.versionId).toBeTruthy();
     const versionId = current()!.versionId;
+    const beforeStop = transitions.length;
     await session.send('ServiceWorker.stopWorker', { versionId });
-    await expect.poll(() => versions.get(versionId)?.runningStatus).toBe('stopped');
+    const stopped = () => transitions.findIndex((event, index) =>
+      index >= beforeStop && event.versionId === versionId && event.runningStatus === 'stopped');
+    // Another browser request can wake the worker before the next poll. The
+    // CDP transitions still prove the original worker instance was stopped.
+    await expect.poll(stopped).toBeGreaterThanOrEqual(beforeStop);
     const manifest = await readManifest(page);
-    await expect.poll(() => versions.get(versionId)?.runningStatus).toBe('running');
+    await expect.poll(() => transitions.slice(stopped() + 1)
+      .some(event => event.versionId === versionId && event.runningStatus === 'running')).toBe(true);
     return manifest;
   } finally {
     await session.detach();

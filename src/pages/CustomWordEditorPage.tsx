@@ -1,3 +1,4 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
@@ -33,6 +34,7 @@ export function CustomWordEditorPage() {
 }
 
 function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
+  const generation = useDataGeneration();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { active, refresh } = useWordbooks();
@@ -119,11 +121,11 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
     try {
       const saved = await saveCustomWord(
         { word: spelling, phonetic, partOfSpeech, translation, definition },
-        isEditMode ? editTarget?.custom : undefined,
+        isEditMode ? editTarget?.custom : undefined, generation,
       );
 
       if (!isEditMode && addToActive && active) {
-        await addWordbookWords(active.id, [saved.id]);
+        await addWordbookWords(active.id, [saved.id], generation);
         await refresh();
       }
 

@@ -1,10 +1,21 @@
 import { Dexie } from 'dexie';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWordId } from '../lib/word-identity';
 import type { FsrsCardState, LearningSession } from '../types';
-import { WordFlowDatabase } from './database';
+import { DatabaseMigrationPending, userStore, userTableNames, WordFlowDatabase } from './database';
 
-describe('WordFlow database version 1', () => {
+// Store definitions from the shipped v1 build.
+const v1 = {
+  dictionary: '[version+id], [version+normalizedWord]', dictionaryImports: 'id',
+  customWords: 'id, normalizedWord', wordNotes: 'wordId', wordbooks: 'id',
+  wordbookMembers: '[wordbookId+wordId], [wordbookId+position], wordId',
+  recallCards: 'wordId, fsrs.dueAt', recallReviews: 'id, [wordId+reviewedAt], [sessionId+reviewedAt], studyDate',
+  spellingCards: 'wordId, fsrs.dueAt', spellingReviews: 'id, [wordId+reviewedAt], [sessionId+reviewedAt], studyDate',
+  dailyPlans: 'studyDate', settings: 'id',
+  learningSessions: 'id, studyDate, [mode+scope+status+updatedAt], [wordbookId+mode+scope+status+updatedAt]',
+};
+
+describe('WordFlow database', () => {
   let db: WordFlowDatabase;
 
   beforeEach(() => {
@@ -15,26 +26,55 @@ describe('WordFlow database version 1', () => {
     await db.delete();
   });
 
-  it('opens and creates all version 1 object stores', async () => {
+  it('opens v2 with the full v1 schema, isolated user stores and generation metadata', async () => {
     await db.open();
 
     expect(db.isOpen()).toBe(true);
-    expect(db.verno).toBe(1);
-    expect(Array.from(db.backendDB().objectStoreNames).sort()).toEqual([
-      'customWords',
-      'dailyPlans',
-      'dictionary',
-      'dictionaryImports',
-      'learningSessions',
-      'recallCards',
-      'recallReviews',
-      'settings',
-      'spellingCards',
-      'spellingReviews',
-      'wordNotes',
-      'wordbookMembers',
-      'wordbooks',
-    ]);
+    expect(db.verno).toBe(2);
+    expect(Array.from(db.backendDB().objectStoreNames).sort())
+      .toEqual([...Object.keys(v1), ...userTableNames.map(userStore), 'runtimeState'].sort());
+    expect(await db.runtimeState.get('generation')).toEqual({ id: 'generation', value: 0 });
+  });
+
+  it('rolls back all schema and data changes when migration cannot create the generation row', async () => {
+    const legacy = new Dexie(db.name);
+    legacy.version(1).stores(v1);
+    const book = { id: 'saved', name: 'Saved', createdAt: 100 };
+    await legacy.table('wordbooks').add(book);
+    legacy.close();
+    const blocked = new WordFlowDatabase(db.name, () => false);
+    await expect(blocked.open()).rejects.toBeInstanceOf(DatabaseMigrationPending);
+    const add = IDBObjectStore.prototype.add;
+    const failure = vi.spyOn(IDBObjectStore.prototype, 'add').mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === 'runtimeState') throw new Error('generation creation failed');
+      return add.call(this, value, key);
+    });
+    try {
+      await expect(db.open()).rejects.toThrow('generation creation failed');
+    } finally {
+      failure.mockRestore();
+    }
+    try {
+      await legacy.open();
+      expect(legacy.backendDB().version).toBe(10);
+      expect(Array.from(legacy.backendDB().objectStoreNames).sort()).toEqual(Object.keys(v1).sort());
+      expect(legacy.backendDB().transaction('wordbooks').objectStore('wordbooks').keyPath).toBe('id');
+      expect(await legacy.table('wordbooks').toArray()).toEqual([book]);
+    } finally {
+      legacy.close();
+    }
+    await db.open();
+    expect(await db.wordbooks.toArray()).toEqual([book]);
+    expect(await db.runtimeState.get('generation')).toEqual({ id: 'generation', value: 0 });
+    await legacy.open();
+    try {
+      expect(legacy.backendDB().version).toBe(20);
+      await expect(legacy.table('wordbooks').add(book)).rejects.toMatchObject({ name: 'DataError' });
+      expect(await legacy.table('wordbooks').count()).toBe(0);
+      expect(await db.wordbooks.toArray()).toEqual([book]);
+    } finally {
+      legacy.close();
+    }
   });
 
   it('allows a word in multiple books and rejects duplicate membership', async () => {

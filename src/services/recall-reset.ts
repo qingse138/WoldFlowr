@@ -1,5 +1,6 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { runDataWrite, type DataGeneration } from './data-generation';
 import { now } from '../lib/clock';
 import type { WordbookId, WordId } from '../types';
 import { complete } from './recall-checkpoint';
@@ -70,11 +71,11 @@ export function createRecallResetService(database: WordFlowDatabase, clock = now
     return database.transaction('r', tables, async () => (await readResetSnapshot(database, wordbookId, selection)).preview);
   }
 
-  async function resetWordRecall(input: ConfirmedRecallReset): Promise<{ reset: number; removedPending: number }> {
+  async function resetWordRecall(input: ConfirmedRecallReset, generation: DataGeneration = 0): Promise<{ reset: number; removedPending: number }> {
     if (!input || input.confirmed !== true || !input.confirmation) throw new RecallResetError('confirmation-required');
     const { wordbookId, confirmation } = input;
     const selection = [...new Set(input.wordIds)];
-    return database.transaction('rw', tables, async () => {
+    return runDataWrite(database, generation, tables, async () => {
       const { preview, checkpoints } = await readResetSnapshot(database, wordbookId, selection);
       if (confirmation !== preview.confirmation) throw new RecallResetError('preview-changed');
       const at = clock();

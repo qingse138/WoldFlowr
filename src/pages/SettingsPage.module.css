@@ -58,6 +58,11 @@
   overflow-wrap: anywhere;
 }
 
+.backupValue {
+  composes: infoValue;
+  margin: 0;
+}
+
 .subtext {
   font-size: var(--text-footnote);
   color: var(--text-2);

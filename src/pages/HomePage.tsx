@@ -1,6 +1,7 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { DictionaryStatusCard } from '../components/DictionaryStatusCard';
@@ -23,6 +24,7 @@ import { useToast } from '../components/Toast';
 import { WordbookPicker } from '../components/WordbookPicker';
 import { useSettings } from '../hooks/useSettings';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { isBackupReminderDue } from '../services/backup';
 import {
   DailyRecallPlanError,
   updateDailyRecallPlan,
@@ -68,6 +70,7 @@ async function withSettingsRetry<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 export function HomePage() {
+  const generation = useDataGeneration();
   const navigate = useNavigate();
   const { settings } = useSettings();
   const { active: currentBook, loading, error: booksError, refresh, selectActive } = useWordbooks();
@@ -240,7 +243,7 @@ export function HomePage() {
     setCreating(true);
     setCreateError(null);
     try {
-      const created = await createWordbook(trimmed);
+      const created = await createWordbook(trimmed, generation);
       await refresh();
       if (!aliveRef.current) return;
       setNewName('');
@@ -302,7 +305,7 @@ export function HomePage() {
     try {
       await updateDailyRecallPlan(
         { [planDraft.field]: parsed },
-        planDraft.studyDate,
+        planDraft.studyDate, generation,
       );
       await fetchHomeData('invalidate');
       if (!aliveRef.current) return;
@@ -389,8 +392,8 @@ export function HomePage() {
       aliveRef.current && queryRef.current === homeQuery && !switchingBookRef.current;
     try {
       const view = continuation
-        ? await withSettingsRetry(() => getRecallSession(continuation.sessionId))
-        : await withSettingsRetry(() => startRecallSession(bookId));
+        ? await withSettingsRetry(() => getRecallSession(continuation.sessionId, generation))
+        : await withSettingsRetry(() => startRecallSession(bookId, undefined, generation));
       if (view?.state === 'book-changed' || view?.state === 'book-deleted') {
         throw new RecallError('book-changed');
       }
@@ -747,6 +750,12 @@ export function HomePage() {
         />
       )}
 
+      {settings && isBackupReminderDue(settings) && (
+        <InlineMessage tone="info">
+          {settings.lastBackupAt === null ? '尚无已确认保存的备份。' : '已超过设定的备份提醒间隔。'}
+          {' '}<Link to="/settings">前往设置备份</Link>
+        </InlineMessage>
+      )}
       <DictionaryStatusCard />
 
       <WordbookPicker

@@ -1,5 +1,6 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { runDataWrite, type DataGeneration } from './data-generation';
 import { now } from '../lib/clock';
 import { createFsrsAdapter, type FsrsAdapter } from '../lib/fsrs';
 import {
@@ -42,10 +43,10 @@ function operationId(session: RecallSession, card: RecallCard | undefined, reten
 export function createRecallSessionService(database: WordFlowDatabase, clock = now) {
   const tables = recallSessionTables(database);
 
-  async function withScheduler<T>(work: (settings: AppSettings, adapter: FsrsAdapter, at: Date) => Promise<T>) {
+  async function withScheduler<T>(generation: DataGeneration, work: (settings: AppSettings, adapter: FsrsAdapter, at: Date) => Promise<T>) {
     const initial = await readAppSettings(database);
     const adapter = await createFsrsAdapter(initial.desiredRetention);
-    return database.transaction('rw', tables, async () => {
+    return runDataWrite(database, generation, tables, async () => {
       const settings = await readAppSettings(database);
       if (initial.desiredRetention !== settings.desiredRetention) throw new RecallError('settings-changed');
       return work(settings, adapter, clock());
@@ -81,8 +82,8 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
     return view(session, settings, adapter, at);
   }
 
-  function startRecallSession(wordbookId: WordbookId, earlyWords?: readonly WordId[]) {
-    return withScheduler(async (settings, adapter, at) => {
+  function startRecallSession(wordbookId: WordbookId, earlyWords?: readonly WordId[], generation: DataGeneration = 0) {
+    return withScheduler(generation, async (settings, adapter, at) => {
       await checkCurrentBook(database, settings, wordbookId);
       if (earlyWords === undefined) {
         const existing = await findActiveDailyRecall(database, wordbookId, settings);
@@ -97,9 +98,9 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
     });
   }
 
-  function startSelectedRecallSession(wordbookId: WordbookId, wordIds: readonly WordId[]) {
+  function startSelectedRecallSession(wordbookId: WordbookId, wordIds: readonly WordId[], generation: DataGeneration = 0) {
     const ids = [...new Set(wordIds)];
-    return withScheduler(async (settings, adapter, at) => {
+    return withScheduler(generation, async (settings, adapter, at) => {
       await checkCurrentBook(database, settings, wordbookId);
       const [members, cards] = await Promise.all([
         database.wordbookMembers.bulkGet(ids.map(wordId => [wordbookId, wordId])), database.recallCards.bulkGet(ids),
@@ -109,22 +110,22 @@ export function createRecallSessionService(database: WordFlowDatabase, clock = n
     });
   }
 
-  function getRecallSession(id: string) {
-    return withScheduler(async (settings, adapter, at) => view(await requireRecallSession(database, id), settings, adapter, at));
+  function getRecallSession(id: string, generation: DataGeneration = 0) {
+    return withScheduler(generation, async (settings, adapter, at) => view(await requireRecallSession(database, id), settings, adapter, at));
   }
 
   /** A deliberate user action may present a lone consolidation word again after the pause. */
-  function resumeRecallSession(id: string) {
-    return withScheduler(async (settings, adapter, at) => view(await requireRecallSession(database, id), settings, adapter, at, true));
+  function resumeRecallSession(id: string, generation: DataGeneration = 0) {
+    return withScheduler(generation, async (settings, adapter, at) => view(await requireRecallSession(database, id), settings, adapter, at, true));
   }
 
-  async function rateRecall(input: RecallScore): Promise<RecallReview> {
+  async function rateRecall(input: RecallScore, generation: DataGeneration = 0): Promise<RecallReview> {
     const { sessionId, operationId: key, rating, activeDurationMs = 0 } = input;
     if (!['Again', 'Hard', 'Good', 'Easy'].includes(rating) ||
         !Number.isSafeInteger(activeDurationMs) || activeDurationMs < 0 || !key) {
       throw new RecallError('invalid-input');
     }
-    return withScheduler(async (settings, adapter, at) => {
+    return withScheduler(generation, async (settings, adapter, at) => {
       const session = await requireRecallSession(database, sessionId);
       const prior = await database.recallReviews.get(key);
       if (prior) {

@@ -16,6 +16,7 @@ import { useSpeech, type Accent } from '../hooks/speech';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useSettings } from '../hooks/useSettings';
 import type { AppSettings } from '../types';
+import { DataBackupSettings } from './DataBackupSettings';
 import styles from './SettingsPage.module.css';
 
 const THEME_OPTIONS: ReadonlyArray<{ value: AppSettings['theme']; label: string }> = [
@@ -198,6 +199,7 @@ export function SettingsPage() {
     <div className={styles.page}>
       <LargeTitle title="设置" />
       <AppUpdateCard />
+      <DataBackupSettings />
 
       {Boolean(settingsError) && (
         <InlineMessage tone="error">{describeError(settingsError)}</InlineMessage>

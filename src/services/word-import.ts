@@ -1,5 +1,6 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { runDataWrite, type DataGeneration } from './data-generation';
 import { parseCsv } from '../lib/csv';
 import { createWordId, getWordSpelling, matchWordId, normalizeWordForMatch } from '../lib/word-identity';
 import type { WordbookId, WordId } from '../types';
@@ -265,14 +266,14 @@ export function createWordImportService(database: WordFlowDatabase) {
     wordbookId: WordbookId,
     spellings: readonly string[],
     { selections }: WordImportOptions = {},
+    generation: DataGeneration = 0,
   ): Promise<WordImportResult> {
     const words = cleanSpellings(spellings);
 
     if (!selections?.size) {
       const exact = words.map((input) => ({ input, wordId: createWordId(input) }));
       const ids = [...new Set(exact.map(({ wordId }) => wordId))];
-      const direct = await database.transaction(
-        'rw', [database.wordbooks, database.wordbookMembers, ...wordContentTables(database)], async () => {
+      const direct = await runDataWrite(database, generation, [database.wordbooks, database.wordbookMembers, ...wordContentTables(database)], async () => {
           await requireWordbook(database, wordbookId);
           const known = await readExactContentIds(database, ids);
           return known.size === ids.length ? commitResolved(wordbookId, exact) : null;
@@ -282,7 +283,7 @@ export function createWordImportService(database: WordFlowDatabase) {
     }
 
     const request = await prepareWordCandidates(words);
-    return database.transaction('rw', [database.wordbooks, ...wordIdentityTables(database)], async () => {
+    return runDataWrite(database, generation, [database.wordbooks, ...wordIdentityTables(database)], async () => {
       await requireWordbook(database, wordbookId);
       const candidates = await readWordCandidates(database, request);
       const resolved = words.map((input): ResolvedInput | AmbiguousInput => {
@@ -369,24 +370,26 @@ export function createWordImportService(database: WordFlowDatabase) {
     wordbookId: WordbookId,
     input: WordImportInput,
     options?: WordImportOptions,
+    generation: DataGeneration = 0,
   ): Promise<WordImportResult> {
-    return importWords(wordbookId, parseWordImport(input), options);
+    return importWords(wordbookId, parseWordImport(input), options, generation);
   }
 
   async function importWordFile(
     wordbookId: WordbookId,
     file: File,
     options: WordImportFileOptions & WordImportOptions = {},
+    generation: DataGeneration = 0,
   ): Promise<WordImportResult> {
-    return importWords(wordbookId, await parseWordImportFile(file, options), options);
+    return importWords(wordbookId, await parseWordImportFile(file, options), options, generation);
   }
 
-  async function removeUnmatchedImportWord(wordbookId: WordbookId, wordId: WordId): Promise<{
+  async function removeUnmatchedImportWord(wordbookId: WordbookId, wordId: WordId, generation: DataGeneration = 0): Promise<{
     removed: boolean;
     placeholderDeleted: boolean;
   }> {
     const { wordbooks, wordbookMembers, customWords } = database;
-    return database.transaction('rw', [wordbooks, customWords, ...wordReferenceTables(database)], async () => {
+    return runDataWrite(database, generation, [wordbooks, customWords, ...wordReferenceTables(database)], async () => {
       await requireWordbook(database, wordbookId);
       const memberKey: [WordbookId, WordId] = [wordbookId, wordId];
       if (!await wordbookMembers.get(memberKey)) return { removed: false, placeholderDeleted: false };

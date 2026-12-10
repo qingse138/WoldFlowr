@@ -1,3 +1,4 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import {
   useEffect,
@@ -169,6 +170,7 @@ function describeImportFileError(err: unknown, ext: string): string {
 }
 
 export function ImportPage() {
+  const generation = useDataGeneration();
   const { bookId } = useParams();
   const navigate = useNavigate();
   const { view } = useDictionaryStatus();
@@ -520,12 +522,12 @@ export function ImportPage() {
         importRes = await importWordInput(boundBook.id, {
           format: 'manual',
           text: manualText,
-        });
+        }, undefined, generation);
       } else if (tab === 'paste') {
         importRes = await importWordInput(boundBook.id, {
           format: 'paste',
           text: pasteText,
-        });
+        }, undefined, generation);
       } else {
         if (!selectedFile) return;
         const options: WordImportFileOptions = {
@@ -542,7 +544,7 @@ export function ImportPage() {
           options.csvHeader = toCsvHeaderOption(csvHeaderChoice);
           options.csvWordColumn = activeCsvColumn;
         }
-        importRes = await importWordFile(boundBook.id, selectedFile, options);
+        importRes = await importWordFile(boundBook.id, selectedFile, options, generation);
       }
 
       try {
@@ -595,7 +597,7 @@ export function ImportPage() {
     try {
       const resolvedRes = await importWords(boundBookId, chosenInputs, {
         selections: chosenMap,
-      });
+      }, generation);
       try {
         await refresh();
       } catch {
@@ -736,7 +738,7 @@ export function ImportPage() {
         phonetic: editPhonetic,
         definition: editDefinition,
         partOfSpeech: editPartOfSpeech,
-      }, editSnapshot);
+      }, editSnapshot, generation);
       if (!aliveRef.current || epoch !== pageEpochRef.current) return;
       setResult((prev) =>
         prev && prev.bookId === boundBookId
@@ -787,7 +789,7 @@ export function ImportPage() {
     setDeletingUnmatched(true);
 
     try {
-      await removeUnmatchedImportWord(boundBookId, item.wordId);
+      await removeUnmatchedImportWord(boundBookId, item.wordId, generation);
       if (!aliveRef.current || epoch !== pageEpochRef.current) {
         void refresh();
         return;

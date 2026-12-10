@@ -60,10 +60,10 @@ export function AppUpdateCard() {
                 </>
               )}
             </div>
-            {updates.pending && writesPending && <p role="status">请等待保存或导入完成后再更新。</p>}
+            {updates.pending && writesPending && <p role="status">请等待保存、导入或恢复完成后再更新。</p>}
           </>
         )}
-        <p>学习数据保存在当前设备的浏览器或主屏幕 Web App 中。软件更新不会跨设备同步学习数据。备份功能上线前，请仅使用测试词本。</p>
+        <p>学习数据保存在当前设备的浏览器或主屏幕 Web App 中。换设备前请保存完整备份。</p>
       </Card>
       <ConfirmDialog
         open={confirming}

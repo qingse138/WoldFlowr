@@ -1,5 +1,7 @@
+import { liveQuery } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { runDataWrite, type DataGeneration } from './data-generation';
 import { defaultRetention, validRetention } from '../lib/recall-policy';
 import { defaultBoundaryMinutes } from '../lib/study-day';
 import type { AppSettings } from '../types';
@@ -70,7 +72,7 @@ export function createSettingsService(database: WordFlowDatabase) {
     return readAppSettings(database);
   }
 
-  async function updateSettings(patch: AppSettingsPatch): Promise<AppSettings> {
+  async function updateSettings(patch: AppSettingsPatch, generation: DataGeneration = 0): Promise<AppSettings> {
     if (!isObject(patch)) throw new SettingsError('Settings changes must be an object.');
 
     const changes = { ...patch };
@@ -83,11 +85,11 @@ export function createSettingsService(database: WordFlowDatabase) {
         throw new SettingsError(`Invalid settings value for ${String(key)}.`);
       }
     }
-    if (Object.keys(changes).length === 0) return getSettings();
     if (changes.defaultDailyTargets) changes.defaultDailyTargets = { ...changes.defaultDailyTargets };
 
-    return database.transaction('rw', database.settings, async () => {
+    return runDataWrite(database, generation, [database.settings], async () => {
       const current = await readAppSettings(database);
+      if (Object.keys(changes).length === 0) return current;
       const settings = { ...current, ...changes };
       await database.settings.put(settings);
       return settings;
@@ -98,3 +100,8 @@ export function createSettingsService(database: WordFlowDatabase) {
 }
 
 export const { getSettings, updateSettings } = createSettingsService(db);
+
+export function subscribeSettings(next: (settings: AppSettings) => void, error: (reason: unknown) => void) {
+  const subscription = liveQuery(getSettings).subscribe({ next, error });
+  return () => subscription.unsubscribe();
+}

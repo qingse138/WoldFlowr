@@ -51,13 +51,13 @@ describe('学习总结页面：新学/复习计数、评分分布、用时与本
     expect(await screen.findByRole('heading', { level: 1, name: 'apple' })).toBeTruthy();
     vi.setSystemTime(new Date(2026, 11, 8, 9, 0, 4));
     await user.click(screen.getByRole('button', { name: '显示释义' }));
-    await user.click(screen.getByRole('button', { name: /^认识/ }));
+    await user.click(await screen.findByRole('button', { name: /^认识/ }));
 
     // 第二词停留 6 秒后评 Easy -> 自动进入总结页
     expect(await screen.findByRole('heading', { level: 1, name: 'banana' })).toBeTruthy();
     vi.setSystemTime(new Date(2026, 11, 8, 9, 0, 10));
     await user.click(screen.getByRole('button', { name: '显示释义' }));
-    await user.click(screen.getByRole('button', { name: /^熟练/ }));
+    await user.click(await screen.findByRole('button', { name: /^熟练/ }));
 
     expect(await screen.findByRole('heading', { name: '本轮学习完成' })).toBeTruthy();
     expect(screen.getByText('10秒')).toBeTruthy();

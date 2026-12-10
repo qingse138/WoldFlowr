@@ -1,3 +1,4 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router';
@@ -22,6 +23,7 @@ import type { WordbookId } from '../types';
 import styles from './WordbooksPage.module.css';
 
 export function WordbooksPage() {
+  const generation = useDataGeneration();
   const navigate = useNavigate();
   const { books, active, loading, error, refresh } = useWordbooks();
   const { showToast } = useToast();
@@ -78,7 +80,7 @@ export function WordbooksPage() {
     setCreating(true);
     setCreateError(null);
     try {
-      const created = await createWordbook(trimmed);
+      const created = await createWordbook(trimmed, generation);
       await refresh();
       setNewName('');
       setCreateOpen(false);

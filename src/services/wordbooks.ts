@@ -1,5 +1,6 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { runDataWrite, type DataGeneration } from './data-generation';
 import { now } from '../lib/clock';
 import { hasLearnedRecall } from '../lib/recall-policy';
 import { createWordId, getWordSpelling } from '../lib/word-identity';
@@ -73,9 +74,9 @@ export function createWordbookService(database: WordFlowDatabase) {
     }
   }
 
-  async function createWordbook(name: string): Promise<Wordbook> {
+  async function createWordbook(name: string, generation: DataGeneration = 0): Promise<Wordbook> {
     const book = newWordbook(name);
-    return database.transaction('rw', wordbooks, settings, async () => {
+    return runDataWrite(database, generation, [wordbooks, settings], async () => {
       await wordbooks.add(book);
       await selectFirstBookIfNeeded(book);
       return book;
@@ -93,8 +94,8 @@ export function createWordbookService(database: WordFlowDatabase) {
     });
   }
 
-  async function setActiveWordbook(id: WordbookId): Promise<Wordbook> {
-    return database.transaction('rw', settings, wordbooks, async () => {
+  async function setActiveWordbook(id: WordbookId, generation: DataGeneration = 0): Promise<Wordbook> {
+    return runDataWrite(database, generation, [settings, wordbooks], async () => {
       const book = await requireWordbook(database, id);
       const saved = await readAppSettings(database);
       await settings.put({ ...saved, activeWordbookId: id });
@@ -102,9 +103,9 @@ export function createWordbookService(database: WordFlowDatabase) {
     });
   }
 
-  async function renameWordbook(id: WordbookId, name: string): Promise<Wordbook> {
+  async function renameWordbook(id: WordbookId, name: string, generation: DataGeneration = 0): Promise<Wordbook> {
     const trimmed = cleanName(name);
-    return database.transaction('rw', wordbooks, async () => {
+    return runDataWrite(database, generation, [wordbooks], async () => {
       const book = await requireWordbook(database, id);
       const updated = { ...book, name: trimmed };
       await wordbooks.put(updated);
@@ -112,8 +113,8 @@ export function createWordbookService(database: WordFlowDatabase) {
     });
   }
 
-  async function copyWordbook(id: WordbookId, name?: string): Promise<Wordbook> {
-    return database.transaction('rw', [wordbooks, wordbookMembers, settings], async () => {
+  async function copyWordbook(id: WordbookId, name?: string, generation: DataGeneration = 0): Promise<Wordbook> {
+    return runDataWrite(database, generation, [wordbooks, wordbookMembers, settings], async () => {
       const source = await requireWordbook(database, id);
       const copy = newWordbook(name ?? source.name + '（副本）');
       const memberKeys = await orderedWordbookMembers(database, id).primaryKeys();
@@ -124,8 +125,8 @@ export function createWordbookService(database: WordFlowDatabase) {
     });
   }
 
-  async function deleteWordbook(id: WordbookId): Promise<{ removed: number; activeWordbookId: WordbookId | null }> {
-    return database.transaction('rw', [wordbooks, wordbookMembers, settings], async () => {
+  async function deleteWordbook(id: WordbookId, generation: DataGeneration = 0): Promise<{ removed: number; activeWordbookId: WordbookId | null }> {
+    return runDataWrite(database, generation, [wordbooks, wordbookMembers, settings], async () => {
       await requireWordbook(database, id);
       const removed = await orderedWordbookMembers(database, id).delete();
       await wordbooks.delete(id);
@@ -182,7 +183,7 @@ export function createWordbookService(database: WordFlowDatabase) {
     });
   }
 
-  async function addWordbookWords(id: WordbookId, wordIds: readonly WordId[]): Promise<{ added: number; duplicate: number }> {
+  async function addWordbookWords(id: WordbookId, wordIds: readonly WordId[], generation: DataGeneration = 0): Promise<{ added: number; duplicate: number }> {
     const ids = [...new Set(wordIds)];
     for (const wordId of ids) {
       const spelling = typeof wordId === 'string' ? getWordSpelling(wordId) : '';
@@ -209,14 +210,13 @@ export function createWordbookService(database: WordFlowDatabase) {
       return { added: added.length, duplicate: wordIds.length - added.length };
     }
 
-    const direct = await database.transaction(
-      'rw', [wordbooks, wordbookMembers, ...wordContentTables(database)], async () => addMembers(false),
+    const direct = await runDataWrite(database, generation, [wordbooks, wordbookMembers, ...wordContentTables(database)], async () => addMembers(false),
     );
-    return direct ?? (await database.transaction('rw', [wordbooks, ...wordIdentityTables(database)], async () => addMembers(true)))!;
+    return direct ?? (await runDataWrite(database, generation, [wordbooks, ...wordIdentityTables(database)], async () => addMembers(true)))!;
   }
 
-  async function removeWordbookWords(id: WordbookId, wordIds: readonly WordId[]): Promise<{ removed: number }> {
-    return database.transaction('rw', [wordbooks, wordbookMembers], async () => {
+  async function removeWordbookWords(id: WordbookId, wordIds: readonly WordId[], generation: DataGeneration = 0): Promise<{ removed: number }> {
+    return runDataWrite(database, generation, [wordbooks, wordbookMembers], async () => {
       await requireWordbook(database, id);
       const found = await wordbookMembers.bulkGet([...new Set(wordIds)].map((wordId) => [id, wordId]));
       const keys: [WordbookId, WordId][] = found.flatMap((member) => member ? [[id, member.wordId]] : []);
@@ -230,12 +230,13 @@ export function createWordbookService(database: WordFlowDatabase) {
     destinationId: WordbookId,
     wordIds: readonly WordId[],
     move: boolean,
+    generation: DataGeneration = 0,
   ): Promise<WordbookTransferResult> {
     if (sourceId === destinationId) {
       throw new WordbookError('invalid-input', 'Choose a different destination wordbook.');
     }
 
-    return database.transaction('rw', [wordbooks, wordbookMembers], async () => {
+    return runDataWrite(database, generation, [wordbooks, wordbookMembers], async () => {
       await requireWordbook(database, sourceId);
       await requireWordbook(database, destinationId);
       const ids = [...new Set(wordIds)];
@@ -258,12 +259,12 @@ export function createWordbookService(database: WordFlowDatabase) {
     });
   }
 
-  function copyWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[]) {
-    return transferWordbookWords(sourceId, destinationId, wordIds, false);
+  function copyWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[], generation: DataGeneration = 0) {
+    return transferWordbookWords(sourceId, destinationId, wordIds, false, generation);
   }
 
-  function moveWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[]) {
-    return transferWordbookWords(sourceId, destinationId, wordIds, true);
+  function moveWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[], generation: DataGeneration = 0) {
+    return transferWordbookWords(sourceId, destinationId, wordIds, true, generation);
   }
 
   return {

@@ -1,4 +1,6 @@
-import { activateUpdate, readShellStatus, type ShellStatus } from './protocol';
+import { databaseVersion, nativeDatabaseVersion, workspaceVersion } from '../db/version';
+import { cutoverLock, readCutover, writeCutover } from './cutover-state';
+import { activateUpdate, readShellStatus, requestDataCutover, type DataCutoverStatus, type ShellStatus } from './protocol';
 import { appRelease } from './release';
 import { legacyBuild, legacyCacheHash, legacyFiles } from './legacy-shell';
 
@@ -11,6 +13,7 @@ interface Shell {
   name: string;
   build: string;
   assets: Asset[];
+  dataVersion?: number;
 }
 
 declare const self: ServiceWorkerGlobalScope & { __WB_MANIFEST: Asset[] };
@@ -26,10 +29,11 @@ const stagedRoot = new URL('.wordflow-staged/', scope).href;
 const clientsRoot = new URL('.wordflow-client/', scope).href;
 const mutationLock = `wordflow-shell-mutations:${scope}`;
 const assets = self.__WB_MANIFEST.map(({ url, integrity }) => ({ url: new URL(url, scope).href, integrity }));
-const candidate = fingerprint({ build: appRelease.build, assets }).then((hash): Shell => ({
+const candidate = fingerprint({ build: appRelease.build, assets, dataVersion: databaseVersion }).then((hash): Shell => ({
   name: cachePrefix + hash,
   build: appRelease.build,
   assets,
+  dataVersion: databaseVersion,
 }));
 const legacy: Shell | undefined = new URL(scope).pathname === '/WoldFlowr/' ? {
   name: cachePrefix + legacyCacheHash,
@@ -112,6 +116,17 @@ async function boundShellName(id: string) {
   return binding?.text();
 }
 
+async function legacyBindings(compatible: ReadonlyMap<string, string>) {
+  if (!await caches.has(clientsName)) return [];
+  const bindings = await caches.open(clientsName);
+  return (await Promise.all((await bindings.keys()).map(async key => {
+    const shell = await (await bindings.match(key))?.text();
+    if (key.url.startsWith(clientsRoot) && shell && !compatible.has(shell)) {
+      return decodeURIComponent(key.url.slice(clientsRoot.length));
+    }
+  }))).filter(id => id !== undefined);
+}
+
 async function recordPublished(shell: Shell) {
   const catalog = await caches.open(catalogName);
   // Only a verified shell chosen by the active worker enters the history.
@@ -125,7 +140,7 @@ async function readPublished(response: Response | undefined, key: string) {
   try {
     const shell: Shell = await response?.json();
     if (shell && key === historyKey(shell.name) &&
-        shell.name === cachePrefix + await fingerprint({ build: shell.build, assets: shell.assets })) {
+        shell.name === cachePrefix + await fingerprint({ build: shell.build, assets: shell.assets, dataVersion: shell.dataVersion })) {
       return shell;
     }
   } catch {
@@ -146,16 +161,87 @@ async function previousShells() {
   return legacy && await caches.has(legacy.name) ? [...published, legacy] : published;
 }
 
+async function mayLaunchLegacy() {
+  try {
+    // The native version also protects an existing workspace if only the
+    // separate gate database was cleared.
+    return Boolean(self.navigator.locks) && !(await readCutover()).sealed &&
+      ((await workspaceVersion()) ?? 0) < nativeDatabaseVersion;
+  } catch {
+    return false;
+  }
+}
+
 async function selectShell(shell: Shell, allowFallback: boolean) {
   const index = await verifyShell(shell);
   if (index) return { shell, index };
   if (allowFallback) {
+    let permitLegacy: boolean | undefined;
     for (const previous of await previousShells()) {
       if (previous.name === shell.name) continue;
+      if (previous.dataVersion !== databaseVersion) {
+        permitLegacy ??= await mayLaunchLegacy();
+        if (!permitLegacy) continue;
+      }
       const previousIndex = await verifyShell(previous);
       if (previousIndex) return { shell: previous, index: previousIndex };
     }
   }
+}
+
+async function navigationStillExists(id: string) {
+  // Clients.get can wait for a reserved navigation to become executable.
+  // A deadline means that the navigation remains unresolved, never that it is gone.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      self.clients.get(id).then(Boolean),
+      new Promise<true>(resolve => { timer = setTimeout(() => resolve(true), 1_500); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function grantDataCutover(source: Client, build: string): Promise<DataCutoverStatus> {
+  if (self.serviceWorker.state !== 'activated' || !self.navigator.locks || !source.url.startsWith(scope)) return 'unavailable';
+  return self.navigator.locks.request(cutoverLock, async () => {
+    const target = await candidate;
+    const compatible = new Map([target, ...await previousShells()]
+      .filter(shell => shell.dataVersion === databaseVersion).map(shell => [shell.name, shell.build]));
+    const bound = await boundShellName(source.id);
+    // A network-loaded current document can identify itself once it is claimed.
+    // An existing navigation binding must agree, including on fallback pages.
+    if (bound ? compatible.get(bound) !== build : build !== target.build) return 'unavailable';
+    if (!bound) await bindClient(source.id, target.name);
+
+    const previous = await readCutover();
+    const pending = previous.legacyNavigations.filter(id => id !== source.id);
+    if (!previous.sealed || pending.length !== previous.legacyNavigations.length) {
+      // Seal the entry points before scanning. Navigation admission uses this
+      // same lock, and the seal remains in force after the permit is returned.
+      await writeCutover({ sealed: true, legacyNavigations: pending });
+    }
+    const live = await self.clients.matchAll({ includeUncontrolled: true, type: 'all' });
+    for (const client of live) {
+      if (!client.url || (client.url.startsWith(scope) && !compatible.has(await boundShellName(client.id) ?? ''))) {
+        return 'waiting';
+      }
+    }
+    // c68e674 already binds served documents before returning their HTML.
+    // Include those IDs even if their navigation is still reserved.
+    const oldIds = [...new Set([...pending, ...await legacyBindings(compatible)])];
+    if (oldIds.length) {
+      const active = await Promise.all(oldIds.map(navigationStillExists));
+      const remaining = oldIds.filter((_, index) => active[index]);
+      if (pending.length) {
+        const legacyNavigations = pending.filter(id => remaining.includes(id));
+        if (legacyNavigations.length !== pending.length) await writeCutover({ sealed: true, legacyNavigations });
+      }
+      if (remaining.length) return 'waiting';
+    }
+    return 'ready';
+  });
 }
 
 async function collectRetiredShells(current: Shell) {
@@ -187,7 +273,11 @@ async function collectRetiredShells(current: Shell) {
     await caches.delete(name);
     await catalog.delete(key);
   }
-  if (bindings) await Promise.all(oldBindings.map((key) => bindings.delete(key)));
+  // During a schema cutover, a predecessor navigation can still be reserved
+  // without appearing in matchAll. Keep its binding until v2 is committed.
+  if (bindings && ((await workspaceVersion()) ?? 0) >= nativeDatabaseVersion) {
+    await Promise.all(oldBindings.map((key) => bindings.delete(key)));
+  }
 }
 
 self.addEventListener('install', (event) => event.waitUntil(prepareShell()));
@@ -205,13 +295,27 @@ self.addEventListener('activate', (event) => {
 });
 
 async function serveNavigation(event: FetchEvent) {
-  const target = await candidate;
-  const chosen = await selectShell(target, true);
-  if (!chosen) return fetch(event.request);
-  if (chosen.shell.name === target.name) await recordPublished(target);
-  // Commit the association before any subresource of the returned page can load.
-  if (event.resultingClientId) await bindClient(event.resultingClientId, chosen.shell.name);
-  return chosen.index;
+  const serve = async () => {
+    const target = await candidate;
+    let chosen = await selectShell(target, true);
+    if (chosen?.shell.dataVersion !== databaseVersion) {
+      if (event.resultingClientId && await mayLaunchLegacy()) {
+        const state = await readCutover();
+        state.legacyNavigations.push(event.resultingClientId);
+        await writeCutover(state);
+        if (!chosen) return fetch(event.request);
+      } else {
+        if (!self.navigator.onLine) return Response.error();
+        await prepareShell().catch(() => undefined);
+        chosen = await selectShell(target, false);
+        if (!chosen) return Response.error();
+      }
+    }
+    if (chosen.shell.name === target.name) await recordPublished(target);
+    if (event.resultingClientId) await bindClient(event.resultingClientId, chosen.shell.name);
+    return chosen.index;
+  };
+  return self.navigator.locks ? self.navigator.locks.request(cutoverLock, serve) : serve();
 }
 
 async function serveAsset(event: FetchEvent, url: string) {
@@ -263,6 +367,14 @@ self.addEventListener('message', (event) => {
     event.waitUntil((async () => {
       if (await verifyShell(await candidate)) await self.skipWaiting();
     })());
+  } else if (event.data?.type === requestDataCutover && event.ports[0]) {
+    const source = event.source;
+    const finish = (status: DataCutoverStatus) => event.ports[0].postMessage(status);
+    if (source && 'id' in source && typeof event.data.build === 'string') {
+      event.waitUntil(grantDataCutover(source, event.data.build).catch(() => 'unavailable' as const).then(finish));
+    } else {
+      finish('unavailable');
+    }
   } else if (event.data?.type === readShellStatus && event.ports[0]) {
     event.waitUntil((async () => {
       const shell = await candidate;

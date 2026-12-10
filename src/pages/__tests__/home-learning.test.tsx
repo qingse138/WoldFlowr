@@ -91,10 +91,11 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect(screen.queryByRole('button', { name: '导入单词' })).toBeNull();
     expect(screen.queryByText(/拼写/)).toBeNull();
     expect(screen.queryByText(/统计/)).toBeNull();
-    expect(screen.queryByText(/备份/)).toBeNull();
+    expect(screen.getByRole('link', { name: '前往设置备份' }).getAttribute('href')).toBe('/settings');
 
     // 双列功能入口
     const quick = screen.getByRole('region', { name: '快捷入口' });
+    expect(within(quick).queryByRole('button', { name: /备份/ })).toBeNull();
     expect(within(quick).getByRole('button', { name: /查单词/ })).toBeTruthy();
     expect(within(quick).getByRole('button', { name: /单词本/ })).toBeTruthy();
     expect(within(quick).getByRole('button', { name: /背单词/ })).toBeTruthy();

@@ -3,7 +3,13 @@ const listeners = new Set<() => void>();
 
 function changePending(by: number) {
   pending += by;
-  listeners.forEach((listener) => listener());
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch {
+      // Write state observers cannot change the outcome of the operation.
+    }
+  }
 }
 
 export function hasAppWrites() {

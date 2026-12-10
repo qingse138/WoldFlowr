@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { createWordbook } from '../services/wordbooks';
 import type { Wordbook, WordbookId } from '../types';
@@ -32,6 +33,7 @@ export function WordbookPicker({
   onSelect: (book: Wordbook) => void | Promise<void>;
   onClose: () => void;
 }) {
+  const generation = useDataGeneration();
   const { books, active, refresh } = useWordbooks();
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -79,7 +81,7 @@ export function WordbookPicker({
     setCreating(true);
     setError(null);
     try {
-      const created = await createWordbook(trimmed);
+      const created = await createWordbook(trimmed, generation);
       await refresh();
       setNewName('');
       await onSelect(created);

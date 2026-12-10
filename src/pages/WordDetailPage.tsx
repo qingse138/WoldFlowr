@@ -1,3 +1,4 @@
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
@@ -174,6 +175,7 @@ export function WordDetailPage() {
 }
 
 function WordDetail({ validWordId }: { validWordId: WordId | null }) {
+  const generation = useDataGeneration();
   const navigate = useNavigate();
   const location = useLocation();
   const { settings } = useSettings();
@@ -372,7 +374,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
 
   const handleAddToBook = trackAppWrite(async (book: Wordbook) => {
     if (!details) return;
-    const result = await addWordbookWords(book.id, [details.wordId]);
+    const result = await addWordbookWords(book.id, [details.wordId], generation);
     if (result.added > 0) {
       showToast(`已加入「${book.name}」`);
     } else {
@@ -404,7 +406,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
     setCustomDeleteError(null);
     const targetWordId = details.wordId;
     try {
-      const deleted = await deleteCustomWord(targetWordId);
+      const deleted = await deleteCustomWord(targetWordId, generation);
       if (!aliveRef.current) return;
       setDeleteCustomOpen(false);
       if (deleted) {
@@ -475,7 +477,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
 
     try {
       if (isBlank && note) {
-        const deleted = await deleteWordNote(targetWordId, note);
+        const deleted = await deleteWordNote(targetWordId, note, generation);
         if (!aliveRef.current) return;
         if (!deleted) {
           await showChangedNote(targetWordId);
@@ -490,7 +492,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
         const saved = await saveWordNote(targetWordId, {
           text: trimmedText,
           examples: cleanExamples,
-        });
+        }, generation);
         if (!aliveRef.current) return;
         setDetails((prev) =>
           prev && prev.wordId === targetWordId ? { ...prev, note: saved } : prev,
@@ -518,7 +520,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
     setNoteError(null);
     const targetWordId = noteToDelete.wordId;
     try {
-      const deleted = await deleteWordNote(targetWordId, noteToDelete);
+      const deleted = await deleteWordNote(targetWordId, noteToDelete, generation);
       if (!aliveRef.current) return;
       if (!deleted) {
         await showChangedNote(targetWordId);

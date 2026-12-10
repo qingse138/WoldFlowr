@@ -1,3 +1,4 @@
+import { useDataGeneration } from './useDataGeneration';
 import {
   createContext,
   useCallback,
@@ -8,7 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  getSettings,
+  subscribeSettings,
   updateSettings,
   type AppSettingsPatch,
 } from '../services/settings';
@@ -35,28 +36,14 @@ function applyResolvedTheme(resolved: 'light' | 'dark') {
 }
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
+  const generation = useDataGeneration();
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [error, setError] = useState<unknown>(null);
 
-  useEffect(() => {
-    let alive = true;
-    void getSettings().then(
-      (loaded) => {
-        if (alive) {
-          setSettings(loaded);
-          setError(null);
-        }
-      },
-      (err: unknown) => {
-        if (alive) {
-          setError(err);
-        }
-      },
-    );
-    return () => {
-      alive = false;
-    };
-  }, []);
+  useEffect(() => subscribeSettings((loaded) => {
+    setSettings(loaded);
+    setError(null);
+  }, setError), []);
 
   useEffect(() => {
     if (!settings) {
@@ -97,11 +84,11 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }, [settings]);
 
   const update = useCallback(async (patch: AppSettingsPatch): Promise<AppSettings> => {
-    const next = await saveSettings(patch);
+    const next = await saveSettings(patch, generation);
     setSettings(next);
     setError(null);
     return next;
-  }, []);
+  }, [generation]);
 
   const value = useMemo<SettingsContextValue>(
     () => ({ settings, error, update }),

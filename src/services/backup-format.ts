@@ -1,0 +1,327 @@
+import { DEFAULT_MAXIMUM_INTERVAL, S_MAX, S_MIN, defaultLearningSteps, defaultRelearningSteps } from 'ts-fsrs';
+import { databaseVersion } from '../db/version';
+import { validRetention } from '../lib/recall-policy';
+import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
+import type { BackupPreview, BackupTables } from '../types/backup';
+import type { CustomWord, FsrsCardState, LearningSession, RecallCard, WordId } from '../types';
+
+export const backupTableNames = [
+  'customWords', 'wordNotes', 'wordbooks', 'wordbookMembers', 'recallCards', 'recallReviews',
+  'spellingCards', 'spellingReviews', 'dailyPlans', 'learningSessions', 'settings',
+] as const satisfies readonly (keyof BackupTables)[];
+
+type BackupVersion = Pick<BackupPreview, 'formatVersion' | 'databaseVersion'>;
+export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 2, databaseVersion });
+const format = 'wordflow-backup';
+const algorithm = 'SHA-256';
+
+export class BackupError extends Error {
+  constructor(readonly code: 'invalid-json' | 'invalid-format' | 'incompatible-version' |
+    'invalid-data' | 'integrity-mismatch' | 'integrity-unavailable' | 'confirmation-required', message: string) {
+    super(message);
+    this.name = 'BackupError';
+  }
+}
+
+type Check = (value: unknown) => boolean;
+type JsonObject = Record<string, unknown>;
+const isObject = (value: unknown): value is JsonObject =>
+  value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
+const isString = (value: unknown): value is string => typeof value === 'string';
+const isNonblank = (value: unknown) => isString(value) && value.trim().length > 0;
+const isBoolean = (value: unknown) => typeof value === 'boolean';
+const nonnegative = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const whole = (value: unknown) => nonnegative(value) && Number.isSafeInteger(value);
+const timestamp = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && Math.abs(value) <= 8_640_000_000_000_000;
+const nullable = (check: Check): Check => value => value === null || check(value);
+const arrayOf = (check: Check): Check => value => Array.isArray(value) && value.every(check);
+const oneOf = (...values: string[]): Check => value => isString(value) && values.includes(value);
+
+function record(fields: Record<string, Check>, optional: Record<string, Check> = {}): Check {
+  const required = Object.entries(fields);
+  const allowed = new Set([...Object.keys(fields), ...Object.keys(optional)]);
+  return value => isObject(value) &&
+    required.every(([key, check]) => Object.hasOwn(value, key) && check(value[key])) &&
+    Object.keys(value).every(key => allowed.has(key) && (!Object.hasOwn(optional, key) || optional[key](value[key])));
+}
+
+function studyDate(value: unknown) {
+  if (!isString(value) || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
+  const day = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(+day) && day.toISOString().startsWith(value);
+}
+
+function wordId(value: unknown): value is WordId {
+  if (!isString(value) || !value.startsWith('word:v1:')) return false;
+  const spelling = getWordSpelling(value as WordId);
+  return spelling.trim().length > 0 && createWordId(spelling) === value;
+}
+
+const task = oneOf('new', 'review', 'earlyReview');
+const targets = { newWordTarget: whole, reviewTarget: whole, spellingTarget: whole };
+const fsrsFields = record({
+  state: oneOf('new', 'learning', 'review', 'relearning'), dueAt: timestamp, lastReviewAt: nullable(timestamp),
+  stability: nonnegative, difficulty: nonnegative, elapsedDays: whole, scheduledDays: whole,
+  learningSteps: whole, reps: whole, lapses: whole,
+});
+function fsrs(value: unknown) {
+  if (!fsrsFields(value)) return false;
+  const card = value as FsrsCardState;
+  if (card.state === 'new') {
+    return card.stability === 0 && card.difficulty === 0 && card.lastReviewAt === null &&
+      card.reps === 0 && card.lapses === 0 && card.elapsedDays === 0 &&
+      card.scheduledDays === 0 && card.learningSteps === 0;
+  }
+  if (card.stability < S_MIN || card.stability > S_MAX || card.difficulty < 1 || card.difficulty > 10 ||
+      card.lastReviewAt === null || card.dueAt <= card.lastReviewAt || card.reps === 0 || card.lapses >= card.reps) return false;
+  if (card.state === 'review') {
+    return card.learningSteps === 0 && card.scheduledDays >= 1 && card.scheduledDays <= DEFAULT_MAXIMUM_INTERVAL;
+  }
+  if (card.state === 'learning') {
+    return card.lapses === 0 && card.scheduledDays === 0 && card.learningSteps < defaultLearningSteps.length;
+  }
+  return card.lapses > 0 && card.scheduledDays === 0 && card.learningSteps < defaultRelearningSteps.length;
+}
+
+const recallCardFields = record({
+  wordId, fsrs, firstLearnedAt: nullable(timestamp), learningCount: whole, reviewCount: whole,
+});
+function recallCard(value: unknown) {
+  if (!recallCardFields(value)) return false;
+  const row = value as RecallCard;
+  return row.fsrs.state === 'new'
+    ? row.firstLearnedAt === null && row.learningCount === 0 && row.reviewCount === 0
+    : row.firstLearnedAt !== null && row.learningCount > 0 && row.learningCount + row.reviewCount === row.fsrs.reps &&
+      (row.fsrs.reps !== 1 || row.firstLearnedAt === row.fsrs.lastReviewAt);
+}
+
+const reviewFields = { id: isNonblank, wordId, sessionId: isNonblank, studyDate, reviewedAt: timestamp };
+const sessionFields = {
+  id: isNonblank, studyDate, wordbookId: isNonblank, scope: oneOf('wordbook', 'allWordbooks'),
+  position: whole, startedAt: timestamp, updatedAt: timestamp, activeDurationMs: whole,
+  status: oneOf('active', 'completed'), completedAt: nullable(timestamp),
+};
+const recallSession = record({ ...sessionFields, mode: oneOf('recall'), queue: arrayOf(record({ wordId, task })) });
+const spellingSession = record({
+  ...sessionFields, mode: oneOf('spelling'), queue: arrayOf(wordId),
+  spellingMode: oneOf('translation', 'dictation', 'randomLearned', 'unpracticed', 'incorrect', 'manual'),
+});
+function session(value: unknown) {
+  if (!recallSession(value) && !spellingSession(value)) return false;
+  const row = value as LearningSession;
+  return row.status === 'active'
+    ? row.completedAt === null && row.position < row.queue.length
+    : row.completedAt === row.updatedAt && row.position === row.queue.length;
+}
+
+const customTextFields = ['definition', 'phonetic', 'partOfSpeech'] as const;
+const optionalText = (value: unknown) => value === undefined || isString(value);
+const rowChecks = {
+  customWords: record({ id: wordId, word: isNonblank, normalizedWord: isString, translation: isString },
+    { definition: optionalText, phonetic: optionalText, partOfSpeech: optionalText }),
+  wordNotes: record({ wordId, text: isString, examples: arrayOf(isString), updatedAt: timestamp }),
+  wordbooks: record({ id: isNonblank, name: isNonblank, createdAt: timestamp }),
+  wordbookMembers: record({ wordbookId: isNonblank, wordId, position: whole }),
+  recallCards: recallCard,
+  recallReviews: record({ ...reviewFields, task, rating: oneOf('Again', 'Hard', 'Good', 'Easy') }),
+  spellingCards: record({ wordId, fsrs, status: oneOf('unpracticed', 'incorrect', 'correct', 'mastered'),
+    consecutiveFirstTryWithoutHints: whole }),
+  spellingReviews: record({ ...reviewFields, rating: oneOf('Again', 'Hard', 'Good') }),
+  dailyPlans: record({ studyDate, ...targets }),
+  learningSessions: session,
+  settings: record({ id: oneOf('app') }, {
+    activeWordbookId: nullable(isNonblank), reviewAcrossWordbooks: isBoolean,
+    defaultDailyTargets: nullable(record(targets)), desiredRetention: validRetention,
+    dayBoundaryMinutes: value => whole(value) && Number(value) < 1440,
+    pronunciation: oneOf('en-GB', 'en-US'), theme: oneOf('light', 'dark', 'system'),
+    backupReminderDays: value => whole(value) && value !== 0, lastBackupAt: nullable(timestamp),
+  }),
+} satisfies Record<keyof BackupTables, Check>;
+
+const primaryKeys = {
+  customWords: ['id'], wordNotes: ['wordId'], wordbooks: ['id'], wordbookMembers: ['wordbookId', 'wordId'],
+  recallCards: ['wordId'], recallReviews: ['id'], spellingCards: ['wordId'], spellingReviews: ['id'],
+  dailyPlans: ['studyDate'], learningSessions: ['id'], settings: ['id'],
+} satisfies Record<keyof BackupTables, string[]>;
+
+function invalidData(message: string): never {
+  throw new BackupError('invalid-data', message);
+}
+
+export function validateBackupTables(value: unknown): asserts value is BackupTables {
+  if (!isObject(value) || Object.keys(value).length !== backupTableNames.length) {
+    invalidData('备份的数据表清单不完整或包含未知数据表。');
+  }
+  for (const name of backupTableNames) {
+    const rows = value[name];
+    if (!Array.isArray(rows)) invalidData(`备份缺少数据表 ${name}。`);
+    const keys = new Set<string>();
+    for (const [index, row] of rows.entries()) {
+      if (!rowChecks[name](row)) invalidData(`${name} 第 ${index + 1} 条记录含无效字段。`);
+      const key = JSON.stringify(primaryKeys[name].map(field => (row as JsonObject)[field]));
+      if (keys.has(key)) invalidData(`${name} 存在重复主键。`);
+      keys.add(key);
+    }
+  }
+
+  const tables = value as unknown as BackupTables;
+  const bookIds = new Set(tables.wordbooks.map(book => book.id));
+  for (const row of tables.customWords) {
+    if (createWordId(row.word) !== row.id || normalizeWordForMatch(row.word) !== row.normalizedWord) {
+      invalidData('自定义词条的拼写与标识不一致。');
+    }
+  }
+  if (tables.wordbookMembers.some(member => !bookIds.has(member.wordbookId))) {
+    invalidData('词本成员引用了不存在的词本。');
+  }
+  const activeBook = tables.settings[0]?.activeWordbookId;
+  if (activeBook != null && !bookIds.has(activeBook)) invalidData('当前词本不存在。');
+
+  // History may retain a deleted book, removed member or reset card. Word IDs can
+  // also refer to a dictionary revision that has never been installed on this device.
+  const sessionModes = new Map(tables.learningSessions.map(row => [row.id, row.mode]));
+  if (tables.recallReviews.some(row => sessionModes.get(row.sessionId) === 'spelling') ||
+      tables.spellingReviews.some(row => sessionModes.get(row.sessionId) === 'recall')) {
+    invalidData('评分记录与现存学习会话的模式不符。');
+  }
+}
+
+/** Object keys are sorted recursively. Array order is significant. */
+export function canonicalBackupJson(value: unknown): string {
+  return JSON.stringify(value, (_key, entry: unknown) => isObject(entry)
+    ? Object.fromEntries(Object.keys(entry).sort().map(key => [key, entry[key]]))
+    : entry);
+}
+
+function wireBackupTables(tables: BackupTables) {
+  const customWords = tables.customWords.map(row => {
+    const wire: Record<string, unknown> = { ...row };
+    for (const field of customTextFields) {
+      if (Object.hasOwn(row, field) && row[field] === undefined) wire[field] = null;
+    }
+    return wire;
+  });
+  return { ...tables, customWords };
+}
+
+export function compareBackupSnapshot(tables: BackupTables) {
+  validateBackupTables(tables);
+  return canonicalBackupJson(wireBackupTables(tables));
+}
+
+function decodeCustomWords(tables: unknown, acceptsUndefinedMarker: boolean): unknown {
+  if (!isObject(tables) || !Array.isArray(tables.customWords)) return tables;
+  return {
+    ...tables,
+    customWords: tables.customWords.map((value: unknown) => {
+      if (!isObject(value) || !acceptsUndefinedMarker) return value;
+      const row = { ...value };
+      for (const field of customTextFields) {
+        if (row[field] === null) (row as Partial<CustomWord>)[field] = undefined;
+      }
+      return row;
+    }),
+  };
+}
+
+export async function backupDigest(value: unknown): Promise<string> {
+  if (!globalThis.crypto?.subtle) throw new BackupError('integrity-unavailable', '此环境无法校验备份，请使用 HTTPS 或本机地址。');
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalBackupJson(value)));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function countRows(tables: BackupTables): BackupPreview['counts'] {
+  return Object.fromEntries(backupTableNames.map(name => [name, tables[name].length])) as BackupPreview['counts'];
+}
+
+/** Each registered step advances one or both versions and converts the tables. */
+export interface BackupMigration {
+  from: BackupVersion;
+  to: BackupVersion;
+  migrate: (tables: unknown) => unknown;
+}
+
+const backupMigrations: readonly BackupMigration[] = [{
+  from: { formatVersion: 1, databaseVersion: 1 },
+  to: currentBackupVersion,
+  // v1 has only omitted or string-valued optional text.
+  migrate: tables => tables,
+}];
+
+export function backupMigrationPath(source: BackupVersion, target: BackupVersion,
+    migrations: readonly BackupMigration[] = backupMigrations): BackupMigration[] {
+  const path: BackupMigration[] = [];
+  let version = source;
+  while (version.formatVersion !== target.formatVersion || version.databaseVersion !== target.databaseVersion) {
+    const next = migrations.find(({ from }) =>
+      from.formatVersion === version.formatVersion && from.databaseVersion === version.databaseVersion);
+    if (!next || next.to.formatVersion < version.formatVersion || next.to.databaseVersion < version.databaseVersion ||
+        (next.to.formatVersion === version.formatVersion && next.to.databaseVersion === version.databaseVersion) ||
+        next.to.formatVersion > target.formatVersion || next.to.databaseVersion > target.databaseVersion) {
+      throw new BackupError('incompatible-version', '备份版本与当前应用不兼容。请检查备份来源或更新 WordFlow。');
+    }
+    path.push(next);
+    version = next.to;
+  }
+  return path;
+}
+
+export async function encodeBackup(tables: BackupTables, appVersion: string, exportedAt: number) {
+  validateBackupTables(tables);
+  const payload = { format, ...currentBackupVersion, appVersion, exportedAt, counts: countRows(tables),
+    tables: wireBackupTables(tables) };
+  const sha256 = await backupDigest(payload);
+  return JSON.stringify({ ...payload, integrity: { algorithm, sha256 } });
+}
+
+const versionCheck = (value: unknown) => whole(value) && value !== 0;
+
+export async function decodeBackup(text: string, migrations: readonly BackupMigration[] = backupMigrations)
+    : Promise<{ preview: BackupPreview; tables: BackupTables }> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text.replace(/^\uFEFF/u, ''));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new BackupError('invalid-json', /unexpected end|end of json|unterminated/iu.test(error.message)
+      ? '备份 JSON 提前结束，文件可能已截断。' : '备份文件已损坏，无法读取 JSON，文件也可能不完整。');
+  }
+  if (!isObject(value) || value.format !== format) throw new BackupError('invalid-format', '这不是 WordFlow 完整备份。');
+  if (!versionCheck(value.formatVersion) || !versionCheck(value.databaseVersion)) {
+    throw new BackupError('invalid-format', '备份缺少有效的格式版本或数据库版本。');
+  }
+  const { formatVersion, databaseVersion } = value as unknown as BackupVersion;
+  const path = backupMigrationPath({ formatVersion, databaseVersion }, currentBackupVersion, migrations);
+  const { integrity, ...payload } = value;
+  if (!record({ format: oneOf(format), formatVersion: versionCheck, databaseVersion: versionCheck,
+    appVersion: isNonblank, exportedAt: timestamp, counts: isObject, tables: isObject })(payload) ||
+    !isObject(integrity) || Object.keys(integrity).length !== 2 || integrity.algorithm !== algorithm ||
+    !isString(integrity.sha256) || !/^[a-f0-9]{64}$/u.test(integrity.sha256)) {
+    throw new BackupError('invalid-format', '备份头部或完整性信息缺失，文件可能已损坏。');
+  }
+
+  // Verify the source envelope before any migration, including its metadata.
+  const sourceCounts = payload.counts as JsonObject;
+  if (Object.keys(sourceCounts).length !== Object.keys(payload.tables as JsonObject).length ||
+      !Object.entries(payload.tables as JsonObject).every(([name, rows]) => Array.isArray(rows) && rows.length === sourceCounts[name])) {
+    throw new BackupError('integrity-mismatch', '备份的记录数量与文件内容不一致。');
+  }
+  let digest: string;
+  try {
+    digest = await backupDigest(payload);
+  } catch (error) {
+    if (error instanceof BackupError) throw error;
+    throw new BackupError('invalid-format', '无法读取备份完整性信息。');
+  }
+  if (integrity.sha256 !== digest) throw new BackupError('integrity-mismatch', '备份完整性校验失败，文件内容可能已损坏。');
+
+  const sourceTables = decodeCustomWords(payload.tables, formatVersion === 2);
+  const tables = path.reduce((data, migration) => migration.migrate(data), sourceTables);
+  validateBackupTables(tables);
+  return {
+    preview: { formatVersion, databaseVersion, appVersion: payload.appVersion as string,
+      exportedAt: payload.exportedAt as number, counts: countRows(tables) },
+    tables,
+  };
+}
