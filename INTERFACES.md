@@ -322,7 +322,7 @@ subscribeDataRestore(listener: () => void): () => void
 ### 文件格式 v3 及 v1/v2 兼容
 
 - JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 3`、`databaseVersion: 3`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。版本号独立递增，应用版本用于显示来源。v1/v1 和 v2/v2 文件按原始信封校验后也可恢复。
-- 新文件包含 `consolidationSessions` 和 `consolidationRatings`。校验包含队列、断点、操作 ID、逐次评分和用时一致性。`BackupPreview.includesConsolidation` 表示源文件是否包含两张表。旧文件预览显示两项均为零，实际全量恢复会清空本机对应表。保护快照保留本机两张表。
+- 新文件包含 `consolidationSessions` 和 `consolidationRatings`。校验包含队列、断点、操作 ID、逐次评分和用时一致性。零评分断点的待办队列必须是已保存快照的有序子序列，允许移除失效项，随机模式也沿用快照原顺序。`BackupPreview.includesConsolidation` 表示源文件是否包含两张表。旧文件预览显示两项均为零，实际全量恢复会清空本机对应表。保护快照保留本机两张表。
 - `tables` 与 `counts` 均使用 13 个表名。记录按 IndexedDB 主键顺序导出，表可为空。现有词本约束仅适用于成员和当前词本设置，历史会话可引用已删除的词本，评分可引用已重置卡片的单词。词条标识可来自另一版本的词典。
   `customWords`、`wordNotes`、`wordbooks`、`wordbookMembers`、`recallCards`、`recallReviews`、`spellingCards`、`spellingReviews`、`dailyPlans`、`learningSessions`、`settings`、`consolidationSessions`、`consolidationRatings`。
 - 从 v2 起，`customWords` 的 `definition`、`phonetic`、`partOfSpeech` 以 JSON `null` 表示显式 `undefined` 属性，省略字段依旧省略，字符串原样保留。保护快照使用同一表示。带有显式字段的旧词条仍视为用户保存的记录。
@@ -383,6 +383,7 @@ if (view?.state === 'ready') {
 - 断点视图保留 `session.studyDate`，并另有 `currentStudyDate`。往日练习可按原 ID 继续，最新评分按实际评分日统计。重新开当天练习须重新取得候选上下文；旧上下文失败为 `study-date-changed`。切换词本返回 `book-changed`，删除词本返回 `book-deleted`，原历史可读。
 - 后台背诵新增记录不会加入现有轮次。待办词已移除或背诵卡首次学习时间发生变化时跳过。若待办全部失效，读取显示 `no-pending-words`，显式恢复会保存完成状态。Again 后优先间隔三个其他词，待办不足时允许提前。独剩重复项要明确继续。重复中的 Hard 继续排队，Good 和 Easy 退出重现。
 - 所有巩固写入必须使用形成意图时的 `generation`。迁移保持代次，恢复推进代次，旧写入返回 `generation-changed`。巩固不调用 FSRS 调度器，也不写入原背诵或拼写数据。
+- `startConsolidationSession` 和 `startNewConsolidationRound` 当前均不承诺幂等。并发调用或重试可能创建多个独立会话。阶段 5B 正式界面接入前必须明确创建请求重试及重复点击的处理契约。
 
 ## 每日计划与首页
 

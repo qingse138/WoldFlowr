@@ -187,6 +187,14 @@ function validateConsolidation(tables: BackupTables) {
           (session.continuedWordId !== session.pending[0] || session.continuedWordId !== session.lastWordId))) {
       invalidData('今日巩固快照、队列或断点无效。');
     }
+    if (session.position === 0) {
+      let next = 0;
+      for (const wordId of snapshot) {
+        if (!pending.has(wordId)) continue;
+        if (session.pending[next] !== wordId) invalidData('未评分的今日巩固队列与快照顺序不符。');
+        next++;
+      }
+    }
     const history = histories.get(session.id)!;
     if (history.size !== session.position || session.lastWordId !== (history.get(session.position - 1)?.wordId ?? null)) {
       invalidData('今日巩固断点与评分数量不符。');

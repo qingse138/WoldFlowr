@@ -5,6 +5,7 @@ import { activateDictionaryVersion, commitDictionaryShard, stageDictionaryVersio
 import { hasAppWrites } from '../lib/app-writes';
 import { createFsrsAdapter } from '../lib/fsrs';
 import { studyDateAt } from '../lib/study-day';
+import { createWordId } from '../lib/word-identity';
 import type { LearningSession } from '../types';
 import type { BackupPreview, BackupTables } from '../types/backup';
 import { createBackupService, isBackupReminderDue } from './backup';
@@ -114,6 +115,23 @@ async function seedConsolidation(database: WordFlowDatabase, wordbookId: string)
   await service.rateConsolidation({ sessionId: view.session.id, operationId: view.current.operationId,
     rating: 'Again', activeDurationMs: 789 }, view.generation);
   return { service, id: view.session.id };
+}
+
+async function startUnratedConsolidation(spellings: string[], order: 'wordbook' | 'random' = 'wordbook') {
+  const wordbooks = createWordbookService(source);
+  const { id } = await wordbooks.createWordbook('零评分巩固');
+  await createWordImportService(source).importWords(id, spellings);
+  const wordIds = spellings.map(createWordId);
+  const recall = createRecallSessionService(source, clock);
+  let lesson = await recall.startSelectedRecallSession(id, wordIds);
+  while (lesson?.state === 'ready') {
+    await recall.rateRecall({ sessionId: lesson.session.id, operationId: lesson.current.operationId, rating: 'Easy' });
+    lesson = await recall.getRecallSession(lesson.session.id);
+  }
+  const consolidation = createConsolidationService(source, clock, () => 0);
+  const round = await consolidation.startConsolidationSession({ wordbookId: id, studyDate: studyDateAt(at), order }, 0);
+  if (round?.state !== 'ready') throw new Error('Expected an unrated consolidation session');
+  return { id, wordIds, wordbooks, consolidation, session: round.session };
 }
 
 describe('complete backup and atomic restore', () => {
@@ -409,6 +427,46 @@ describe('complete backup and atomic restore', () => {
 });
 
 describe('backup format validation', () => {
+  it.each([
+    { spellings: ['abandon', 'ability'], order: [1, 0] },
+    { spellings: ['abandon', 'ability', 'accord'], order: [1, 0, 2] },
+  ])('rejects a signed zero-rating checkpoint with reordered pending positions $order', async ({ spellings, order }) => {
+    const { wordIds } = await startUnratedConsolidation(spellings);
+    const { integrity, ...payload } = JSON.parse((await origin.exportBackup()).text) as Document;
+    const [session] = payload.tables.consolidationSessions;
+    expect(session).toMatchObject({ position: 0, pending: wordIds });
+    session.pending = order.map(index => wordIds[index]);
+    const modified = JSON.stringify({ ...payload, integrity: { ...integrity, sha256: await backupDigest(payload) } });
+    await expect(receiver.validateBackup(modified)).rejects.toMatchObject({ code: 'invalid-data' });
+    expect(await target.consolidationSessions.count()).toBe(0);
+    expect(await readDataGeneration(target)).toBe(0);
+  });
+
+  it('round-trips a zero-rating checkpoint cropped by a removed member and a recall reset', async () => {
+    const { id, wordIds, wordbooks, consolidation, session } = await startUnratedConsolidation(
+      ['abandon', 'ability', 'accord', 'account'],
+    );
+    await wordbooks.removeWordbookWords(id, [wordIds[1]]);
+    const reset = createRecallResetService(source, clock);
+    await reset.resetWordRecall({ ...await reset.previewRecallReset(id, [wordIds[3]]), confirmed: true });
+    const cropped = await consolidation.resumeConsolidationSession(session.id, 0);
+    expect(cropped.session).toMatchObject({ position: 0, pending: [wordIds[0], wordIds[2]], snapshot: session.snapshot });
+    await expect(receiver.restoreBackup(await prepare(), true)).resolves.toEqual({ status: 'restored' });
+    expect(await target.consolidationSessions.toArray()).toEqual([cropped.session]);
+  });
+
+  it('round-trips a zero-rating checkpoint in its original random snapshot order', async () => {
+    const { wordIds, session } = await startUnratedConsolidation(['abandon', 'ability', 'accord'], 'random');
+    const shuffled = [wordIds[1], wordIds[2], wordIds[0]];
+    expect(session.snapshot.map(item => item.wordId)).toEqual(shuffled);
+    expect(session).toMatchObject({ position: 0, order: 'random', pending: shuffled });
+    await expect(receiver.restoreBackup(await prepare(), true)).resolves.toEqual({ status: 'restored' });
+    expect(await target.consolidationSessions.toArray()).toEqual([session]);
+    expect(await createConsolidationService(target, clock).getConsolidationSession(session.id)).toMatchObject({
+      state: 'ready', generation: 1, current: { wordId: shuffled[0] },
+    });
+  });
+
   it('rejects tampered consolidation history and broken checkpoints even with a matching digest', async () => {
     const { id } = await seedLearning(source, '来源');
     await seedConsolidation(source, id);
