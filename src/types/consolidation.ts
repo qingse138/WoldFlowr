@@ -5,6 +5,7 @@ export type ConsolidationOrder = 'wordbook' | 'random';
 
 export interface ConsolidationQueueItem {
   wordId: WordId;
+  firstLearnedAt: Timestamp;
   /** The normal recall tasks that made the word eligible on the original study day. */
   tasks: Array<'new' | 'review'>;
 }
