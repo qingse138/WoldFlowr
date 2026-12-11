@@ -2,6 +2,7 @@ import type {
   AppSettings, CustomWord, DailyPlan, LearningSession, RecallCard, RecallReview,
   SpellingCard, SpellingReview, Timestamp, Wordbook, WordbookMember, WordNote,
 } from './index';
+import type { ConsolidationRating, ConsolidationSession } from './consolidation';
 
 export interface BackupTables {
   customWords: CustomWord[];
@@ -15,6 +16,8 @@ export interface BackupTables {
   dailyPlans: DailyPlan[];
   learningSessions: LearningSession[];
   settings: Array<Pick<AppSettings, 'id'> & Partial<Omit<AppSettings, 'id'>>>;
+  consolidationSessions: ConsolidationSession[];
+  consolidationRatings: ConsolidationRating[];
 }
 
 export interface BackupPreview {
@@ -22,6 +25,7 @@ export interface BackupPreview {
   databaseVersion: number;
   appVersion: string;
   exportedAt: Timestamp;
+  includesConsolidation: boolean;
   counts: Readonly<Record<keyof BackupTables, number>>;
 }
 

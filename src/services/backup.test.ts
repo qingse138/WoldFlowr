@@ -9,6 +9,7 @@ import type { LearningSession } from '../types';
 import type { BackupPreview, BackupTables } from '../types/backup';
 import { createBackupService, isBackupReminderDue } from './backup';
 import { backupDigest, backupMigrationPath, backupTableNames, currentBackupVersion } from './backup-format';
+import { createConsolidationService } from './consolidation-sessions';
 import { createDailyRecallPlanService } from './daily-recall-plan';
 import { readDataGeneration } from './data-generation';
 import { createDictionaryService } from './dictionary';
@@ -20,7 +21,9 @@ import { createWordImportService } from './word-import';
 import { createWordbookService } from './wordbooks';
 import { isImportPlaceholder } from './dictionary-data';
 
-type Document = BackupPreview & { format: string; tables: BackupTables; integrity: { algorithm: string; sha256: string } };
+type Document = Omit<BackupPreview, 'includesConsolidation'> & {
+  format: string; tables: BackupTables; integrity: { algorithm: string; sha256: string };
+};
 const at = new Date('2026-12-10T12:00:00');
 const wordId = 'word:v1:Alpha';
 const clock = () => at;
@@ -95,16 +98,36 @@ async function prepare() {
   return receiver.prepareRestore(await receiver.validateBackup(file.text));
 }
 
+async function legacyFile(text: string, version: 1 | 2) {
+  const { integrity, counts, tables, ...header } = JSON.parse(text) as Document;
+  const oldNames = backupTableNames.filter(name => name !== 'consolidationSessions' && name !== 'consolidationRatings');
+  const payload = { ...header, formatVersion: version, databaseVersion: version,
+    counts: Object.fromEntries(oldNames.map(name => [name, counts[name]])),
+    tables: Object.fromEntries(oldNames.map(name => [name, tables[name]])) };
+  return JSON.stringify({ ...payload, integrity: { ...integrity, sha256: await backupDigest(payload) } });
+}
+
+async function seedConsolidation(database: WordFlowDatabase, wordbookId: string) {
+  const service = createConsolidationService(database, clock);
+  const view = await service.startConsolidationSession({ wordbookId, studyDate: studyDateAt(at) }, 0);
+  if (view?.state !== 'ready') throw new Error('Expected a consolidation presentation');
+  await service.rateConsolidation({ sessionId: view.session.id, operationId: view.current.operationId,
+    rating: 'Again', activeDurationMs: 789 }, view.generation);
+  return { service, id: view.session.id };
+}
+
 describe('complete backup and atomic restore', () => {
-  it('round-trips all eleven raw stores after clearing them, preserving live checkpoints and both FSRS cards', async () => {
-    const { recallId } = await seedLearning(source, '原设备');
+  it('round-trips all thirteen raw stores, preserving both FSRS cards and both live recall checkpoints', async () => {
+    const { id, recallId } = await seedLearning(source, '原设备');
+    const consolidation = await seedConsolidation(source, id);
     await seedDictionary(source);
     const expected = await readStores(source);
     expect(Object.values(expected).every(rows => rows.length > 0)).toBe(true);
     const file = await origin.exportBackup();
     const { preview } = await origin.validateBackup(file.text);
     expect(preview).toMatchObject({ ...currentBackupVersion, appVersion: '0.2.0', exportedAt: +at,
-      counts: { wordbooks: 1, recallReviews: 1, spellingReviews: 1 } });
+      includesConsolidation: true, counts: { wordbooks: 1, recallReviews: 1, spellingReviews: 1,
+        consolidationSessions: 1, consolidationRatings: 1 } });
     expect(Object.keys((JSON.parse(file.text) as Document).tables).sort()).toEqual([...backupTableNames].sort());
 
     const dictionary = await readStores(source, ['dictionary', 'dictionaryImports']);
@@ -119,6 +142,8 @@ describe('complete backup and atomic restore', () => {
     expect(await readStores(source, ['dictionary', 'dictionaryImports'])).toEqual(dictionary);
     await expect(createRecallSessionService(source, clock).getRecallSession(recallId, 1))
       .resolves.toMatchObject({ state: 'ready', session: { position: 1 }, current: { wordId: 'word:v1:Beta' } });
+    await expect(consolidation.service.getConsolidationSession(consolidation.id))
+      .resolves.toMatchObject({ state: 'awaiting-continuation', generation: 1, session: { activeDurationMs: 789 } });
   });
 
   it('restores a v1 file on a fresh device and keeps orphan history, reset cards and deleted books', async () => {
@@ -134,14 +159,41 @@ describe('complete backup and atomic restore', () => {
     expect(await source.recallCards.count()).toBe(0);
     expect(await source.recallReviews.count()).toBe(2);
     expect(await source.learningSessions.get(recallId)).toMatchObject({ wordbookId: id });
-    const { integrity, ...v2 } = JSON.parse((await origin.exportBackup()).text) as Document;
-    const v1 = { ...v2, formatVersion: 1, databaseVersion: 1 };
-    const file = JSON.stringify({ ...v1, integrity: { ...integrity, sha256: await backupDigest(v1) } });
+    const file = await legacyFile((await origin.exportBackup()).text, 1);
     const verified = await receiver.validateBackup(file);
-    expect(verified.preview).toMatchObject({ formatVersion: 1, databaseVersion: 1 });
+    expect(verified.preview).toMatchObject({ formatVersion: 1, databaseVersion: 1, includesConsolidation: false });
     await expect(receiver.restoreBackup(await receiver.prepareRestore(verified), true)).resolves.toEqual({ status: 'restored' });
     expect(await readStores(target)).toEqual(await readStores(source));
     expect(await target.dictionary.count()).toBe(0);
+  });
+
+  it('previews v2 as replacement with empty consolidation, protects local practice and rejects the old operation', async () => {
+    const { id } = await seedLearning(target, '目标');
+    const { service, id: roundId } = await seedConsolidation(target, id);
+    await seedLearning(source, '旧备份');
+    const existing = await source.customWords.get(wordId);
+    if (!existing) throw new Error('Missing seeded custom word');
+    await source.customWords.put({ ...existing, definition: undefined });
+    const file = await legacyFile((await origin.exportBackup()).text, 2);
+    const preview = await receiver.validateBackup(file);
+    expect(preview.preview).toMatchObject({ formatVersion: 2, databaseVersion: 2, includesConsolidation: false,
+      counts: { consolidationSessions: 0, consolidationRatings: 0 } });
+    const before = await readStores(target);
+    const protection = await receiver.prepareRestore(preview);
+    expect(await readStores(target)).toEqual(before);
+    const localFile = await receiver.validateBackup(protection.protectionBackup.text);
+    expect(localFile.preview.counts).toMatchObject({ consolidationSessions: 1, consolidationRatings: 1 });
+    const waiting = await service.getConsolidationSession(roundId);
+    if (waiting.state !== 'awaiting-continuation') throw new Error('Missing continuation');
+    const ready = await service.resumeConsolidationSession(roundId, waiting.generation, waiting.continuationOperationId);
+    if (ready.state !== 'ready') throw new Error('Missing presentation');
+    const expired = await receiver.restoreBackup(protection, true);
+    if (expired.status !== 'confirmation-expired') throw new Error('Expected changed consolidation to expire confirmation');
+    await expect(receiver.restoreBackup(expired.preparation, true)).resolves.toEqual({ status: 'restored' });
+    await expect(service.rateConsolidation({ sessionId: roundId, operationId: ready.current.operationId,
+      rating: 'Good' }, ready.generation)).rejects.toMatchObject({ code: 'generation-changed' });
+    expect(await readStores(target)).toEqual(await readStores(source));
+    expect(Object.hasOwn((await target.customWords.get(wordId))!, 'definition')).toBe(true);
   });
 
   it('round-trips explicit undefined custom fields and detects removal of just those own properties', async () => {
@@ -275,7 +327,7 @@ describe('complete backup and atomic restore', () => {
     expect(await readStores(target)).toEqual(await readStores(source));
   });
 
-  it('rolls back every changed store when the last store fails and releases update protection', async () => {
+  it('rolls back every changed store when settings fail and releases update protection', async () => {
     await seedLearning(source, '来源');
     await seedLearning(target, '目标');
     const before = await readStores(target);
@@ -292,6 +344,25 @@ describe('complete backup and atomic restore', () => {
       expect(await readDataGeneration(target)).toBe(generation);
     } finally {
       target.settings.hook('creating').unsubscribe(fail);
+    }
+  });
+
+  it('rolls back consolidation alongside all other stores when writing its ratings fails', async () => {
+    for (const [database, name] of [[source, '来源'], [target, '目标']] as const) {
+      const { id } = await seedLearning(database, name);
+      await seedConsolidation(database, id);
+    }
+    const before = await readStores(target);
+    const generation = await readDataGeneration(target);
+    const protection = await prepare();
+    const fail = () => { throw new Error('injected consolidation rating failure'); };
+    target.consolidationRatings.hook('creating', fail);
+    try {
+      await expect(receiver.restoreBackup(protection, true)).rejects.toThrow('injected consolidation rating failure');
+      expect(await readStores(target)).toEqual(before);
+      expect(await readDataGeneration(target)).toBe(generation);
+    } finally {
+      target.consolidationRatings.hook('creating').unsubscribe(fail);
     }
   });
 
@@ -338,6 +409,26 @@ describe('complete backup and atomic restore', () => {
 });
 
 describe('backup format validation', () => {
+  it('rejects tampered consolidation history and broken checkpoints even with a matching digest', async () => {
+    const { id } = await seedLearning(source, '来源');
+    await seedConsolidation(source, id);
+    const { text } = await origin.exportBackup();
+    for (const corrupt of [
+      (tables: BackupTables) => { tables.consolidationRatings[0].sessionId = 'missing'; },
+      (tables: BackupTables) => { tables.consolidationRatings[0].activeDurationMs++; },
+      (tables: BackupTables) => { tables.consolidationSessions[0].repeating = []; },
+      (tables: BackupTables) => { tables.consolidationSessions[0].completedAt = +at; },
+      (tables: BackupTables) => { tables.consolidationSessions[0].snapshot[0].tasks = []; },
+    ]) {
+      const { integrity, ...payload } = JSON.parse(text) as Document;
+      corrupt(payload.tables);
+      await expect(receiver.validateBackup(JSON.stringify({ ...payload,
+        integrity: { ...integrity, sha256: await backupDigest(payload) },
+      }))).rejects.toMatchObject({ code: 'invalid-data' });
+    }
+    expect(await target.consolidationRatings.count()).toBe(0);
+  });
+
   it('distinguishes malformed JSON, another format, a future version and a bad digest', async () => {
     await seedLearning(source, 'WordFlow');
     const { text } = await origin.exportBackup();

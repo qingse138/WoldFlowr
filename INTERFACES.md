@@ -15,6 +15,7 @@
 | 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`、`LearningScope`、`SpellingMode` |
 | 设置 | `AppSettings` |
 | 完整备份与恢复 | `BackupTables`、`BackupPreview`、`BackupFile`、`ValidatedBackup`、`RestorePreparation`、`RestoreResult`（`src/types/backup.ts`） |
+| 今日巩固 | `ConsolidationSelection`、`ConsolidationOrder`、`ConsolidationQueueItem`、`ConsolidationSession`、`ConsolidationRating`（`src/types/consolidation.ts`） |
 
 ## 数据约定
 
@@ -29,6 +30,7 @@
 - 将该代次作为业务写入函数最后一个参数。可选参数在代次之前时用 `undefined` 跳过。仍使用原先调用方式的客户端只兼容初始代次 0，写入在恢复后会明确失败。`getRecallSession` 可以隐式写回检查点，调用方同样需传入代次。
 - 核心层使用 `runDataWrite(database, generation, tables, work)` 建立写事务，将元数据表与业务表锁在同一事务内，并在任何业务写入前核对代次。旧代次返回 `DataGenerationError` 的 `generation-changed`，不得用新代次重试旧意图。今日巩固、拼写和统计沿用此契约。
 - Dexie v2 在同一升级事务内迁移 11 张用户表、初始化代次和封闭旧存储。数据库对象的逻辑表属性指向 `user2_*`。旧名称的空表保留索引并改用保留主键路径，旧构建重开数据库时使用原主键写入会失败。元数据 `runtimeState` 从各版本备份中排除。恢复成功时推进代次，写入失败时用户表及代次同时回滚。
+- Dexie v3 的逻辑表指向 `user3_*`。升级原样复制 v2 的 11 张用户表和代次至当前存储，增加两个巩固表，同一事务封闭 `user2_*` 与旧 `runtimeState` 的业务键。词典表与既有 v1 隔离数据留在原处。当前 `runtimeState` 逻辑表指向 `runtimeState3`，仍从备份排除。Service Worker 沿用原锁和客户端绑定，持久封闭记录包含数据库版本。
 - `initializeData` 在挂载业务界面前检查原生 IndexedDB 版本，实际 v1 须取得活动 Service Worker 的 `WORDFLOW_DATA_CUTOVER` 许可后才能发起升级。Worker 以 Web Lock 串行化旧版导航准入与切换许可，持久记录封闭状态及尚未解决的旧版导航。仍有旧构建或不能证明兼容的本站客户端时延后迁移。普通兼容更新沿用 `WORDFLOW_ACTIVATE_UPDATE`，不等待其他兼容构建关闭。`WordFlowSchemaCutover` 是 Worker 的内部元数据，不属于用户备份。
 
 ## 查词与个人内容
@@ -317,12 +319,13 @@ subscribeDataRestore(listener: () => void): () => void
 - `BackupError.code` 区分 `invalid-json`、`invalid-format`、`incompatible-version`、`invalid-data`、`integrity-mismatch`、`integrity-unavailable` 和 `confirmation-required`。存储错误通过 Promise 拒绝传递。完整性依赖 HTTPS 或本机安全上下文提供的 Web Crypto。
 - 单例服务在恢复事务提交后通过 `subscribeDataRestore` 通知本页，并通过 BroadcastChannel 通知同源、同存储分区内支持该协议的标签页。界面将内容和设置重新载入，已打开的背诵路由返回首页，可由用户继续恢复后的会话。恢复与确认备份时间的写入接入应用更新保护。
 
-### 文件格式 v2 及 v1 兼容
+### 文件格式 v3 及 v1/v2 兼容
 
-- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 2`、`databaseVersion: 2`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。版本号独立递增，应用版本用于显示来源。v1/v1 文件按原始信封校验后也可恢复。
-- `tables` 与 `counts` 均使用以下 11 个表名。记录的导出顺序为 IndexedDB 主键顺序。表可为空。现有词本约束仅适用于成员和当前词本设置，历史会话可引用已删除的词本，评分可引用已重置卡片的单词。词条标识可来自另一版本的词典。
-  `customWords`、`wordNotes`、`wordbooks`、`wordbookMembers`、`recallCards`、`recallReviews`、`spellingCards`、`spellingReviews`、`dailyPlans`、`learningSessions`、`settings`。
-- v2 中 `customWords` 的 `definition`、`phonetic`、`partOfSpeech` 以 JSON `null` 表示显式 `undefined` 属性，省略字段依旧省略，字符串原样保留。保护快照使用同一表示。带有显式字段的旧词条仍视为用户保存的记录。
+- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 3`、`databaseVersion: 3`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。版本号独立递增，应用版本用于显示来源。v1/v1 和 v2/v2 文件按原始信封校验后也可恢复。
+- 新文件包含 `consolidationSessions` 和 `consolidationRatings`。校验包含队列、断点、操作 ID、逐次评分和用时一致性。`BackupPreview.includesConsolidation` 表示源文件是否包含两张表。旧文件预览显示两项均为零，实际全量恢复会清空本机对应表。保护快照保留本机两张表。
+- `tables` 与 `counts` 均使用 13 个表名。记录按 IndexedDB 主键顺序导出，表可为空。现有词本约束仅适用于成员和当前词本设置，历史会话可引用已删除的词本，评分可引用已重置卡片的单词。词条标识可来自另一版本的词典。
+  `customWords`、`wordNotes`、`wordbooks`、`wordbookMembers`、`recallCards`、`recallReviews`、`spellingCards`、`spellingReviews`、`dailyPlans`、`learningSessions`、`settings`、`consolidationSessions`、`consolidationRatings`。
+- 从 v2 起，`customWords` 的 `definition`、`phonetic`、`partOfSpeech` 以 JSON `null` 表示显式 `undefined` 属性，省略字段依旧省略，字符串原样保留。保护快照使用同一表示。带有显式字段的旧词条仍视为用户保存的记录。
 - 摘要覆盖除 `integrity` 外的根对象。使用 UTF-8 编码 JSON，递归排序对象键，保持数组顺序，使用紧凑序列化，摘要为 64 位小写十六进制。摘要用于检测意外损坏。历史流水允许缺少对应会话，包括 `legacy`。存在会话时要求背诵和拼写模式相符。
 - `backup-format.ts` 的 `BackupMigration` 按源和目标的格式版本、数据库版本注册逐步转换。先核对原版本的信封及摘要，再解码和迁移表数据，最后验证当前结构。校验按照 `ts-fsrs@6.0.1` 的 FSRS-6 状态、参数及实际会话写入契约核对卡片和断点。预览显示文件内的源版本和可恢复记录数。
 - 背诵卡仅评分一次时，`firstLearnedAt` 等于 `fsrs.lastReviewAt`。多次评分允许设备校时导致的时序变化。当前拼写卡类型没有 `firstLearnedAt`。
@@ -359,6 +362,27 @@ if (view?.state === 'ready') {
   renderRecallState(next)
 }
 ```
+
+## 今日巩固
+
+`src/services/consolidation-sessions.ts` 提供单例函数和 `createConsolidationService(database, clock?, random?)`。服务可在浏览器离线调用。
+
+| 函数 | 契约 |
+| --- | --- |
+| `getConsolidationCandidates(options?)` | 只读返回当前词本、学习日、代次及去重后的候选词。`selection` 可选 `new`、`review`、`all`，默认 `all`。`order` 可选 `wordbook`、`random`，默认按词本成员顺序。 |
+| `startConsolidationSession({ wordbookId, studyDate, selection?, order? }, generation)` | 从候选结果取得词本、学习日和代次。在事务中核对上下文并锁定新快照。没有候选时返回 `null`。 |
+| `getConsolidationSession(id)` | 只读返回断点视图。`ready` 含当前单词、资格和本次展示的操作 ID。正式调用方可用同一 `wordId` 获取词详情。 |
+| `listResumableConsolidationSessions()` | 按原日及更新时间倒序列出当前词本保存的未完成断点，包括往日断点。用原会话 ID 打开。 |
+| `resumeConsolidationSession(id, generation, continueOperationId?)` | 保存清理后的断点。`awaiting-continuation` 需要用户明确继续并传入视图的 `continuationOperationId`，原操作 ID 只适用于本次暂停。 |
+| `rateConsolidation({ sessionId, operationId, rating, activeDurationMs? }, generation)` | 原子写入独立评分和断点，返回对应流水。重复使用同操作 ID 和同评分返回原流水，不同评分或失效展示返回 `stale-operation`。时长按本次实际前台毫秒计，默认 0，每次最多 60,000 毫秒。 |
+| `getConsolidationSummary(id)` | 返回会话、评分次数、四档分布、去重词数和合计时长。 |
+| `startNewConsolidationRound(id, generation)` | 仅接受已完成会话。在原词本和当天按原选择重新取候选，生成新的会话 ID。 |
+| `getConsolidationDailyStats(from, through)` | 按实际评分日返回有巩固记录的日期，范围含首尾，汇总评分次数、四档分布、去重词数、用时和涉及的轮次数。供 4A 使用。 |
+
+- 当前本成员可用任何词本产生的同一 `WordId` 背诵评分。按原评分的 `studyDate` 读取。`earlyReview` 算复习，同一词有新学和复习时可出现在两个筛选内，全部列表仅一条。空词本或无记录时返回空候选。巩固评分和每日额度不参与候选查询。
+- 断点视图保留 `session.studyDate`，并另有 `currentStudyDate`。往日练习可按原 ID 继续，最新评分按实际评分日统计。重新开当天练习须重新取得候选上下文；旧上下文失败为 `study-date-changed`。切换词本返回 `book-changed`，删除词本返回 `book-deleted`，原历史可读。
+- 后台背诵新增记录不会加入现有轮次。待办词已移除或背诵卡首次学习时间发生变化时跳过。若待办全部失效，读取显示 `no-pending-words`，显式恢复会保存完成状态。Again 后优先间隔三个其他词，待办不足时允许提前。独剩重复项要明确继续。重复中的 Hard 继续排队，Good 和 Easy 退出重现。
+- 所有巩固写入必须使用形成意图时的 `generation`。迁移保持代次，恢复推进代次，旧写入返回 `generation-changed`。巩固不调用 FSRS 调度器，也不写入原背诵或拼写数据。
 
 ## 每日计划与首页
 
