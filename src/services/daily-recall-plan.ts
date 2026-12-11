@@ -27,7 +27,7 @@ export function recallDayTables(database: WordFlowDatabase) {
   return [database.dailyPlans, database.recallReviews, database.settings];
 }
 
-async function readTargets(database: WordFlowDatabase, settings: AppSettings, studyDate: StudyDate): Promise<DailyTargets> {
+export async function readDailyTargets(database: WordFlowDatabase, settings: AppSettings, studyDate: StudyDate): Promise<DailyTargets> {
   return await database.dailyPlans.get(studyDate) ?? settings.defaultDailyTargets ?? {
     ...defaultRecallTargets, spellingTarget: 0,
   };
@@ -65,7 +65,7 @@ async function readPlanProgress(database: WordFlowDatabase, studyDate: StudyDate
 /** Read in a caller-owned transaction on the day tables. */
 export async function readRecallDay(database: WordFlowDatabase, settings: AppSettings, at: Date) {
   const studyDate = studyDateAt(at, settings.dayBoundaryMinutes);
-  return readPlanProgress(database, studyDate, await readTargets(database, settings, studyDate));
+  return readPlanProgress(database, studyDate, await readDailyTargets(database, settings, studyDate));
 }
 
 function validateChanges(patch: Partial<RecallTargets>): Partial<RecallTargets> {
@@ -99,7 +99,7 @@ export function createDailyRecallPlanService(database: WordFlowDatabase, clock =
       if (expectedStudyDate !== undefined && expectedStudyDate !== studyDate) {
         throw new DailyRecallPlanError('study-date-changed');
       }
-      const targets = { ...await readTargets(database, settings, studyDate), ...changes };
+      const targets = { ...await readDailyTargets(database, settings, studyDate), ...changes };
       if (Object.keys(changes).length) await database.dailyPlans.put({ ...targets, studyDate });
       return (await readPlanProgress(database, studyDate, targets)).plan;
     });
