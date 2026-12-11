@@ -1,5 +1,17 @@
-import type { FsrsCardState, SpellingCard, SpellingRating, WordId } from '../types';
-import type { SpellingHintKind } from '../types/spelling';
+import type { FsrsCardState, LearningSession, SpellingCard, SpellingRating, SpellingReview, WordId } from '../types';
+import type { SpellingHintKind, SpellingSubmission } from '../types/spelling';
+import { getWordSpelling } from './word-identity';
+
+export const spellingMasteryStreak = 3;
+export const spellingSessionPrefix = 'spelling:';
+
+export function isSpellingRequestId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value);
+}
+
+export function isSpellingSessionId(id: string) {
+  return id.startsWith(spellingSessionPrefix) && isSpellingRequestId(id.slice(spellingSessionPrefix.length));
+}
 
 export type SpellingCharacter =
   | { kind: 'match' | 'incorrect'; expected: string; actual: string; expectedIndex: number; actualIndex: number }
@@ -83,9 +95,22 @@ export function scoredSpellingCard(wordId: WordId, previous: SpellingCard | unde
     rating: SpellingRating, fsrs: FsrsCardState): SpellingCard {
   const streak = rating === 'Good' ? Math.min(Number.MAX_SAFE_INTEGER, (previous?.consecutiveFirstTryWithoutHints ?? 0) + 1) : 0;
   return { wordId, fsrs, consecutiveFirstTryWithoutHints: streak,
-    status: rating === 'Again' ? 'incorrect' : streak >= 3 ? 'mastered' : 'correct' };
+    status: rating === 'Again' ? 'incorrect' : streak >= spellingMasteryStreak ? 'mastered' : 'correct' };
 }
 
 export function spellingOperationId(sessionId: string, position: number) {
   return JSON.stringify(['spelling-v1', sessionId, position]);
+}
+
+/** A stored result can be replayed only for a queue position already passed by its checkpoint. */
+export function matchesSpellingSubmission(review: SpellingReview, session: LearningSession | undefined):
+    review is SpellingReview & { submission: SpellingSubmission } {
+  const detail = review.submission;
+  if (!detail || session?.mode !== 'spelling' || !session.spelling || session.id !== review.sessionId ||
+      !Number.isSafeInteger(detail.position) || detail.position < 0 || detail.position >= session.position ||
+      session.queue[detail.position] !== review.wordId || review.id !== spellingOperationId(session.id, detail.position) ||
+      detail.source !== (session.spelling.request?.selection === 'daily' ? 'daily' : 'selected') ||
+      typeof detail.answer !== 'string' || !Array.isArray(detail.hintsUsed)) return false;
+  const correct = normalizeSpellingAnswer(detail.answer) === normalizeSpellingAnswer(getWordSpelling(review.wordId));
+  return review.rating === spellingRating(correct, detail.hintsUsed.length > 0);
 }

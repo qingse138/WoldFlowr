@@ -2,10 +2,11 @@ import { DEFAULT_MAXIMUM_INTERVAL, S_MAX, S_MIN, defaultLearningSteps, defaultRe
 import { databaseVersion } from '../db/version';
 import { consolidationOperationId } from '../lib/consolidation-policy';
 import { maxRecallPresentationMs, validRetention } from '../lib/recall-policy';
-import { normalizeSpellingAnswer, spellingOperationId, spellingRating } from '../lib/spelling';
+import { isSpellingSessionId, matchesSpellingSubmission, spellingMasteryStreak } from '../lib/spelling';
+import { isStudyDate as studyDate } from '../lib/study-day';
 import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
 import type { BackupPreview, BackupTables } from '../types/backup';
-import type { CustomWord, FsrsCardState, LearningSession, RecallCard, WordId } from '../types';
+import type { CustomWord, FsrsCardState, LearningSession, RecallCard, SpellingCard, WordId } from '../types';
 import type { ConsolidationRating } from '../types/consolidation';
 import { spellingHintKinds, spellingPrompts, spellingSelections } from '../types/spelling';
 
@@ -53,12 +54,6 @@ function record(fields: Record<string, Check>, optional: Record<string, Check> =
     Object.keys(value).every(key => allowed.has(key) && (!Object.hasOwn(optional, key) || optional[key](value[key])));
 }
 
-function studyDate(value: unknown) {
-  if (!isString(value) || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
-  const day = new Date(`${value}T00:00:00Z`);
-  return Number.isFinite(+day) && day.toISOString().startsWith(value);
-}
-
 function wordId(value: unknown): value is WordId {
   if (!isString(value) || !value.startsWith('word:v1:')) return false;
   const spelling = getWordSpelling(value as WordId);
@@ -103,6 +98,22 @@ function recallCard(value: unknown) {
       (row.fsrs.reps !== 1 || row.firstLearnedAt === row.fsrs.lastReviewAt);
 }
 
+const spellingCardFields = record({ wordId, fsrs, status: oneOf('unpracticed', 'incorrect', 'correct', 'mastered'),
+  consecutiveFirstTryWithoutHints: whole });
+function spellingCard(value: unknown) {
+  if (!spellingCardFields(value)) return false;
+  const { status, fsrs: memory, consecutiveFirstTryWithoutHints: streak } = value as SpellingCard;
+  // The card supplies its own cumulative rating count; historical review rows may be incomplete.
+  if (memory.state === 'new') return status === 'unpracticed' && streak === 0;
+  if (streak > memory.reps) return false;
+  switch (status) {
+    case 'unpracticed': return false;
+    case 'incorrect': return streak === 0;
+    case 'correct': return streak < spellingMasteryStreak;
+    case 'mastered': return streak >= spellingMasteryStreak;
+  }
+}
+
 const reviewFields = { id: isNonblank, wordId, sessionId: isNonblank, studyDate, reviewedAt: timestamp };
 const sessionFields = {
   id: isNonblank, studyDate, wordbookId: isNonblank, scope: oneOf('wordbook', 'allWordbooks'),
@@ -136,8 +147,7 @@ const rowChecks = {
   wordbookMembers: record({ wordbookId: isNonblank, wordId, position: whole }),
   recallCards: recallCard,
   recallReviews: record({ ...reviewFields, task, rating: oneOf('Again', 'Hard', 'Good', 'Easy') }),
-  spellingCards: record({ wordId, fsrs, status: oneOf('unpracticed', 'incorrect', 'correct', 'mastered'),
-    consecutiveFirstTryWithoutHints: whole }),
+  spellingCards: spellingCard,
   spellingReviews: record({ ...reviewFields, rating: oneOf('Again', 'Hard', 'Good') }, {
     submission: record({ position: whole, answer: isString, hintsUsed, source: oneOf('daily', 'selected'),
       activeDurationMs: value => whole(value) && Number(value) <= maxRecallPresentationMs }),
@@ -175,21 +185,22 @@ function invalidData(message: string): never {
   throw new BackupError('invalid-data', message);
 }
 
+function isOrderedSubsequence(queue: readonly WordId[], requested: readonly WordId[]) {
+  let index = 0;
+  for (const wordId of requested) {
+    if (wordId === queue[index]) index++;
+  }
+  return index === queue.length;
+}
+
 function validateSpelling(tables: BackupTables) {
   const sessions = new Map(tables.learningSessions.flatMap(row => row.mode === 'spelling' ? [[row.id, row] as const] : []));
   const totals = new Map<string, { legacy: number; submitted: number; duration: number }>();
   for (const row of tables.spellingReviews) {
     const session = sessions.get(row.sessionId);
     const detail = row.submission;
-    if (detail) {
-      const correct = normalizeSpellingAnswer(detail.answer) === normalizeSpellingAnswer(getWordSpelling(row.wordId));
-      if (row.id !== spellingOperationId(row.sessionId, detail.position) ||
-          row.rating !== spellingRating(correct, detail.hintsUsed.length > 0) ||
-          (session && (!session.spelling || detail.position >= session.position ||
-            session.queue[detail.position] !== row.wordId ||
-            detail.source !== (session.spelling.request?.selection === 'daily' ? 'daily' : 'selected')))) {
-        invalidData('拼写答案、评分或操作标识与断点不符。');
-      }
+    if (detail && !matchesSpellingSubmission(row, session)) {
+      invalidData('拼写答案、评分或操作标识与断点不符。');
     }
     if (!session?.spelling) continue;
     const total = totals.get(session.id) ?? { legacy: 0, submitted: 0, duration: 0 };
@@ -207,11 +218,11 @@ function validateSpelling(tables: BackupTables) {
       invalidData('拼写断点、提示或累计时长无效。');
     }
     if (!request) continue;
-    const selected = new Set(request.wordIds);
-    if (legacy || duration !== session.activeDurationMs || request.prompt !== session.spellingMode ||
+    if (legacy || duration !== session.activeDurationMs || request.prompt !== session.spellingMode || !isSpellingSessionId(session.id) ||
         session.scope !== 'wordbook' || !session.queue.length || new Set(session.queue).size !== session.queue.length ||
-        (request.limit !== null && request.limit < session.queue.length) || selected.size !== request.wordIds.length ||
-        (request.selection === 'manual' ? session.queue.some(id => !selected.has(id)) : selected.size !== 0)) {
+        (request.limit !== null && request.limit < session.queue.length) ||
+        new Set(request.wordIds).size !== request.wordIds.length ||
+        (request.selection === 'manual' ? !isOrderedSubsequence(session.queue, request.wordIds) : request.wordIds.length !== 0)) {
       invalidData('拼写请求、快照或累计时长无效。');
     }
   }

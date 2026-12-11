@@ -254,6 +254,17 @@ test('真实 IndexedDB：v4 文件全量恢复拼写断点和提示并隔离旧�
   const before = await readLearningData(page);
   const file = await exportFile(page);
   expect(JSON.parse(file.toString())).toMatchObject({ formatVersion: 4, databaseVersion: 3, tables: before.stores });
+  const { integrity, ...payload } = JSON.parse(file.toString()) as {
+    integrity: { algorithm: string; sha256: string }; tables: BackupTables; counts: Record<keyof BackupTables, number>;
+  };
+  payload.tables.learningSessions = payload.tables.learningSessions.filter(session => session.id !== id);
+  payload.counts.learningSessions = payload.tables.learningSessions.length;
+  const sha256 = createHash('sha256').update(canonicalBackupJson(payload)).digest('hex');
+  await loadFile(page, Buffer.from(JSON.stringify({ ...payload, integrity: { ...integrity, sha256 } })));
+  await expect(panel(page).getByRole('alert')).toContainText('拼写答案、评分或操作标识与断点不符');
+  await expect(panel(page).getByRole('button', { name: '生成恢复前保护备份' })).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(before);
+
   await loadFile(page, file);
   await expect(panel(page).getByText('格式 v4 · 数据库 v3')).toBeVisible();
   await prepareProtection(page);

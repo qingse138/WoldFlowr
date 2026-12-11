@@ -4,9 +4,10 @@ import { userStore, WordFlowDatabase, type UserTableName } from '../db/database'
 import { activateDictionaryVersion, commitDictionaryShard, stageDictionaryVersion } from '../db/dictionary-import';
 import { hasAppWrites } from '../lib/app-writes';
 import { createFsrsAdapter } from '../lib/fsrs';
+import { spellingOperationId } from '../lib/spelling';
 import { studyDateAt } from '../lib/study-day';
 import { createWordId } from '../lib/word-identity';
-import type { LearningSession } from '../types';
+import type { LearningSession, WordId } from '../types';
 import type { BackupPreview, BackupTables } from '../types/backup';
 import { createBackupService, isBackupReminderDue } from './backup';
 import { backupDigest, backupMigrationPath, backupTableNames, currentBackupVersion } from './backup-format';
@@ -118,6 +119,14 @@ async function seedConsolidation(database: WordFlowDatabase, wordbookId: string)
   return { service, id: view.session.id };
 }
 
+async function startSpelling(database: WordFlowDatabase, wordbookId: string, wordIds: readonly WordId[], limit?: number) {
+  const service = createSpellingSessionService(database, clock);
+  const view = await service.startSpellingSession({ requestId: createSpellingRequestId(), wordbookId,
+    studyDate: studyDateAt(at), prompt: 'dictation', selection: 'manual', wordIds, limit }, 0);
+  if (view?.state !== 'ready') throw new Error('Expected a spelling question');
+  return { service, view, operation: { sessionId: view.session.id, operationId: view.current.operationId } };
+}
+
 async function startUnratedConsolidation(spellings: string[], order: 'wordbook' | 'random' = 'wordbook') {
   const wordbooks = createWordbookService(source);
   const { id } = await wordbooks.createWordbook('零评分巩固');
@@ -217,6 +226,13 @@ describe('complete backup and atomic restore', () => {
 
   it.each([1, 2, 3] as const)('restores legal v%i spelling rows and continues the legacy checkpoint', async version => {
     await seedLearning(source, '历史拼写');
+    const historicalWord = createWordId('Historical');
+    const adapter = await createFsrsAdapter();
+    let fsrs = adapter.newCard(historicalWord, at);
+    for (let index = 0; index < 3; index++) {
+      fsrs = adapter.review(historicalWord, fsrs, 'Good', new Date(+at - index * 1000));
+    }
+    await source.spellingCards.add({ wordId: historicalWord, fsrs, status: 'mastered', consecutiveFirstTryWithoutHints: 3 });
     const before = await readStores(source);
     const old = await legacyFile((await origin.exportBackup()).text, version);
     const validated = await receiver.validateBackup(old);
@@ -283,6 +299,91 @@ describe('complete backup and atomic restore', () => {
         integrity: { ...integrity, sha256: await backupDigest(payload) },
       }))).rejects.toMatchObject({ code: 'invalid-data' });
     }
+  });
+
+  const spellingCorruptions: Array<[string, (tables: BackupTables, id: string) => void]> = [
+    ['orphaned new spelling review', (tables, id) => {
+      tables.learningSessions = tables.learningSessions.filter(session => session.id !== id);
+    }],
+    ['one Again marked mastered', tables => { tables.spellingCards[0].status = 'mastered'; }],
+    ['review at the unscored cursor', (tables, id) => {
+      const review = tables.spellingReviews[0];
+      review.wordId = 'word:v1:Beta';
+      review.submission!.position = 1;
+      review.id = spellingOperationId(id, 1);
+    }],
+    ['review for a different queued word', tables => { tables.spellingReviews[0].wordId = 'word:v1:Beta'; }],
+    ['review with an inconsistent operation ID', tables => { tables.spellingReviews[0].id = 'spelling-review'; }],
+    ['streak greater than total FSRS reps', tables => {
+      Object.assign(tables.spellingCards[0], { status: 'correct', consecutiveFirstTryWithoutHints: 2 });
+    }],
+    ['incorrect with a nonzero streak', tables => { tables.spellingCards[0].consecutiveFirstTryWithoutHints = 1; }],
+    ['unpracticed with a scored FSRS state', tables => { tables.spellingCards[0].status = 'unpracticed'; }],
+    ['renamed session with matching review ID', (tables, id) => {
+      const forgedId = 'spelling:not-a-request-id';
+      tables.learningSessions.find(session => session.id === id)!.id = forgedId;
+      const review = tables.spellingReviews[0];
+      review.sessionId = forgedId;
+      review.id = spellingOperationId(forgedId, review.submission!.position);
+    }],
+    ['reversed manual request', (tables, id) => {
+      const session = tables.learningSessions.find(session => session.id === id);
+      if (session?.mode !== 'spelling') throw new Error('Expected a spelling session');
+      session.spelling!.request!.wordIds.reverse();
+    }],
+  ];
+
+  it.each(spellingCorruptions)('rejects a correctly digested v4 backup with %s before replacing any data', async (_name, corrupt) => {
+    const book = await createWordbookService(source).createWordbook('拼写反例');
+    await createWordImportService(source).importWords(book.id, ['Alpha', 'Beta', 'Gamma']);
+    const { service, view, operation } = await startSpelling(source, book.id,
+      [wordId, 'word:v1:missing', 'word:v1:Beta', wordId, 'word:v1:Gamma'], 2);
+    expect(view.session.queue).toEqual([wordId, 'word:v1:Beta']);
+    expect((await service.submitSpellingAnswer({ ...operation, answer: '' }, 0)).review.rating).toBe('Again');
+    const file = await origin.exportBackup();
+    await expect(receiver.validateBackup(file.text)).resolves.toBeDefined();
+    const { integrity, ...payload } = JSON.parse(file.text) as Document;
+    corrupt(payload.tables, view.session.id);
+    payload.counts = Object.fromEntries(backupTableNames.map(name => [name, payload.tables[name].length])) as Document['counts'];
+    const invalid = JSON.stringify({ ...payload, integrity: { ...integrity, sha256: await backupDigest(payload) } });
+
+    const local = await seedLearning(target, '恢复目标');
+    await seedConsolidation(target, local.id);
+    await target.runtimeState.put({ id: 'generation', value: 7 });
+    const before = await readStores(target);
+    expect(Object.values(before)).toHaveLength(13);
+    expect(Object.values(before).every(rows => rows.length > 0)).toBe(true);
+    await expect(receiver.validateBackup(invalid)).rejects.toMatchObject({ code: 'invalid-data' });
+    expect(await readStores(target)).toEqual(before);
+    expect(await readDataGeneration(target)).toBe(7);
+  });
+
+  it('round-trips actual 3A Again, Hard, Good and three-Good cards and a fresh historical card', async () => {
+    const book = await createWordbookService(source).createWordbook('合法评分');
+    await createWordImportService(source).importWords(book.id, ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon']);
+    for (const [word, hint, response, rating, reps] of [
+      ['Alpha', false, '', 'Again', 1], ['Beta', true, 'Beta', 'Hard', 1],
+      ['Gamma', false, 'Gamma', 'Good', 1], ['Delta', false, 'Delta', 'Good', 3],
+    ] as const) {
+      for (let count = 0; count < reps; count++) {
+        const { service, operation } = await startSpelling(source, book.id, [createWordId(word)]);
+        if (hint) await service.getSpellingHint(operation, 'length', 0);
+        expect((await service.submitSpellingAnswer({ ...operation, answer: response }, 0)).review.rating).toBe(rating);
+      }
+    }
+    const untouched = createWordId('Epsilon');
+    const adapter = await createFsrsAdapter();
+    await source.spellingCards.add({ wordId: untouched, fsrs: adapter.newCard(untouched, at),
+      status: 'unpracticed', consecutiveFirstTryWithoutHints: 0 });
+    await expect(receiver.restoreBackup(await prepare(), true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(await readStores(source));
+    expect(await target.spellingCards.toArray()).toMatchObject([
+      { status: 'incorrect', consecutiveFirstTryWithoutHints: 0, fsrs: { reps: 1 } },
+      { status: 'correct', consecutiveFirstTryWithoutHints: 0, fsrs: { reps: 1 } },
+      { status: 'mastered', consecutiveFirstTryWithoutHints: 3, fsrs: { reps: 3 } },
+      { status: 'unpracticed', consecutiveFirstTryWithoutHints: 0, fsrs: { reps: 0 } },
+      { status: 'correct', consecutiveFirstTryWithoutHints: 1, fsrs: { reps: 1 } },
+    ]);
   });
 
   it('round-trips explicit undefined custom fields and detects removal of just those own properties', async () => {

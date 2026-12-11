@@ -48,6 +48,48 @@ function answer(view: ReturnType<typeof ready>, value: string, activeDurationMs 
   return { sessionId: view.session.id, operationId: view.current.operationId, answer: value, activeDurationMs };
 }
 
+it('rejects a replay whose saved checkpoint has not advanced', async () => {
+  const view = ready(await service.startSpellingSession(manual(alpha, bravo), 0));
+  const input = answer(view, 'Alpha');
+  const { review } = await service.submitSpellingAnswer(input, 0);
+  await database.learningSessions.put(view.session);
+  await expect(service.submitSpellingAnswer(input, 0)).rejects.toMatchObject({ code: 'stale-operation' });
+  expect(await database.learningSessions.get(view.session.id)).toEqual(view.session);
+  expect(await database.spellingReviews.toArray()).toEqual([review]);
+});
+
+it('rejects both replay and request reuse when a new review has lost its session', async () => {
+  const request = manual(alpha, bravo);
+  const view = ready(await service.startSpellingSession(request, 0));
+  const input = answer(view, 'Alpha');
+  const { review } = await service.submitSpellingAnswer(input, 0);
+  await database.learningSessions.delete(view.session.id);
+  await expect(service.submitSpellingAnswer(input, 0)).rejects.toMatchObject({ code: 'stale-operation' });
+  await expect(service.startSpellingSession(request, 0)).rejects.toMatchObject({ code: 'request-conflict' });
+  expect(await database.learningSessions.count()).toBe(0);
+  expect(await database.spellingReviews.toArray()).toEqual([review]);
+  expect(await database.spellingCards.get(alpha)).toMatchObject({ fsrs: { reps: 1 } });
+});
+
+it('checks both statistics endpoints against the real calendar and supports an inclusive single day', async () => {
+  const { getSpellingStatistics } = createSpellingStatisticsService(database);
+  for (const date of ['2026-02-29', '2026-02-31', '2028-02-30', '2026-04-31', '2026-13-01', '2026-01-00']) {
+    expect(() => getSpellingStatistics({ from: date })).toThrow(expect.objectContaining({ code: 'invalid-input' }));
+    expect(() => getSpellingStatistics({ through: date })).toThrow(expect.objectContaining({ code: 'invalid-input' }));
+  }
+  expect(() => getSpellingStatistics({ from: '2028-03-01', through: '2028-02-29' }))
+    .toThrow(expect.objectContaining({ code: 'invalid-input' }));
+  time = new Date(2028, 1, 29, 12);
+  const leap = ready(await service.startSpellingSession(manual(alpha), 0));
+  await service.submitSpellingAnswer(answer(leap, 'Alpha'), 0);
+  time = new Date(2028, 2, 1, 12);
+  const march = ready(await service.startSpellingSession(manual(bravo), 0));
+  await service.submitSpellingAnswer(answer(march, 'bravo'), 0);
+  expect(await getSpellingStatistics({ from: '2028-02-29', through: '2028-02-29' }))
+    .toMatchObject({ scoredCount: 1, days: [{ studyDate: '2028-02-29', scoredCount: 1 }] });
+  expect(await getSpellingStatistics({ from: '2026-02-28', through: '2028-04-30' })).toMatchObject({ scoredCount: 2 });
+});
+
 it('uses independent FSRS and ledgers, and handles three consecutive unassisted answers and both resets', async () => {
   await createSettingsService(database).updateSettings({ desiredRetention: 0.85, pronunciation: 'en-US' });
   const recall = createRecallSessionService(database, clock);

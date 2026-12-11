@@ -6,7 +6,8 @@ import { now } from '../lib/clock';
 import { createFsrsAdapter } from '../lib/fsrs';
 import { maxRecallPresentationMs } from '../lib/recall-policy';
 import {
-  compareSpelling, describeSpellingHint, normalizeSpellingAnswer, scoredSpellingCard, spellingOperationId, spellingRating,
+  compareSpelling, describeSpellingHint, isSpellingRequestId, matchesSpellingSubmission, normalizeSpellingAnswer,
+  scoredSpellingCard, spellingOperationId, spellingRating, spellingSessionPrefix,
 } from '../lib/spelling';
 import { studyDateAt } from '../lib/study-day';
 import { getWordSpelling } from '../lib/word-identity';
@@ -150,10 +151,8 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
   const startSpellingSession = trackAppWrite(async (input: StartSpelling, generation: DataGeneration) => {
     const request = spellingOptions(input);
     const { requestId, wordbookId, studyDate } = input;
-    if (typeof requestId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(requestId)) {
-      throw new SpellingError('invalid-input');
-    }
-    const id = `spelling:${requestId}`;
+    if (!isSpellingRequestId(requestId)) throw new SpellingError('invalid-input');
+    const id = spellingSessionPrefix + requestId;
     const initialRetention = request.selection === 'daily' ? (await readAppSettings(database)).desiredRetention : null;
     const adapter = initialRetention === null ? null : await createFsrsAdapter(initialRetention);
     return runDataWrite(database, generation, startTables, async () => {
@@ -169,6 +168,8 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
       }
       if (ctx.studyDate !== studyDate) throw new SpellingError('study-date-changed');
       if (adapter && initialRetention !== ctx.settings.desiredRetention) throw new SpellingError('settings-changed');
+      const orphaned = await database.spellingReviews.where('sessionId').equals(id).first();
+      if (orphaned) throw new SpellingError('request-conflict');
       const day = await readSpellingDay(database, ctx.settings, studyDate);
       const { wordIds } = await selectSpellingWords(database, wordbookId, request, day, ctx.at, adapter, random);
       if (!wordIds.length) return null;
@@ -238,7 +239,7 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
     const review = await runDataWrite(database, generation, checkpointTables, async () => {
       const prior = await database.spellingReviews.get(operationId);
       if (prior) {
-        if (prior.sessionId !== sessionId || !prior.submission ||
+        if (prior.sessionId !== sessionId || !matchesSpellingSubmission(prior, await database.learningSessions.get(sessionId)) ||
             normalizeSpellingAnswer(prior.submission.answer) !== normalizeSpellingAnswer(answer)) {
           throw new SpellingError('stale-operation');
         }

@@ -1,6 +1,7 @@
 import { Dexie } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
+import { isStudyDate } from '../lib/study-day';
 import type { SpellingRating, SpellingReview, SpellingStatus, StudyDate, WordbookId, WordId } from '../types';
 import { SpellingError } from './spelling-queue';
 import { orderedWordbookMembers, requireWordbook } from './wordbook-data';
@@ -53,7 +54,7 @@ export function summarizeSpellingReviews(reviews: readonly SpellingReview[]) {
 
 export function createSpellingStatisticsService(database: WordFlowDatabase) {
   function getSpellingStatistics({ wordbookId, from, through }: SpellingStatisticsOptions = {}): Promise<SpellingStatistics> {
-    if ([from, through].some(day => day !== undefined && !/^\d{4}-\d{2}-\d{2}$/u.test(day)) ||
+    if ([from, through].some(day => day !== undefined && !isStudyDate(day)) ||
         (from && through && from > through)) throw new SpellingError('invalid-input');
     return database.transaction('r', [database.wordbooks, database.wordbookMembers, database.spellingCards, database.spellingReviews],
       async () => {
