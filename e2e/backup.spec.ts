@@ -88,21 +88,7 @@ function readLocalResources(page: Page) {
   });
 }
 
-test('真实 IndexedDB：文件导出、全新设备预览及 13 张表逐项恢复', async ({ pages, page, browser, consolidationHarness }) => {
-  pages.dictionary = buildRealDictFixture();
-  await disableFileShare(page);
-  await page.goto(pages.url + '#/settings');
-  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
-  await page.goto(pages.url + '#/');
-  await createBook(page);
-  await page.goto(pages.url + '#/');
-  await rateFirstWord(page);
-  const studyUrl = page.url();
-  const round = await beginConsolidation(page, consolidationHarness);
-  await page.evaluate(({ session, current, generation }) => window.wordFlowConsolidationTest.rateConsolidation({
-    sessionId: session.id, operationId: current.operationId, activeDurationMs: 770, rating: 'Again',
-  }, generation), round);
-
+async function seedAdditionalBackupRows(page: Page) {
   const started = (await readLearningData(page)).stores as unknown as BackupTables;
   const [book] = started.wordbooks;
   const [review] = started.recallReviews;
@@ -119,6 +105,24 @@ test('真实 IndexedDB：文件导出、全新设备预览及 13 张表逐项恢
       updatedAt: reviewedAt, activeDurationMs: 10, completedAt: null, status: 'active', scope: 'wordbook',
       wordbookId: book.id, queue: [wordId, 'word:v1:ability'], position: 1 }],
   });
+}
+
+test('真实 IndexedDB：文件导出、全新设备预览及 13 张表逐项恢复', async ({ pages, page, browser, consolidationHarness }) => {
+  pages.dictionary = buildRealDictFixture();
+  await disableFileShare(page);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  await page.goto(pages.url + '#/');
+  await rateFirstWord(page);
+  const studyUrl = page.url();
+  const round = await beginConsolidation(page, consolidationHarness);
+  await page.evaluate(({ session, current, generation }) => window.wordFlowConsolidationTest.rateConsolidation({
+    sessionId: session.id, operationId: current.operationId, activeDurationMs: 770, rating: 'Again',
+  }, generation), round);
+
+  await seedAdditionalBackupRows(page);
   await page.goto(pages.url + '#/settings');
   const before = await readLearningData(page);
   expect(Object.values(before.stores).map(rows => rows.length)).toHaveLength(13);
@@ -501,16 +505,23 @@ test('恢复前打开的删除确认与两次恢复之间导出的文件都保�
   expect(await readLearningData(page)).toEqual({ ...before, generation: 2 });
 });
 
-async function traceOpens(page: Page) {
-  await page.addInitScript(() => {
+async function traceOpens(page: Page, failVersionListing = false) {
+  await page.addInitScript(failListing => {
     const trace: string[] = [];
     Reflect.set(window, 'wordFlowDatabaseTrace', trace);
+    if (failListing) {
+      IDBFactory.prototype.databases = async () => {
+        trace.push('databases:failed');
+        throw new DOMException('Injected failure in database enumeration', 'UnknownError');
+      };
+    }
     const open = IDBFactory.prototype.open;
     IDBFactory.prototype.open = function (name, version) {
       const request = version === undefined ? open.call(this, name) : open.call(this, name, version);
       if (name !== 'WordFlow') return request;
       trace.push(`request:${version ?? 'latest'}`);
       request.addEventListener('error', () => trace.push(`error:${request.error?.name}`));
+      request.addEventListener('upgradeneeded', event => trace.push(`upgrade:${event.oldVersion}:${event.newVersion}`));
       request.addEventListener('success', () => {
         const conn = request.result;
         trace.push(`open:${conn.version}`);
@@ -523,7 +534,7 @@ async function traceOpens(page: Page) {
       if (this.name === 'WordFlow') trace.push(`close:${this.version}`);
       return close.call(this);
     };
-  });
+  }, failVersionListing);
 }
 
 function databaseTrace(page: Page) {
@@ -830,4 +841,128 @@ test('正式 2G 构建的退出、迁移、旧文件恢复与旧页面隔离', a
   await reopened.goto(pages.url + '#/settings');
   await expect(software(reopened).getByText(/构建 pwa-new/)).toBeVisible();
   expect(await readLearningData(reopened)).toEqual(restored);
+});
+
+for (const source of [
+  { release: 'deployed-c68e674', artifact: deployedDist, version: 10 },
+  { release: 'deployed-2fc2a99', artifact: deployedBackupDist, version: 20 },
+] as const) {
+  test(`P2-1 数据库枚举持续失败时升级正式原生版本 ${source.version}`, async ({ pages, page, context }) => {
+    test.skip(!source.artifact, `Requires the deployed ${source.release} artifact`);
+    pages.dictionary = buildRealDictFixture();
+    pages.release = source.release;
+    await page.goto(pages.url + '#/settings');
+    await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+    await page.goto(pages.url + '#/');
+    await createBook(page);
+    await page.goto(pages.url + '#/');
+    await rateFirstWord(page);
+    await seedAdditionalBackupRows(page);
+
+    const old = await context.newPage();
+    await old.goto(pages.url + '#/settings');
+    await expect(software(old).getByText('可完整离线使用')).toBeVisible();
+    if (source.version === 20) {
+      await old.evaluate(() => new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open('WordFlow', 20);
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('runtimeState', 'readwrite');
+          tx.objectStore('runtimeState').put({ id: 'generation', value: 7 });
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onabort = () => { db.close(); reject(tx.error); };
+        };
+      }));
+    }
+    const before = await readLearningData(old);
+    expect(before).toMatchObject({ version: source.version, generation: source.version === 20 ? 7 : null });
+    expect(Object.entries(before.stores).filter(([name]) => !name.startsWith('consolidation')))
+      .toHaveLength(11);
+    expect(Object.entries(before.stores).every(([name, rows]) => name.startsWith('consolidation') || rows.length > 0)).toBe(true);
+    const { dictionary } = await readLocalResources(old);
+    expect(dictionary.every(rows => Array.isArray(rows) && rows.length > 0)).toBe(true);
+
+    await page.goto(pages.url + '#/settings');
+    await traceOpens(page, true);
+    pages.release = 'pwa-new';
+    await checkUpdate(page).click();
+    await expect(applyUpdate(page)).toBeEnabled();
+    await confirmUpdate(page);
+    await expect(page.getByRole('alert')).toContainText('关闭其他 WordFlow 页面');
+    const waiting = await databaseTrace(page);
+    expect(waiting).toContain('databases:failed');
+    expect(waiting.filter(event => event.startsWith('request:'))).toEqual([]);
+    expect(await readLearningData(old)).toEqual(before);
+    await old.close();
+
+    await expect(software(page).getByText(/构建 pwa-new/)).toBeVisible();
+    const trace = await databaseTrace(page);
+    expect(trace).toContain(`open:${source.version}`);
+    expect(trace).toContain(`upgrade:${source.version}:30`);
+    expect(trace.indexOf(`close:${source.version}`)).toBeGreaterThan(trace.indexOf(`open:${source.version}`));
+    expect(trace.indexOf(`close:${source.version}`)).toBeLessThan(trace.indexOf('request:30'));
+    expect(await readLearningData(page)).toEqual({ ...before, version: 30, generation: before.generation ?? 0 });
+    expect((await readLocalResources(page)).dictionary).toEqual(dictionary);
+  });
+}
+
+test('P2-1 数据库枚举失败时可初始化空库，并离线重新打开现有 v3', async ({ pages, page, context }) => {
+  pages.dictionary = buildRealDictFixture();
+  await traceOpens(page, true);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const initial = await databaseTrace(page);
+  expect(initial).toContain('databases:failed');
+  expect(initial).toContain('upgrade:0:1');
+  expect(initial).toContain('error:AbortError');
+  expect(initial.indexOf('error:AbortError')).toBeLessThan(initial.indexOf('request:30'));
+  expect(initial).toContain('upgrade:0:30');
+  expect(initial).not.toContain('open:1');
+  const empty = await readLearningData(page);
+  expect(empty).toMatchObject({ version: 30, generation: 0 });
+  expect(Object.values(empty.stores).every(rows => rows.length === 0)).toBe(true);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  const before = await readLearningData(page);
+  const { dictionary } = await readLocalResources(page);
+  await context.setOffline(true);
+  await page.goto(pages.url + '#/settings');
+  await page.reload();
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const reopened = await databaseTrace(page);
+  expect(reopened).toContain('databases:failed');
+  expect(reopened).toContain('request:latest');
+  expect(reopened).toContain('open:30');
+  expect(reopened.some(event => event.startsWith('upgrade:'))).toBe(false);
+  expect(await readLearningData(page)).toEqual(before);
+  expect((await readLocalResources(page)).dictionary).toEqual(dictionary);
+});
+
+test('P2-1 数据库枚举失败且 v2 物理结构无法识别时保留原库', async ({ pages, page }) => {
+  await page.goto(new URL('/outside', pages.url).href);
+  const row = { id: 'unknown-layout', name: 'a record in an unsupported layout' };
+  await page.evaluate(value => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow', 20);
+    open.onupgradeneeded = () => open.result.createObjectStore('wordbooks', { keyPath: 'id' }).add(value);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => { open.result.close(); resolve(); };
+  }), row);
+  await traceOpens(page, true);
+  await page.goto(pages.url + '#/settings');
+  await expect.poll(() => databaseTrace(page)).toContain('close:20');
+  await expect(page.getByRole('alert')).toContainText('暂时无法确认本地数据可安全升级');
+  expect(await databaseTrace(page)).not.toContain('request:30');
+  const preserved = await page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('wordbooks', 'readonly');
+      const get = tx.objectStore('wordbooks').getAll();
+      tx.oncomplete = () => { db.close(); resolve({ version: db.version, names: [...db.objectStoreNames], rows: get.result }); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  }));
+  expect(preserved).toEqual({ version: 20, names: ['wordbooks'], rows: [row] });
 });

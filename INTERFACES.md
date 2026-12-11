@@ -31,6 +31,7 @@
 - 核心层使用 `runDataWrite(database, generation, tables, work)` 建立写事务，将元数据表与业务表锁在同一事务内，并在任何业务写入前核对代次。旧代次返回 `DataGenerationError` 的 `generation-changed`，不得用新代次重试旧意图。今日巩固、拼写和统计沿用此契约。
 - Dexie v2 在同一升级事务内迁移 11 张用户表、初始化代次和封闭旧存储。数据库对象的逻辑表属性指向 `user2_*`。旧名称的空表保留索引并改用保留主键路径，旧构建重开数据库时使用原主键写入会失败。元数据 `runtimeState` 从各版本备份中排除。恢复成功时推进代次，写入失败时用户表及代次同时回滚。
 - Dexie v3 的逻辑表指向 `user3_*`。升级原样复制 v2 的 11 张用户表和代次至当前存储，增加两个巩固表，同一事务封闭 `user2_*` 与旧 `runtimeState` 的业务键。词典表与既有 v1 隔离数据留在原处。当前 `runtimeState` 逻辑表指向 `runtimeState3`，仍从备份排除。Service Worker 沿用原锁和客户端绑定，持久封闭记录包含数据库版本。
+- 旧库升级或数据库枚举失败时，页面先取得 Worker 切换许可，再通过不指定目标版本的连接核实原生版本、表、主键与索引。探测空库时会在创建事务中回滚，并在确认回滚后初始化。无法识别结构时暂停；探测不会写入用户数据。
 - `initializeData` 在挂载业务界面前检查原生 IndexedDB 版本，实际 v1 须取得活动 Service Worker 的 `WORDFLOW_DATA_CUTOVER` 许可后才能发起升级。Worker 以 Web Lock 串行化旧版导航准入与切换许可，持久记录封闭状态及尚未解决的旧版导航。仍有旧构建或不能证明兼容的本站客户端时延后迁移。普通兼容更新沿用 `WORDFLOW_ACTIVATE_UPDATE`，不等待其他兼容构建关闭。`WordFlowSchemaCutover` 是 Worker 的内部元数据，不属于用户备份。
 
 ## 查词与个人内容

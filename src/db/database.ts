@@ -50,6 +50,82 @@ export const userTableNames = Object.keys(currentUserSchema) as UserTableName[];
 export const userStore = (name: UserTableName) => `user3_${name}`;
 export const runtimeStoreName = 'runtimeState3';
 const initialRuntimeState = { id: 'generation' as const, value: 0 };
+const dictionarySchema = { dictionary: '[version+id], [version+normalizedWord]', dictionaryImports: 'id' };
+const v2StorageSchema = { ...Object.fromEntries(v2UserTables.map(name => [v2Store(name), userSchema[name]])), runtimeState: 'id' };
+const v3StorageSchema = {
+  ...Object.fromEntries(userTableNames.map(name => [userStore(name), currentUserSchema[name]])),
+  [runtimeStoreName]: 'id',
+};
+
+function retiredSchema(schema: Record<string, string>) {
+  return Object.fromEntries(Object.entries(schema).map(([name, spec]) => [name, spec.replace(/^[^,]+/u, retiredKey)]));
+}
+
+const retiredV1Schema = retiredSchema(userSchema);
+
+function installedSchema(version: number): Record<string, string> {
+  switch (version) {
+    case 10: return { ...dictionarySchema, ...userSchema };
+    case 20: return { ...dictionarySchema, ...retiredV1Schema, ...v2StorageSchema };
+    case 30: return { ...dictionarySchema, ...retiredV1Schema, ...retiredSchema(v2StorageSchema), ...v3StorageSchema };
+    default: throw new Error(`Unrecognized WordFlow database version ${version}`);
+  }
+}
+
+function matchesKeyPath(actual: string | string[] | null, expected: string) {
+  return Array.isArray(actual) ? `[${actual.join('+')}]` === expected : actual === expected;
+}
+
+function identifyInstalledWorkspace(connection: IDBDatabase) {
+  const schema = installedSchema(connection.version);
+  const names = Object.keys(schema);
+  if (names.length !== connection.objectStoreNames.length || names.some(name => !connection.objectStoreNames.contains(name))) {
+    throw new Error('Unrecognized WordFlow database stores');
+  }
+  const metadata = connection.transaction(names, 'readonly');
+  for (const [name, spec] of Object.entries(schema)) {
+    const [key, ...indexes] = spec.split(',').map(part => part.trim());
+    const store = metadata.objectStore(name);
+    if (store.autoIncrement || !matchesKeyPath(store.keyPath, key) || store.indexNames.length !== indexes.length ||
+        indexes.some(index => !store.indexNames.contains(index))) throw new Error(`Unrecognized WordFlow store ${name}`);
+    for (const index of indexes) {
+      const native = store.index(index);
+      if (native.unique || native.multiEntry || !matchesKeyPath(native.keyPath, index)) {
+        throw new Error(`Unrecognized WordFlow index ${name}.${index}`);
+      }
+    }
+  }
+  return connection.version;
+}
+
+/** Inspect the installed stores after the Worker has granted safe cutover. */
+export function probeInstalledWorkspace(name = databaseName, factory: IDBFactory = indexedDB): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    // An unversioned open inspects an existing database without requesting an upgrade.
+    const request = factory.open(name);
+    let abortedCreation = false;
+    request.onupgradeneeded = event => {
+      // A missing database would be created at native version 1. Abort it and
+      // report absence only once IndexedDB confirms the rollback.
+      abortedCreation = event.oldVersion === 0;
+      request.transaction!.abort();
+    };
+    request.onerror = () => {
+      if (abortedCreation && request.error?.name === 'AbortError') resolve(null);
+      else reject(request.error);
+    };
+    request.onsuccess = () => {
+      const connection = request.result;
+      try {
+        resolve(identifyInstalledWorkspace(connection));
+      } catch (error) {
+        reject(error);
+      } finally {
+        connection.close();
+      }
+    };
+  });
+}
 
 export class DatabaseMigrationPending extends Error {}
 
@@ -94,23 +170,14 @@ export class WordFlowDatabase extends Dexie {
     // Dexie diffs the installed schema against the equal-version declaration
     // before advancing to v3. The shipped v2 content upgrade already retired
     // these key paths. Keep the original registration for the v1 upgrade path.
-    this.version(2).stores(Object.fromEntries(v2UserTables.map(name => [
-      name, userSchema[name].replace(/^[^,]+/u, retiredKey),
-    ])));
+    this.version(2).stores(retiredV1Schema);
   }
 
   constructor(name = databaseName, canMigrate?: () => boolean) {
     super(name, { autoOpen: !canMigrate });
 
-    this.version(1).stores({
-      dictionary: '[version+id], [version+normalizedWord]',
-      dictionaryImports: 'id',
-      ...userSchema,
-    });
-    this.version(2).stores({
-      ...Object.fromEntries(v2UserTables.map(name => [v2Store(name), userSchema[name]])),
-      runtimeState: 'id',
-    }).upgrade(async tx => {
+    this.version(1).stores({ ...dictionarySchema, ...userSchema });
+    this.version(2).stores(v2StorageSchema).upgrade(async tx => {
       if (canMigrate && !canMigrate()) throw new DatabaseMigrationPending();
       for (const name of v2UserTables) {
         const rows = await tx.table(name).toArray();
@@ -119,10 +186,7 @@ export class WordFlowDatabase extends Dexie {
       retireLegacyStores(tx.idbtrans, v2UserTables);
       await tx.table('runtimeState').add(initialRuntimeState);
     });
-    this.version(3).stores({
-      ...Object.fromEntries(userTableNames.map(name => [userStore(name), currentUserSchema[name]])),
-      [runtimeStoreName]: 'id',
-    }).upgrade(async tx => {
+    this.version(3).stores(v3StorageSchema).upgrade(async tx => {
       if (canMigrate && !canMigrate()) throw new DatabaseMigrationPending();
       const generation = await tx.table('runtimeState').get('generation');
       if (!generation || !Number.isSafeInteger(generation.value) || generation.value < 0) {

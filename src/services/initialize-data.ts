@@ -1,4 +1,4 @@
-import { DatabaseMigrationPending } from '../db/database';
+import { DatabaseMigrationPending, probeInstalledWorkspace } from '../db/database';
 import { openWorkspace } from '../db/instance';
 import { nativeDatabaseVersion, workspaceVersion } from '../db/version';
 import { requestDataCutover, type DataCutoverStatus } from '../pwa/protocol';
@@ -34,13 +34,19 @@ export async function initializeData(onBlocked: () => void): Promise<DataCutover
   } catch {
     // Without a reliable probe, opening with a new version requires a permit.
   }
-  const needsPermit = version === undefined || (version !== null && version < nativeDatabaseVersion);
-  if (needsPermit) {
+  let allowMigration = false;
+  if (version !== null && version !== nativeDatabaseVersion) {
     const cutover = await checkCutover();
     if (cutover !== 'ready') return cutover;
+    try {
+      version = await probeInstalledWorkspace();
+    } catch {
+      return 'unavailable';
+    }
+    allowMigration = true;
   }
   try {
-    await openWorkspace(needsPermit, onBlocked, version);
+    await openWorkspace(allowMigration, onBlocked, version);
     return 'ready';
   } catch (error) {
     // A legacy build can create v1 between the probe and the native open.
