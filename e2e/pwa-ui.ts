@@ -1,5 +1,6 @@
 import { expect, type Page } from '@playwright/test';
 import { userTableNames } from '../src/db/database';
+import type { SpellingTrainingOptions } from '../src/types/spelling';
 import type { ConsolidationHarness } from './consolidation-harness';
 
 declare global {
@@ -48,6 +49,18 @@ export async function beginConsolidation(page: Page, script: string) {
     if (view?.state !== 'ready') throw new Error('Expected a consolidation presentation');
     return view;
   });
+}
+
+export async function beginSpelling(page: Page, options: SpellingTrainingOptions) {
+  return page.evaluate(async options => {
+    const service = window.wordFlowSpellingTest;
+    const { wordbookId, plan, generation } = await service.getSpellingCandidates(options);
+    if (!wordbookId) throw new Error('Expected a current book');
+    const request = { ...options, wordbookId, studyDate: plan.studyDate, requestId: service.createSpellingRequestId() };
+    const view = await service.startSpellingSession(request, generation);
+    if (view?.state !== 'ready') throw new Error('Expected a spelling presentation');
+    return { view, request };
+  }, options);
 }
 
 export async function readLearningData(page: Page, legacy = false) {

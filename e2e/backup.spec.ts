@@ -5,8 +5,8 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import type { BackupTables } from '../src/types/backup';
 import { canonicalBackupJson } from '../src/services/backup-format';
 import { buildRealDictFixture } from './dict-fixture';
-import { deployedBackupDist, deployedDist, legacyDist, test } from './pwa-server';
-import { applyUpdate, beginConsolidation, checkUpdate, confirmUpdate, createBook, importTestWords, lockStore, rateFirstWord,
+import { deployedBackupDist, deployedConsolidationDist, deployedDist, legacyDist, test } from './pwa-server';
+import { applyUpdate, beginConsolidation, beginSpelling, checkUpdate, confirmUpdate, createBook, importTestWords, lockStore, rateFirstWord,
   readLearningData, releaseStore, software } from './pwa-ui';
 
 const panel = (page: Page) => page.getByRole('region', { name: '数据备份与恢复' });
@@ -148,7 +148,7 @@ test('真实 IndexedDB：文件导出、全新设备预览及 13 张表逐项恢
     await loadFile(receiver, file.subarray(0, file.length - 7));
     await expect(panel(receiver).getByRole('alert')).toContainText(/截断|损坏|不完整/);
     await loadFile(receiver, file);
-    await expect(panel(receiver).getByText('格式 v3 · 数据库 v3')).toBeVisible();
+    await expect(panel(receiver).getByText('格式 v4 · 数据库 v3')).toBeVisible();
     await expect(panel(receiver).getByText('1 条背诵 · 1 条拼写 · 1 条今日巩固')).toBeVisible();
     const protection = await prepareProtection(receiver);
     expect(JSON.parse(protection.toString()).tables).toEqual(empty.stores);
@@ -226,6 +226,117 @@ test('真实 IndexedDB：确认过期后以新保护备份重试，恢复期间�
   expect(await readLearningData(page)).toEqual({ ...before, generation: 1 });
   await page.goto(studyUrl);
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
+});
+
+test('真实 IndexedDB：v4 文件全量恢复拼写断点和提示并隔离旧代次', async ({ pages, page, spellingHarness }) => {
+  pages.dictionary = buildRealDictFixture();
+  await disableFileShare(page);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  await page.goto(pages.url + '#/settings');
+  await page.addScriptTag({ content: spellingHarness });
+
+  const { view } = await beginSpelling(page, { prompt: 'translation', selection: 'manual',
+    wordIds: ['word:v1:abandon', 'word:v1:ability'] });
+  const id = view.session.id;
+  expect(view.current.prompt).toMatchObject({ kind: 'translation' });
+  await page.evaluate(({ view, id }) => window.wordFlowSpellingTest.submitSpellingAnswer({
+    sessionId: id, operationId: view.current.operationId, answer: 'abandon', activeDurationMs: 213,
+  }, view.generation), { view, id });
+  const pending = await page.evaluate(id => window.wordFlowSpellingTest.getSpellingSession(id), id);
+  if (pending.state !== 'ready') throw new Error('Expected second spelling prompt');
+  const input = { sessionId: id, operationId: pending.current.operationId, answer: 'ability' };
+  await page.evaluate(({ input, generation }) => window.wordFlowSpellingTest.getSpellingHint(input, 'length', generation),
+    { input, generation: pending.generation });
+
+  const before = await readLearningData(page);
+  const file = await exportFile(page);
+  expect(JSON.parse(file.toString())).toMatchObject({ formatVersion: 4, databaseVersion: 3, tables: before.stores });
+  const { integrity, ...payload } = JSON.parse(file.toString()) as {
+    integrity: { algorithm: string; sha256: string }; tables: BackupTables; counts: Record<keyof BackupTables, number>;
+  };
+  payload.tables.learningSessions = payload.tables.learningSessions.filter(session => session.id !== id);
+  payload.counts.learningSessions = payload.tables.learningSessions.length;
+  const sha256 = createHash('sha256').update(canonicalBackupJson(payload)).digest('hex');
+  await loadFile(page, Buffer.from(JSON.stringify({ ...payload, integrity: { ...integrity, sha256 } })));
+  await expect(panel(page).getByRole('alert')).toContainText('拼写答案、评分或操作标识与断点不符');
+  await expect(panel(page).getByRole('button', { name: '生成恢复前保护备份' })).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(before);
+
+  await loadFile(page, file);
+  await expect(panel(page).getByText('格式 v4 · 数据库 v3')).toBeVisible();
+  await prepareProtection(page);
+  await acknowledgeProtection(page);
+  await finalConfirm(page).click();
+  await expect(page.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible();
+  expect(await readLearningData(page)).toEqual({ ...before, generation: 1 });
+  const stale = await page.evaluate(async ({ input, generation }) => {
+    try {
+      await window.wordFlowSpellingTest.submitSpellingAnswer(input, generation);
+      return 'unexpected-success';
+    } catch (error) {
+      return (error as { code: string }).code;
+    }
+  }, { input, generation: pending.generation });
+  expect(stale).toBe('generation-changed');
+  const resumed = await page.evaluate(id => window.wordFlowSpellingTest.resumeSpellingSession(id, 1), id);
+  expect(resumed).toMatchObject({ state: 'ready', session: { position: 1 }, current: { hintsUsed: ['length'] } });
+  const scored = await page.evaluate(input => window.wordFlowSpellingTest.submitSpellingAnswer(input, 1), input);
+  expect(scored.review.rating).toBe('Hard');
+  expect((await readLearningData(page)).stores.spellingCards).toMatchObject([
+    { wordId: 'word:v1:abandon', fsrs: { reps: 1 }, consecutiveFirstTryWithoutHints: 1 },
+    { wordId: 'word:v1:ability', fsrs: { reps: 1 }, consecutiveFirstTryWithoutHints: 0 },
+  ]);
+});
+
+test('正式 2H 旧页面拒绝覆盖或导出已有 3A 拼写记录的同一数据库', async ({ pages, page, context, spellingHarness }) => {
+  test.skip(!deployedConsolidationDist, 'Requires the deployed d790364 dist via WORDFLOW_D790364_DIST');
+  pages.dictionary = buildRealDictFixture();
+  pages.release = 'deployed-d790364';
+  await disableFileShare(page);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText(/构建 d790364/)).toBeVisible();
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  await page.goto(pages.url + '#/settings');
+  const oldFile = await exportFile(page);
+  expect(JSON.parse(oldFile.toString())).toMatchObject({ formatVersion: 3, databaseVersion: 3 });
+  await loadFile(page, oldFile);
+  await prepareProtection(page);
+  await acknowledgeProtection(page);
+
+  const newer = await context.newPage();
+  await newer.goto(pages.url + '#/settings');
+  await expect(software(newer).getByText(/构建 d790364/)).toBeVisible();
+  pages.release = 'pwa-new';
+  await checkUpdate(newer).click();
+  await expect(applyUpdate(newer)).toBeEnabled();
+  await confirmUpdate(newer);
+  await expect(software(newer).getByText(/构建 pwa-new/)).toBeVisible();
+  await loadFile(newer, oldFile);
+  await expect(panel(newer).getByText('格式 v3 · 数据库 v3')).toBeVisible();
+  await newer.addScriptTag({ content: spellingHarness });
+  const { view } = await beginSpelling(newer, { selection: 'manual', prompt: 'dictation',
+    wordIds: ['word:v1:abandon', 'word:v1:ability'] });
+  await newer.evaluate(view => window.wordFlowSpellingTest.submitSpellingAnswer({
+    sessionId: view.session.id, operationId: view.current.operationId, answer: 'abandon',
+  }, view.generation), view);
+  const before = await readLearningData(newer);
+  expect(before.version).toBe(30);
+  expect(before.stores.spellingReviews).toHaveLength(1);
+
+  await page.bringToFront();
+  await expect(software(page).getByText(/构建 d790364/)).toBeVisible();
+  await finalConfirm(page).click();
+  await expect(panel(page).getByRole('alert')).toContainText('spellingReviews');
+  expect(await readLearningData(page)).toEqual(before);
+  await panel(page).getByRole('button', { name: '完整备份', exact: true }).click();
+  await expect(panel(page).getByRole('alert')).toContainText('spellingReviews');
+  await expect(panel(page).getByRole('button', { name: '保存备份文件' })).toHaveCount(0);
+  expect(await readLearningData(newer)).toEqual(before);
 });
 
 test('真实 IndexedDB：最后一张表的约束失败回滚所有清空和写入', async ({ pages, page, consolidationHarness }) => {

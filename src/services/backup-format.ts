@@ -2,10 +2,13 @@ import { DEFAULT_MAXIMUM_INTERVAL, S_MAX, S_MIN, defaultLearningSteps, defaultRe
 import { databaseVersion } from '../db/version';
 import { consolidationOperationId } from '../lib/consolidation-policy';
 import { maxRecallPresentationMs, validRetention } from '../lib/recall-policy';
+import { isSpellingSessionId, matchesSpellingSubmission, spellingMasteryStreak } from '../lib/spelling';
+import { isStudyDate as studyDate } from '../lib/study-day';
 import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
 import type { BackupPreview, BackupTables } from '../types/backup';
-import type { CustomWord, FsrsCardState, LearningSession, RecallCard, WordId } from '../types';
+import type { CustomWord, FsrsCardState, LearningSession, RecallCard, SpellingCard, WordId } from '../types';
 import type { ConsolidationRating } from '../types/consolidation';
+import { spellingHintKinds, spellingPrompts, spellingSelections } from '../types/spelling';
 
 const v2TableNames = [
   'customWords', 'wordNotes', 'wordbooks', 'wordbookMembers', 'recallCards', 'recallReviews',
@@ -15,7 +18,8 @@ export const backupTableNames = [...v2TableNames, 'consolidationSessions', 'cons
 
 type BackupVersion = Pick<BackupPreview, 'formatVersion' | 'databaseVersion'>;
 const v2BackupVersion = { formatVersion: 2, databaseVersion: 2 };
-export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 3, databaseVersion });
+const v3BackupVersion = { formatVersion: 3, databaseVersion: 3 };
+export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 4, databaseVersion });
 const format = 'wordflow-backup';
 const algorithm = 'SHA-256';
 
@@ -48,12 +52,6 @@ function record(fields: Record<string, Check>, optional: Record<string, Check> =
   return value => isObject(value) &&
     required.every(([key, check]) => Object.hasOwn(value, key) && check(value[key])) &&
     Object.keys(value).every(key => allowed.has(key) && (!Object.hasOwn(optional, key) || optional[key](value[key])));
-}
-
-function studyDate(value: unknown) {
-  if (!isString(value) || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
-  const day = new Date(`${value}T00:00:00Z`);
-  return Number.isFinite(+day) && day.toISOString().startsWith(value);
 }
 
 function wordId(value: unknown): value is WordId {
@@ -100,6 +98,22 @@ function recallCard(value: unknown) {
       (row.fsrs.reps !== 1 || row.firstLearnedAt === row.fsrs.lastReviewAt);
 }
 
+const spellingCardFields = record({ wordId, fsrs, status: oneOf('unpracticed', 'incorrect', 'correct', 'mastered'),
+  consecutiveFirstTryWithoutHints: whole });
+function spellingCard(value: unknown) {
+  if (!spellingCardFields(value)) return false;
+  const { status, fsrs: memory, consecutiveFirstTryWithoutHints: streak } = value as SpellingCard;
+  // The card supplies its own cumulative rating count; historical review rows may be incomplete.
+  if (memory.state === 'new') return status === 'unpracticed' && streak === 0;
+  if (streak > memory.reps) return false;
+  switch (status) {
+    case 'unpracticed': return false;
+    case 'incorrect': return streak === 0;
+    case 'correct': return streak < spellingMasteryStreak;
+    case 'mastered': return streak >= spellingMasteryStreak;
+  }
+}
+
 const reviewFields = { id: isNonblank, wordId, sessionId: isNonblank, studyDate, reviewedAt: timestamp };
 const sessionFields = {
   id: isNonblank, studyDate, wordbookId: isNonblank, scope: oneOf('wordbook', 'allWordbooks'),
@@ -107,10 +121,14 @@ const sessionFields = {
   status: oneOf('active', 'completed'), completedAt: nullable(timestamp),
 };
 const recallSession = record({ ...sessionFields, mode: oneOf('recall'), queue: arrayOf(record({ wordId, task })) });
+const hintsUsed: Check = value => Array.isArray(value) && new Set(value).size === value.length &&
+  value.every(oneOf(...spellingHintKinds));
+const spellingRequest = record({ prompt: oneOf(...spellingPrompts), selection: oneOf(...spellingSelections),
+  limit: nullable(value => whole(value) && value !== 0), wordIds: arrayOf(wordId) });
 const spellingSession = record({
   ...sessionFields, mode: oneOf('spelling'), queue: arrayOf(wordId),
   spellingMode: oneOf('translation', 'dictation', 'randomLearned', 'unpracticed', 'incorrect', 'manual'),
-});
+}, { spelling: record({ request: nullable(spellingRequest), hintsUsed }) });
 function session(value: unknown) {
   if (!recallSession(value) && !spellingSession(value)) return false;
   const row = value as LearningSession;
@@ -129,9 +147,11 @@ const rowChecks = {
   wordbookMembers: record({ wordbookId: isNonblank, wordId, position: whole }),
   recallCards: recallCard,
   recallReviews: record({ ...reviewFields, task, rating: oneOf('Again', 'Hard', 'Good', 'Easy') }),
-  spellingCards: record({ wordId, fsrs, status: oneOf('unpracticed', 'incorrect', 'correct', 'mastered'),
-    consecutiveFirstTryWithoutHints: whole }),
-  spellingReviews: record({ ...reviewFields, rating: oneOf('Again', 'Hard', 'Good') }),
+  spellingCards: spellingCard,
+  spellingReviews: record({ ...reviewFields, rating: oneOf('Again', 'Hard', 'Good') }, {
+    submission: record({ position: whole, answer: isString, hintsUsed, source: oneOf('daily', 'selected'),
+      activeDurationMs: value => whole(value) && Number(value) <= maxRecallPresentationMs }),
+  }),
   dailyPlans: record({ studyDate, ...targets }),
   learningSessions: session,
   settings: record({ id: oneOf('app') }, {
@@ -163,6 +183,49 @@ const primaryKeys = {
 
 function invalidData(message: string): never {
   throw new BackupError('invalid-data', message);
+}
+
+function isOrderedSubsequence(queue: readonly WordId[], requested: readonly WordId[]) {
+  let index = 0;
+  for (const wordId of requested) {
+    if (wordId === queue[index]) index++;
+  }
+  return index === queue.length;
+}
+
+function validateSpelling(tables: BackupTables) {
+  const sessions = new Map(tables.learningSessions.flatMap(row => row.mode === 'spelling' ? [[row.id, row] as const] : []));
+  const totals = new Map<string, { legacy: number; submitted: number; duration: number }>();
+  for (const row of tables.spellingReviews) {
+    const session = sessions.get(row.sessionId);
+    const detail = row.submission;
+    if (detail && !matchesSpellingSubmission(row, session)) {
+      invalidData('拼写答案、评分或操作标识与断点不符。');
+    }
+    if (!session?.spelling) continue;
+    const total = totals.get(session.id) ?? { legacy: 0, submitted: 0, duration: 0 };
+    if (detail) {
+      total.submitted++;
+      total.duration += detail.activeDurationMs;
+    } else total.legacy++;
+    totals.set(session.id, total);
+  }
+  for (const session of sessions.values()) {
+    if (!session.spelling) continue;
+    const { request, hintsUsed: used } = session.spelling;
+    const { legacy, submitted, duration } = totals.get(session.id) ?? { legacy: 0, submitted: 0, duration: 0 };
+    if ((session.status === 'completed' && used.length) || submitted > session.position || duration > session.activeDurationMs) {
+      invalidData('拼写断点、提示或累计时长无效。');
+    }
+    if (!request) continue;
+    if (legacy || duration !== session.activeDurationMs || request.prompt !== session.spellingMode || !isSpellingSessionId(session.id) ||
+        session.scope !== 'wordbook' || !session.queue.length || new Set(session.queue).size !== session.queue.length ||
+        (request.limit !== null && request.limit < session.queue.length) ||
+        new Set(request.wordIds).size !== request.wordIds.length ||
+        (request.selection === 'manual' ? !isOrderedSubsequence(session.queue, request.wordIds) : request.wordIds.length !== 0)) {
+      invalidData('拼写请求、快照或累计时长无效。');
+    }
+  }
 }
 
 function validateConsolidation(tables: BackupTables) {
@@ -254,6 +317,7 @@ export function validateBackupTables(value: unknown): asserts value is BackupTab
       tables.spellingReviews.some(row => sessionModes.get(row.sessionId) === 'recall')) {
     invalidData('评分记录与现存学习会话的模式不符。');
   }
+  validateSpelling(tables);
   validateConsolidation(tables);
 }
 
@@ -319,11 +383,22 @@ const backupMigrations: readonly BackupMigration[] = [{
   migrate: tables => tables,
 }, {
   from: v2BackupVersion,
-  to: currentBackupVersion,
+  to: v3BackupVersion,
   migrate: tables => {
     if (!isObject(tables) || Object.keys(tables).length !== v2TableNames.length ||
         !v2TableNames.every(name => Object.hasOwn(tables, name))) invalidData('旧备份的数据表清单不完整或包含未知表。');
     return { ...tables, consolidationSessions: [], consolidationRatings: [] };
+  },
+}, {
+  from: v3BackupVersion,
+  to: currentBackupVersion,
+  migrate: tables => {
+    const hasField = (rows: unknown, field: string) =>
+      Array.isArray(rows) && rows.some(row => isObject(row) && Object.hasOwn(row, field));
+    if (isObject(tables) && (hasField(tables.learningSessions, 'spelling') || hasField(tables.spellingReviews, 'submission'))) {
+      invalidData('旧版备份含有新版拼写字段。');
+    }
+    return tables;
   },
 }];
 

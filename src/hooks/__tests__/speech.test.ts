@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { playWordPronunciation } from '../../services/pronunciation';
 import { resetSpeechStore, useSpeech } from '../speech';
 
 class FakeUtterance {
@@ -73,6 +74,17 @@ describe('useSpeech 本地语音发音', () => {
 
   beforeEach(() => {
     resetSpeechStore();
+  });
+
+  it('听写由同一本地语音服务朗读，并可传入其他音源', () => {
+    const local = makeVoice({ lang: 'en-US', voiceURI: 'local-us' });
+    const fake = installFakeSpeech([makeVoice({ lang: 'en-US', localService: false }), local]);
+    const request = { wordId: 'word:v1:Apple', accent: 'en-US' } as const;
+    expect(playWordPronunciation(request)).toEqual({ ok: true });
+    expect(fake.speak).toHaveBeenCalledWith(expect.objectContaining({ text: 'Apple', voice: local, lang: 'en-US', rate: 0.9 }));
+    const other = vi.fn(() => ({ ok: true as const }));
+    expect(playWordPronunciation(request, other)).toEqual({ ok: true });
+    expect(other).toHaveBeenCalledWith('Apple', 'en-US');
   });
 
   afterEach(() => {
