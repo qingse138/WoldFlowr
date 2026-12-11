@@ -1,17 +1,21 @@
 import { DEFAULT_MAXIMUM_INTERVAL, S_MAX, S_MIN, defaultLearningSteps, defaultRelearningSteps } from 'ts-fsrs';
 import { databaseVersion } from '../db/version';
-import { validRetention } from '../lib/recall-policy';
+import { consolidationOperationId } from '../lib/consolidation-policy';
+import { maxRecallPresentationMs, validRetention } from '../lib/recall-policy';
 import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
 import type { BackupPreview, BackupTables } from '../types/backup';
 import type { CustomWord, FsrsCardState, LearningSession, RecallCard, WordId } from '../types';
+import type { ConsolidationRating } from '../types/consolidation';
 
-export const backupTableNames = [
+const v2TableNames = [
   'customWords', 'wordNotes', 'wordbooks', 'wordbookMembers', 'recallCards', 'recallReviews',
   'spellingCards', 'spellingReviews', 'dailyPlans', 'learningSessions', 'settings',
 ] as const satisfies readonly (keyof BackupTables)[];
+export const backupTableNames = [...v2TableNames, 'consolidationSessions', 'consolidationRatings'] as const;
 
 type BackupVersion = Pick<BackupPreview, 'formatVersion' | 'databaseVersion'>;
-export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 2, databaseVersion });
+const v2BackupVersion = { formatVersion: 2, databaseVersion: 2 };
+export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 3, databaseVersion });
 const format = 'wordflow-backup';
 const algorithm = 'SHA-256';
 
@@ -137,16 +141,81 @@ const rowChecks = {
     pronunciation: oneOf('en-GB', 'en-US'), theme: oneOf('light', 'dark', 'system'),
     backupReminderDays: value => whole(value) && value !== 0, lastBackupAt: nullable(timestamp),
   }),
+  consolidationSessions: record({ id: isNonblank, wordbookId: isNonblank, studyDate,
+    selection: oneOf('new', 'review', 'all'), order: oneOf('wordbook', 'random'),
+    snapshot: arrayOf(record({ wordId, firstLearnedAt: timestamp, tasks: arrayOf(oneOf('new', 'review')) })),
+    pending: arrayOf(wordId), repeating: arrayOf(wordId), position: whole,
+    lastWordId: nullable(wordId), continuedWordId: nullable(wordId),
+    startedAt: timestamp, updatedAt: timestamp, completedAt: nullable(timestamp), activeDurationMs: whole,
+  }),
+  consolidationRatings: record({ id: isNonblank, wordId, sessionId: isNonblank, position: whole,
+    studyDate, ratedAt: timestamp, rating: oneOf('Again', 'Hard', 'Good', 'Easy'),
+    activeDurationMs: value => whole(value) && Number(value) <= maxRecallPresentationMs,
+  }),
 } satisfies Record<keyof BackupTables, Check>;
 
 const primaryKeys = {
   customWords: ['id'], wordNotes: ['wordId'], wordbooks: ['id'], wordbookMembers: ['wordbookId', 'wordId'],
   recallCards: ['wordId'], recallReviews: ['id'], spellingCards: ['wordId'], spellingReviews: ['id'],
   dailyPlans: ['studyDate'], learningSessions: ['id'], settings: ['id'],
+  consolidationSessions: ['id'], consolidationRatings: ['id'],
 } satisfies Record<keyof BackupTables, string[]>;
 
 function invalidData(message: string): never {
   throw new BackupError('invalid-data', message);
+}
+
+function validateConsolidation(tables: BackupTables) {
+  const histories = new Map(tables.consolidationSessions.map(row => [row.id, new Map<number, ConsolidationRating>()]));
+  for (const row of tables.consolidationRatings) {
+    const history = histories.get(row.sessionId);
+    if (!history || history.has(row.position) || row.id !== consolidationOperationId(row.sessionId, row.position, row.wordId)) {
+      invalidData('今日巩固评分的操作标识、会话或位置无效。');
+    }
+    history.set(row.position, row);
+  }
+  for (const session of tables.consolidationSessions) {
+    const snapshot = new Set(session.snapshot.map(item => item.wordId));
+    const pending = new Set(session.pending);
+    const repeating = new Set(session.repeating);
+    if (!snapshot.size || snapshot.size !== session.snapshot.length || pending.size !== session.pending.length ||
+        repeating.size !== session.repeating.length || session.pending.some(id => !snapshot.has(id)) ||
+        session.repeating.some(id => !pending.has(id)) || session.snapshot.some(({ tasks }) =>
+          !tasks.length || new Set(tasks).size !== tasks.length || (session.selection !== 'all' && !tasks.includes(session.selection))) ||
+        (session.completedAt === null ? !pending.size : pending.size || session.completedAt !== session.updatedAt) ||
+        (session.continuedWordId !== null &&
+          (session.continuedWordId !== session.pending[0] || session.continuedWordId !== session.lastWordId))) {
+      invalidData('今日巩固快照、队列或断点无效。');
+    }
+    if (session.position === 0) {
+      let next = 0;
+      for (const wordId of snapshot) {
+        if (!pending.has(wordId)) continue;
+        if (session.pending[next] !== wordId) invalidData('未评分的今日巩固队列与快照顺序不符。');
+        next++;
+      }
+    }
+    const history = histories.get(session.id)!;
+    if (history.size !== session.position || session.lastWordId !== (history.get(session.position - 1)?.wordId ?? null)) {
+      invalidData('今日巩固断点与评分数量不符。');
+    }
+    let duration = 0;
+    const unfinished = new Set<WordId>();
+    const finished = new Set<WordId>();
+    for (let position = 0; position < session.position; position++) {
+      const row = history.get(position);
+      if (!row || !snapshot.has(row.wordId) || finished.has(row.wordId)) invalidData('今日巩固评分顺序无效。');
+      duration += row.activeDurationMs;
+      if (row.rating === 'Again' || (row.rating === 'Hard' && unfinished.has(row.wordId))) {
+        unfinished.add(row.wordId);
+      } else {
+        unfinished.delete(row.wordId);
+        finished.add(row.wordId);
+      }
+    }
+    if (duration !== session.activeDurationMs || session.pending.some(id => finished.has(id) ||
+        repeating.has(id) !== unfinished.has(id))) invalidData('今日巩固累计用时或重复队列与流水不符。');
+  }
 }
 
 export function validateBackupTables(value: unknown): asserts value is BackupTables {
@@ -185,6 +254,7 @@ export function validateBackupTables(value: unknown): asserts value is BackupTab
       tables.spellingReviews.some(row => sessionModes.get(row.sessionId) === 'recall')) {
     invalidData('评分记录与现存学习会话的模式不符。');
   }
+  validateConsolidation(tables);
 }
 
 /** Object keys are sorted recursively. Array order is significant. */
@@ -244,9 +314,17 @@ export interface BackupMigration {
 
 const backupMigrations: readonly BackupMigration[] = [{
   from: { formatVersion: 1, databaseVersion: 1 },
-  to: currentBackupVersion,
+  to: v2BackupVersion,
   // v1 has only omitted or string-valued optional text.
   migrate: tables => tables,
+}, {
+  from: v2BackupVersion,
+  to: currentBackupVersion,
+  migrate: tables => {
+    if (!isObject(tables) || Object.keys(tables).length !== v2TableNames.length ||
+        !v2TableNames.every(name => Object.hasOwn(tables, name))) invalidData('旧备份的数据表清单不完整或包含未知表。');
+    return { ...tables, consolidationSessions: [], consolidationRatings: [] };
+  },
 }];
 
 export function backupMigrationPath(source: BackupVersion, target: BackupVersion,
@@ -316,12 +394,12 @@ export async function decodeBackup(text: string, migrations: readonly BackupMigr
   }
   if (integrity.sha256 !== digest) throw new BackupError('integrity-mismatch', '备份完整性校验失败，文件内容可能已损坏。');
 
-  const sourceTables = decodeCustomWords(payload.tables, formatVersion === 2);
+  const sourceTables = decodeCustomWords(payload.tables, formatVersion >= 2);
   const tables = path.reduce((data, migration) => migration.migrate(data), sourceTables);
   validateBackupTables(tables);
   return {
     preview: { formatVersion, databaseVersion, appVersion: payload.appVersion as string,
-      exportedAt: payload.exportedAt as number, counts: countRows(tables) },
+      exportedAt: payload.exportedAt as number, includesConsolidation: formatVersion >= 3, counts: countRows(tables) },
     tables,
   };
 }

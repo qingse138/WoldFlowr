@@ -161,12 +161,12 @@ async function previousShells() {
   return legacy && await caches.has(legacy.name) ? [...published, legacy] : published;
 }
 
-async function mayLaunchLegacy() {
+async function mayLaunchLegacy(version = 1) {
   try {
     // The native version also protects an existing workspace if only the
     // separate gate database was cleared.
-    return Boolean(self.navigator.locks) && !(await readCutover()).sealed &&
-      ((await workspaceVersion()) ?? 0) < nativeDatabaseVersion;
+    return Boolean(self.navigator.locks) && (await readCutover()).sealedVersion <= version &&
+      ((await workspaceVersion()) ?? 0) <= version * 10;
   } catch {
     return false;
   }
@@ -176,13 +176,10 @@ async function selectShell(shell: Shell, allowFallback: boolean) {
   const index = await verifyShell(shell);
   if (index) return { shell, index };
   if (allowFallback) {
-    let permitLegacy: boolean | undefined;
     for (const previous of await previousShells()) {
       if (previous.name === shell.name) continue;
-      if (previous.dataVersion !== databaseVersion) {
-        permitLegacy ??= await mayLaunchLegacy();
-        if (!permitLegacy) continue;
-      }
+      const version = previous.dataVersion ?? 1;
+      if (version > databaseVersion || (version < databaseVersion && !await mayLaunchLegacy(version))) continue;
       const previousIndex = await verifyShell(previous);
       if (previousIndex) return { shell: previous, index: previousIndex };
     }
@@ -217,10 +214,11 @@ async function grantDataCutover(source: Client, build: string): Promise<DataCuto
 
     const previous = await readCutover();
     const pending = previous.legacyNavigations.filter(id => id !== source.id);
-    if (!previous.sealed || pending.length !== previous.legacyNavigations.length) {
+    if (previous.sealedVersion > databaseVersion) return 'unavailable';
+    if (previous.sealedVersion !== databaseVersion || pending.length !== previous.legacyNavigations.length) {
       // Seal the entry points before scanning. Navigation admission uses this
       // same lock, and the seal remains in force after the permit is returned.
-      await writeCutover({ sealed: true, legacyNavigations: pending });
+      await writeCutover({ sealedVersion: databaseVersion, legacyNavigations: pending });
     }
     const live = await self.clients.matchAll({ includeUncontrolled: true, type: 'all' });
     for (const client of live) {
@@ -236,7 +234,7 @@ async function grantDataCutover(source: Client, build: string): Promise<DataCuto
       const remaining = oldIds.filter((_, index) => active[index]);
       if (pending.length) {
         const legacyNavigations = pending.filter(id => remaining.includes(id));
-        if (legacyNavigations.length !== pending.length) await writeCutover({ sealed: true, legacyNavigations });
+        if (legacyNavigations.length !== pending.length) await writeCutover({ sealedVersion: databaseVersion, legacyNavigations });
       }
       if (remaining.length) return 'waiting';
     }
@@ -274,7 +272,7 @@ async function collectRetiredShells(current: Shell) {
     await catalog.delete(key);
   }
   // During a schema cutover, a predecessor navigation can still be reserved
-  // without appearing in matchAll. Keep its binding until v2 is committed.
+  // without appearing in matchAll. Keep its binding until migration commits.
   if (bindings && ((await workspaceVersion()) ?? 0) >= nativeDatabaseVersion) {
     await Promise.all(oldBindings.map((key) => bindings.delete(key)));
   }
@@ -299,7 +297,7 @@ async function serveNavigation(event: FetchEvent) {
     const target = await candidate;
     let chosen = await selectShell(target, true);
     if (chosen?.shell.dataVersion !== databaseVersion) {
-      if (event.resultingClientId && await mayLaunchLegacy()) {
+      if (event.resultingClientId && await mayLaunchLegacy(chosen?.shell.dataVersion)) {
         const state = await readCutover();
         state.legacyNavigations.push(event.resultingClientId);
         await writeCutover(state);

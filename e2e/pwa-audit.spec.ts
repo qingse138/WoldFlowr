@@ -215,8 +215,8 @@ test('补充回归：恢复背诵会话的隐式断点写回完成前禁用更�
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction('user2_wordbookMembers', 'readwrite');
-      tx.objectStore('user2_wordbookMembers').delete([id, 'word:v1:ability']);
+      const tx = db.transaction('user3_wordbookMembers', 'readwrite');
+      tx.objectStore('user3_wordbookMembers').delete([id, 'word:v1:ability']);
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onabort = () => { db.close(); reject(tx.error); };
     };

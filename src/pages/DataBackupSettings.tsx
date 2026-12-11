@@ -134,9 +134,13 @@ export function DataBackupSettings() {
               <div className={styles.infoItem}><dt className={styles.infoLabel}>单词本</dt>
                 <dd className={styles.backupValue}>{preview.counts.wordbooks} 本</dd></div>
               <div className={styles.infoItem}><dt className={styles.infoLabel}>学习记录</dt>
-                <dd className={styles.backupValue}>{preview.counts.recallReviews} 条背诵 · {preview.counts.spellingReviews} 条拼写</dd></div>
+                <dd className={styles.backupValue}>{preview.counts.recallReviews} 条背诵 · {preview.counts.spellingReviews} 条拼写
+                  {preview.includesConsolidation && ` · ${preview.counts.consolidationRatings} 条今日巩固`}</dd></div>
             </dl>
             <InlineMessage tone="warning">恢复将替换此设备的全部词本、学习记录、断点及其他用户数据。</InlineMessage>
+            {!preview.includesConsolidation && <InlineMessage tone="warning">
+              此版本备份缺少今日巩固会话和评分。全量恢复会清空本机这两项数据，保护备份会保留它们。
+            </InlineMessage>}
           </div>
         )}
         {draft?.kind === 'restore' && !protection && (
