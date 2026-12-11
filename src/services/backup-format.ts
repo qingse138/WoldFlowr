@@ -1,5 +1,4 @@
 import { DEFAULT_MAXIMUM_INTERVAL, S_MAX, S_MIN, defaultLearningSteps, defaultRelearningSteps } from 'ts-fsrs';
-import { databaseVersion } from '../db/version';
 import { validRetention } from '../lib/recall-policy';
 import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
 import type { BackupPreview, BackupTables } from '../types/backup';
@@ -11,7 +10,7 @@ export const backupTableNames = [
 ] as const satisfies readonly (keyof BackupTables)[];
 
 type BackupVersion = Pick<BackupPreview, 'formatVersion' | 'databaseVersion'>;
-export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 2, databaseVersion });
+export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 2, databaseVersion: 2 });
 const format = 'wordflow-backup';
 const algorithm = 'SHA-256';
 

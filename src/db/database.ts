@@ -15,6 +15,7 @@ import type {
   WordId,
   WordNote,
 } from '../types';
+import type { ConsolidationRating, ConsolidationSession } from '../types/consolidation';
 import type { DictionaryImportState } from './dictionary-import';
 import { databaseName, databaseVersion } from './version';
 
@@ -36,16 +37,24 @@ const userSchema = {
   settings: 'id',
 };
 
-export type UserTableName = keyof typeof userSchema;
-export const userTableNames = Object.keys(userSchema) as UserTableName[];
-export const userStore = (name: UserTableName) => `user2_${name}`;
+const consolidationSchema = {
+  consolidationSessions: 'id, [wordbookId+studyDate+updatedAt]',
+  consolidationRatings: 'id, [sessionId+position], studyDate',
+};
+const v2UserTables = Object.keys(userSchema) as Array<keyof typeof userSchema>;
+const v2Store = (name: keyof typeof userSchema) => `user2_${name}`;
+const currentUserSchema = { ...userSchema, ...consolidationSchema };
+export type UserTableName = keyof typeof currentUserSchema;
+export const userTableNames = Object.keys(currentUserSchema) as UserTableName[];
+export const userStore = (name: UserTableName) => `user3_${name}`;
+export const runtimeStoreName = 'runtimeState3';
 const initialRuntimeState = { id: 'generation' as const, value: 0 };
 
 export class DatabaseMigrationPending extends Error {}
 
-function retireLegacyStores(transaction: IDBTransaction) {
+function retireLegacyStores(transaction: IDBTransaction, names: readonly string[]) {
   const native = transaction.db;
-  for (const name of userTableNames) {
+  for (const name of names) {
     const legacy = transaction.objectStore(name);
     const indexes = Array.from(legacy.indexNames, indexName => {
       const { keyPath, unique, multiEntry } = legacy.index(indexName);
@@ -64,7 +73,7 @@ function retireLegacyStores(transaction: IDBTransaction) {
 export class WordFlowDatabase extends Dexie {
   declare dictionary: Table<StoredDictionaryEntry, [string, WordId]>;
   declare dictionaryImports: EntityTable<DictionaryImportState, 'id'>;
-  declare runtimeState: EntityTable<{ id: 'generation'; value: number }, 'id'>;
+  get runtimeState(): EntityTable<{ id: 'generation'; value: number }, 'id'> { return this.table(runtimeStoreName); }
   get customWords(): EntityTable<CustomWord, 'id'> { return this.table(userStore('customWords')); }
   get wordNotes(): EntityTable<WordNote, 'wordId'> { return this.table(userStore('wordNotes')); }
   get wordbooks(): EntityTable<Wordbook, 'id'> { return this.table(userStore('wordbooks')); }
@@ -76,6 +85,8 @@ export class WordFlowDatabase extends Dexie {
   get dailyPlans(): EntityTable<DailyPlan, 'studyDate'> { return this.table(userStore('dailyPlans')); }
   get learningSessions(): EntityTable<LearningSession, 'id'> { return this.table(userStore('learningSessions')); }
   get settings(): EntityTable<AppSettings, 'id'> { return this.table(userStore('settings')); }
+  get consolidationSessions(): EntityTable<ConsolidationSession, 'id'> { return this.table(userStore('consolidationSessions')); }
+  get consolidationRatings(): EntityTable<ConsolidationRating, 'id'> { return this.table(userStore('consolidationRatings')); }
 
   constructor(name = databaseName, canMigrate?: () => boolean) {
     super(name, { autoOpen: !canMigrate });
@@ -85,21 +96,37 @@ export class WordFlowDatabase extends Dexie {
       dictionaryImports: 'id',
       ...userSchema,
     });
-    this.version(databaseVersion).stores({
-      ...Object.fromEntries(userTableNames.map(name => [userStore(name), userSchema[name]])),
+    this.version(2).stores({
+      ...Object.fromEntries(v2UserTables.map(name => [v2Store(name), userSchema[name]])),
       runtimeState: 'id',
     }).upgrade(async tx => {
       if (canMigrate && !canMigrate()) throw new DatabaseMigrationPending();
-      for (const name of userTableNames) {
+      for (const name of v2UserTables) {
         const rows = await tx.table(name).toArray();
-        if (rows.length) await tx.table(userStore(name)).bulkAdd(rows);
+        if (rows.length) await tx.table(v2Store(name)).bulkAdd(rows);
       }
-      retireLegacyStores(tx.idbtrans);
+      retireLegacyStores(tx.idbtrans, v2UserTables);
       await tx.table('runtimeState').add(initialRuntimeState);
     });
+    this.version(databaseVersion).stores({
+      ...Object.fromEntries(userTableNames.map(name => [userStore(name), currentUserSchema[name]])),
+      [runtimeStoreName]: 'id',
+    }).upgrade(async tx => {
+      if (canMigrate && !canMigrate()) throw new DatabaseMigrationPending();
+      const generation = await tx.table('runtimeState').get('generation');
+      if (!generation || !Number.isSafeInteger(generation.value) || generation.value < 0) {
+        throw new Error('Invalid WordFlow v2 data generation');
+      }
+      for (const name of v2UserTables) {
+        const rows = await tx.table(v2Store(name)).toArray();
+        if (rows.length) await tx.table(userStore(name)).bulkAdd(rows);
+      }
+      await tx.table(runtimeStoreName).add(generation);
+      retireLegacyStores(tx.idbtrans, [...v2UserTables.map(v2Store), 'runtimeState']);
+    });
     this.on('populate', tx => {
-      retireLegacyStores(tx.idbtrans);
-      return tx.table('runtimeState').add(initialRuntimeState);
+      retireLegacyStores(tx.idbtrans, [...v2UserTables, ...v2UserTables.map(v2Store), 'runtimeState']);
+      return tx.table(runtimeStoreName).add(initialRuntimeState);
     });
   }
 }

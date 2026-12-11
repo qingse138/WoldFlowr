@@ -1,5 +1,5 @@
 interface CutoverState {
-  sealed: boolean;
+  sealedVersion: number;
   legacyNavigations: string[];
 }
 
@@ -33,16 +33,19 @@ async function run<T>(mode: IDBTransactionMode, request: (store: IDBObjectStore)
 
 export async function readCutover(): Promise<CutoverState> {
   const state: unknown = await run('readonly', store => store.get(stateKey));
-  if (state === undefined) return { sealed: false, legacyNavigations: [] };
+  if (state === undefined) return { sealedVersion: 0, legacyNavigations: [] };
   if (!state || typeof state !== 'object' || !('sealed' in state) || typeof state.sealed !== 'boolean' ||
       !('legacyNavigations' in state) || !Array.isArray(state.legacyNavigations) ||
       !state.legacyNavigations.every(id => typeof id === 'string' && id.length > 0)) {
     throw new Error('Invalid WordFlow cutover state');
   }
-  return { sealed: state.sealed, legacyNavigations: state.legacyNavigations };
+  const sealedVersion = 'sealedVersion' in state ? state.sealedVersion : state.sealed ? 2 : 0;
+  if (typeof sealedVersion !== 'number' || !Number.isSafeInteger(sealedVersion) || sealedVersion < 0 ||
+      state.sealed !== (sealedVersion >= 2)) throw new Error('Invalid WordFlow cutover version');
+  return { sealedVersion, legacyNavigations: state.legacyNavigations };
 }
 
 /** Call under the origin-wide cutover lock. Resolves after the policy is durable. */
 export async function writeCutover(state: CutoverState) {
-  await run('readwrite', store => store.put(state, stateKey));
+  await run('readwrite', store => store.put({ ...state, sealed: state.sealedVersion >= 2 }, stateKey));
 }

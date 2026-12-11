@@ -2,7 +2,7 @@ import { Dexie } from 'dexie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWordId } from '../lib/word-identity';
 import type { FsrsCardState, LearningSession } from '../types';
-import { DatabaseMigrationPending, userStore, userTableNames, WordFlowDatabase } from './database';
+import { DatabaseMigrationPending, runtimeStoreName, userStore, userTableNames, WordFlowDatabase } from './database';
 
 // Store definitions from the shipped v1 build.
 const v1 = {
@@ -14,6 +14,8 @@ const v1 = {
   dailyPlans: 'studyDate', settings: 'id',
   learningSessions: 'id, studyDate, [mode+scope+status+updatedAt], [wordbookId+mode+scope+status+updatedAt]',
 };
+const v2Stores = Object.fromEntries(Object.entries(v1).filter(([name]) => !name.startsWith('dictionary'))
+  .map(([name, schema]) => [`user2_${name}`, schema]));
 
 describe('WordFlow database', () => {
   let db: WordFlowDatabase;
@@ -26,13 +28,13 @@ describe('WordFlow database', () => {
     await db.delete();
   });
 
-  it('opens v2 with the full v1 schema, isolated user stores and generation metadata', async () => {
+  it('opens v3 with the retired stores, isolated user stores and generation metadata', async () => {
     await db.open();
 
     expect(db.isOpen()).toBe(true);
-    expect(db.verno).toBe(2);
+    expect(db.verno).toBe(3);
     expect(Array.from(db.backendDB().objectStoreNames).sort())
-      .toEqual([...Object.keys(v1), ...userTableNames.map(userStore), 'runtimeState'].sort());
+      .toEqual([...Object.keys(v1), ...Object.keys(v2Stores), ...userTableNames.map(userStore), 'runtimeState', runtimeStoreName].sort());
     expect(await db.runtimeState.get('generation')).toEqual({ id: 'generation', value: 0 });
   });
 
@@ -68,10 +70,58 @@ describe('WordFlow database', () => {
     expect(await db.runtimeState.get('generation')).toEqual({ id: 'generation', value: 0 });
     await legacy.open();
     try {
-      expect(legacy.backendDB().version).toBe(20);
+      expect(legacy.backendDB().version).toBe(30);
       await expect(legacy.table('wordbooks').add(book)).rejects.toMatchObject({ name: 'DataError' });
       expect(await legacy.table('wordbooks').count()).toBe(0);
       expect(await db.wordbooks.toArray()).toEqual([book]);
+    } finally {
+      legacy.close();
+    }
+  });
+
+  it('retains v2 data and generation, rolls back a failed copy, and retires v2 write keys', async () => {
+    const legacy = new Dexie(db.name);
+    legacy.version(2).stores({ ...v1, ...v2Stores, runtimeState: 'id' });
+    const rows = new Map(Object.entries(v2Stores).map(([name, schema]) => {
+      const keys = schema.split(',')[0].replace(/[\[\]]/gu, '').split('+');
+      return [name, { ...Object.fromEntries(keys.map(key => [key, `saved-${key}`])), marker: name }];
+    }));
+    await Promise.all([...rows].map(([name, row]) => legacy.table(name).add(row)));
+    await legacy.table('runtimeState').add({ id: 'generation', value: 7 });
+    await legacy.table('dictionaryImports').add({ id: 'device-only' });
+    legacy.close();
+
+    const blocked = new WordFlowDatabase(db.name, () => false);
+    await expect(blocked.open()).rejects.toBeInstanceOf(DatabaseMigrationPending);
+    const add = IDBObjectStore.prototype.add;
+    const failure = vi.spyOn(IDBObjectStore.prototype, 'add').mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === userStore('wordbooks')) throw new Error('v3 copy failed');
+      return add.call(this, value, key);
+    });
+    try {
+      await expect(db.open()).rejects.toThrow('v3 copy failed');
+    } finally {
+      failure.mockRestore();
+    }
+    await legacy.open();
+    expect(legacy.backendDB().version).toBe(20);
+    for (const [name, row] of rows) expect(await legacy.table(name).toArray()).toEqual([row]);
+    legacy.close();
+
+    await db.open();
+    expect(await db.runtimeState.get('generation')).toEqual({ id: 'generation', value: 7 });
+    expect(await db.dictionaryImports.count()).toBe(1);
+    expect(await db.consolidationSessions.count()).toBe(0);
+    expect(await db.consolidationRatings.count()).toBe(0);
+    await legacy.open();
+    try {
+      expect(legacy.backendDB().version).toBe(30);
+      expect(await legacy.table('runtimeState').get('generation')).toBeUndefined();
+      for (const [name, row] of rows) {
+        expect(await db.table(name.replace('user2_', 'user3_')).toArray()).toEqual([row]);
+        expect(await legacy.table(name).count()).toBe(0);
+        await expect(legacy.table(name).add(row)).rejects.toMatchObject({ name: 'DataError' });
+      }
     } finally {
       legacy.close();
     }
