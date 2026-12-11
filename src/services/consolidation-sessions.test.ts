@@ -151,6 +151,24 @@ describe('independent consolidation practice', () => {
     expect(next?.session.snapshot.map(row => row.wordId)).toEqual(words.slice(2));
   });
 
+  it('preserves the three-word gap after a planned intervening word is removed when another word is still available', async () => {
+    await learn([0, 1, 2, 3, 4]);
+    const started = await start();
+    const id = started.session.id;
+    await score(started, 'Again');
+    const first = await service.getConsolidationSession(id);
+    expect(current(first).wordId).toBe(words[1]);
+    await score(first, 'Good');
+    await database.wordbookMembers.delete([bookId, words[2]]);
+    const second = await service.getConsolidationSession(id);
+    expect(current(second).wordId).toBe(words[3]);
+    await score(second, 'Good');
+    const third = await service.getConsolidationSession(id);
+    expect(current(third).wordId).toBe(words[4]);
+    await score(third, 'Good');
+    expect(current(await service.getConsolidationSession(id)).wordId).toBe(words[0]);
+  });
+
   it('serializes concurrent scores by operation, rolls back failures and rejects stale generations', async () => {
     await learn([0, 1]);
     const view = await start();

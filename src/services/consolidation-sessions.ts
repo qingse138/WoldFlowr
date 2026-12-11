@@ -52,7 +52,7 @@ function totals(rows: readonly ConsolidationRating[]) {
 
 export function createConsolidationService(database: WordFlowDatabase, clock = now, random = Math.random) {
   const checkpointTables = [database.settings, database.wordbooks, database.wordbookMembers, database.recallCards,
-    database.consolidationSessions];
+    database.consolidationSessions, database.consolidationRatings];
   const startTables = [...consolidationCandidateTables(database), database.consolidationSessions];
   const candidateService = createConsolidationCandidateService(database, clock, random);
 
@@ -66,6 +66,28 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
     const settings = await readAppSettings(database);
     const at = clock();
     return { settings, at: +at, studyDate: studyDateAt(at, settings.dayBoundaryMinutes) };
+  }
+
+  function sessionRatings(id: string) {
+    return database.consolidationRatings.where('[sessionId+position]')
+      .between([id, Dexie.minKey], [id, Dexie.maxKey], true, true);
+  }
+
+  async function restoreSpacing(session: ConsolidationSession, pending: WordId[]) {
+    if (pending.length < 2 || !session.repeating.includes(pending[0]) || pending[0] === session.continuedWordId) return;
+    const gapByWord = new Map<WordId, number>();
+    await sessionRatings(session.id).reverse().until(() => gapByWord.size === consolidationGap).each(({ wordId }) => {
+      if (!gapByWord.has(wordId)) gapByWord.set(wordId, gapByWord.size);
+    });
+    let best = 0;
+    let largestGap = gapByWord.get(pending[0]) ?? consolidationGap;
+    for (let index = 1; index < pending.length && largestGap < consolidationGap; index++) {
+      const gap = gapByWord.get(pending[index]) ?? consolidationGap;
+      if (gap <= largestGap) continue;
+      best = index;
+      largestGap = gap;
+    }
+    if (best > 0) pending.unshift(...pending.splice(best, 1));
   }
 
   async function inspect(session: ConsolidationSession, settings: AppSettings, studyDate: StudyDate,
@@ -82,11 +104,8 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
     ]);
     const pending = session.pending.filter((id, index) => members[index] && cards[index] &&
       cards[index].firstLearnedAt === snapshot.get(id)?.firstLearnedAt);
-    // Removing a word can shorten the spacing. Another eligible word takes
-    // precedence over consecutive automatic presentation of the last word.
-    if (pending.length > 1 && pending[0] === session.lastWordId && pending[0] !== session.continuedWordId) {
-      pending.push(pending.shift()!);
-    }
+    // A removed member or reset card can shorten an originally valid gap.
+    await restoreSpacing(session, pending);
     const eligible = new Set(pending);
     const adjusted = pending.length === session.pending.length && pending[0] === session.pending[0] ? session
       : { ...session, pending, repeating: session.repeating.filter(id => eligible.has(id)),
@@ -160,7 +179,7 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
     const { sessionId, operationId, rating, activeDurationMs = 0 } = input;
     if (!['Again', 'Hard', 'Good', 'Easy'].includes(rating) || !operationId ||
         !Number.isSafeInteger(activeDurationMs) || activeDurationMs < 0) throw new ConsolidationError('invalid-input');
-    return runDataWrite(database, generation, [...checkpointTables, database.consolidationRatings], async () => {
+    return runDataWrite(database, generation, checkpointTables, async () => {
       const prior = await database.consolidationRatings.get(operationId);
       if (prior) {
         if (prior.sessionId === sessionId && prior.rating === rating) return prior;
@@ -191,8 +210,7 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
   const getConsolidationSummary = (id: string) => database.transaction('r',
     [database.consolidationSessions, database.consolidationRatings], async () => {
       const session = await requireSession(id);
-      const history = await database.consolidationRatings.where('[sessionId+position]')
-        .between([id, Dexie.minKey], [id, Dexie.maxKey], true, true).toArray();
+      const history = await sessionRatings(id).toArray();
       return { session, ...totals(history) };
     });
 
