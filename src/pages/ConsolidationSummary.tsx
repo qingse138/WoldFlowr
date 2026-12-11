@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useLocation } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import {
@@ -21,6 +21,7 @@ export function ConsolidationSummary({ view, busy, refresh }: {
   refresh: () => void;
 }) {
   const { settings } = useSettings();
+  const { state } = useLocation();
   const { id, studyDate, wordbookId, selection, order, updatedAt } = view.session;
   const { generation, currentStudyDate } = view;
   const [summary, setSummary] = useState<Awaited<ReturnType<typeof getConsolidationSummary>> | null>(null);
@@ -75,7 +76,7 @@ export function ConsolidationSummary({ view, busy, refresh }: {
           {launch.retrying ? '重试开始新一轮' : '开始新一轮'}
         </Button>
       )}
-      <Link to={consolidationPath} replace>返回今日巩固</Link>
+      <Link to={consolidationPath} replace state={state}>返回今日巩固</Link>
     </Card>
   );
 }

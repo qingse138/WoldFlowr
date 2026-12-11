@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import {
@@ -28,6 +28,14 @@ import { ConsolidationSummary } from './ConsolidationSummary';
 
 type ReadyView = Extract<ConsolidationView, { state: 'ready' }>;
 
+function checkpointKey(view: ConsolidationView) {
+  if (view.state === 'ready') return view.current.operationId;
+  if (view.state === 'awaiting-continuation') return `continue:${view.continuationOperationId}`;
+  return view.state;
+}
+
+type CheckpointWrite = { checkpoint: string; run: () => Promise<unknown> };
+
 export function ConsolidationRoundPage() {
   const { sessionId } = useParams();
   return sessionId ? <ConsolidationRound key={sessionId} id={sessionId} /> : null;
@@ -35,12 +43,15 @@ export function ConsolidationRoundPage() {
 
 function ConsolidationRound({ id }: { id: string }) {
   const navigate = useNavigate();
+  const { state } = useLocation();
   const generation = useDataGeneration();
   const [view, setView] = useState<ConsolidationView | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [writeError, setWriteError] = useState<{ checkpoint: string; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const locked = useRef(false);
   const refreshQueued = useRef(false);
+  const savedAwaitingRead = useRef(false);
   const alive = useRef(true);
 
   useEffect(() => {
@@ -48,37 +59,38 @@ function ConsolidationRound({ id }: { id: string }) {
     return () => { alive.current = false; };
   }, []);
 
-  const refresh = useCallback(async (write?: () => Promise<unknown>): Promise<void> => {
+  const refresh = useCallback(async (write?: CheckpointWrite): Promise<void> => {
     if (locked.current) {
       if (!write) refreshQueued.current = true;
       return;
     }
     locked.current = true;
     setBusy(true);
-    setError(null);
-    let writeError: string | null = null;
-    let saved = false;
     try {
       if (write) {
+        setWriteError(null);
         try {
-          await write();
-          saved = true;
+          await write.run();
+          savedAwaitingRead.current = true;
         } catch (reason) {
           if (reason instanceof DataGenerationError) throw reason;
-          writeError = describeConsolidationError(reason);
+          if (alive.current) setWriteError({ checkpoint: write.checkpoint, message: describeConsolidationError(reason) });
         }
       }
       const next = await getConsolidationSession(id);
       if (next.generation !== generation) throw new DataGenerationError('generation-changed');
+      savedAwaitingRead.current = false;
       if (alive.current) {
         setView(next);
-        setError(writeError);
+        setReadError(null);
+        setWriteError(previous => previous?.checkpoint === checkpointKey(next) ? previous : null);
       }
     } catch (reason) {
       if (alive.current) {
         setView(null);
         const message = describeConsolidationError(reason);
-        setError(saved && !(reason instanceof DataGenerationError) ? `操作已保存。重新读取断点失败。${message}` : message);
+        setReadError(savedAwaitingRead.current && !(reason instanceof DataGenerationError)
+          ? `操作已保存。重新读取断点失败。${message}` : message);
       }
     } finally {
       locked.current = false;
@@ -92,7 +104,11 @@ function ConsolidationRound({ id }: { id: string }) {
 
   useConsolidationRefresh(refresh);
 
-  const exit = () => void navigate(consolidationPath, { replace: true });
+  function writeCheckpoint(view: ConsolidationView, run: CheckpointWrite['run']) {
+    void refresh({ checkpoint: checkpointKey(view), run });
+  }
+
+  const exit = () => void navigate(consolidationPath, { replace: true, state });
 
   return (
     <>
@@ -100,8 +116,9 @@ function ConsolidationRound({ id }: { id: string }) {
         <Button variant="plain" compact disabled={busy} onClick={exit}>退出练习</Button>
       } />
       <div className={styles.page}>
-        {error && <InlineMessage tone="error">{error}</InlineMessage>}
-        {!view && (error
+        {writeError && <InlineMessage tone="error">{writeError.message}</InlineMessage>}
+        {readError && <InlineMessage tone="error">{readError}</InlineMessage>}
+        {!view && (readError
           ? <Button variant="secondary" busy={busy} onClick={() => void refresh()}>重新读取断点</Button>
           : <p role="status" className={styles.loadingWrap}>正在读取巩固断点…</p>)}
         {view && view.state !== 'completed' && <>
@@ -116,7 +133,7 @@ function ConsolidationRound({ id }: { id: string }) {
           key={view.current.operationId}
           view={view}
           busy={busy}
-          onRate={(rating, activeDurationMs) => void refresh(() => rateConsolidation({
+          onRate={(rating, activeDurationMs) => writeCheckpoint(view, () => rateConsolidation({
             sessionId: id, operationId: view.current.operationId, rating, activeDurationMs,
           }, view.generation))}
         />}
@@ -124,7 +141,7 @@ function ConsolidationRound({ id }: { id: string }) {
           <Card className={styles.stateCard}>
             <h2 className={styles.stateTitle}>还有 1 个单词待巩固</h2>
             <p className={styles.stateDesc}>准备好后再继续练习这个词。</p>
-            <Button busy={busy} onClick={() => void refresh(() =>
+            <Button busy={busy} onClick={() => writeCheckpoint(view, () =>
               resumeConsolidationSession(id, view.generation, view.continuationOperationId))}>
               继续巩固
             </Button>
@@ -134,7 +151,7 @@ function ConsolidationRound({ id }: { id: string }) {
           <Card className={styles.stateCard}>
             <h2 className={styles.stateTitle}>本轮已无可练习的单词</h2>
             <p className={styles.stateDesc}>剩余单词已移出词本或背诵状态已变化。已提交的评分仍保留。</p>
-            <Button busy={busy} onClick={() => void refresh(() => resumeConsolidationSession(id, view.generation))}>
+            <Button busy={busy} onClick={() => writeCheckpoint(view, () => resumeConsolidationSession(id, view.generation))}>
               结束本轮并查看总结
             </Button>
           </Card>

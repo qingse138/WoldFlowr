@@ -3,6 +3,7 @@ import { ConsolidationError } from '../services/consolidation-sessions';
 import { describeError } from './format';
 
 export const consolidationPath = '/consolidation';
+export const consolidationFromHome = 'consolidation-from-home';
 
 export function consolidationRoundPath(id: string) {
   return `${consolidationPath}/${encodeURIComponent(id)}`;

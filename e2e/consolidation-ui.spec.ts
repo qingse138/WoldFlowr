@@ -2,7 +2,7 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import type { ConsolidationRating, ConsolidationSession } from '../src/types/consolidation';
 import { buildRealDictFixture } from './dict-fixture';
 import { test } from './pwa-server';
-import { beginSpelling, createBook, rateFirstWord, readLearningData, software } from './pwa-ui';
+import { beginSpelling, createBook, lockStore, rateFirstWord, readLearningData, releaseStore, software } from './pwa-ui';
 
 async function openConsolidation(page: Page) {
   await page.goto(new URL('#/', page.url()).href);
@@ -25,6 +25,130 @@ async function rapidClicks(button: Locator) {
 async function assertNoHorizontalOverflow(page: Page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
 }
+
+async function seedOneConsolidationWord(page: Page, url: string) {
+  await page.clock.setFixedTime(new Date('2026-12-10T13:00:00'));
+  await page.goto(url + '#/settings');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await page.goto(url + '#/');
+  await createBook(page);
+  await page.goto(url + '#/');
+  await rateFirstWord(page);
+  await openConsolidation(page);
+  await page.getByRole('button', { name: '开始练习' }).click();
+  await expect(page.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
+  return page.url();
+}
+
+test('待提交评分遇前台补读与存储失败时保留提示，并由用户重试', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await seedOneConsolidationWord(page, pages.url);
+  const before = await readLearningData(page);
+  await page.getByRole('button', { name: '显示释义' }).click();
+  const rate = page.getByRole('button', { name: '认识', exact: true });
+  await expect(rate).toBeEnabled();
+  await lockStore(page, 'consolidationSessions');
+  try {
+    await page.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (this.name !== 'user3_consolidationSessions') return put.call(this, value, key);
+        IDBObjectStore.prototype.put = put;
+        Reflect.set(window, 'consolidationCheckpointWriteFailed', true);
+        throw new DOMException('Injected checkpoint write failure after rating insert', 'QuotaExceededError');
+      };
+    });
+    await rate.click();
+    await expect(rate).toBeDisabled();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  } finally {
+    await releaseStore(page);
+  }
+  await expect(rate).toBeEnabled();
+  expect(await page.evaluate(() => Reflect.get(window, 'consolidationCheckpointWriteFailed'))).toBe(true);
+  const alert = page.getByRole('alert').filter({ hasText: '操作失败，请稍后重试' });
+  await expect(alert).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(rate).toBeEnabled();
+  await expect(alert).toBeVisible();
+  const afterFailure = await readLearningData(page);
+  expect(afterFailure.stores.consolidationRatings).toEqual([]);
+  expect(afterFailure.stores.consolidationSessions).toEqual(before.stores.consolidationSessions);
+
+  // Fail the read after the explicit retry commits. The score remains visible in IndexedDB.
+  await page.evaluate(() => {
+    const { put, get } = IDBObjectStore.prototype;
+    let failRead = false;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (this.name === 'user3_consolidationSessions') failRead = true;
+      return put.call(this, value, key);
+    };
+    IDBObjectStore.prototype.get = function (key) {
+      if (failRead && this.name === 'user3_consolidationSessions' && this.transaction.mode === 'readonly') {
+        throw new DOMException('Injected checkpoint read failure', 'UnknownError');
+      }
+      return get.call(this, key);
+    };
+    Reflect.set(window, 'allowConsolidationRead', () => Object.assign(IDBObjectStore.prototype, { put, get }));
+  });
+  await rate.click();
+  await expect(page.getByRole('alert').filter({ hasText: '操作已保存。重新读取断点失败。' })).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: /^操作失败/ })).toHaveCount(0);
+  const committed = await readLearningData(page);
+  expect(committed.stores.consolidationRatings).toMatchObject([{ position: 0, rating: 'Good' }]);
+  expect(committed.stores.consolidationSessions).toMatchObject([{ position: 1 }]);
+  await page.evaluate(() => { Reflect.get(window, 'allowConsolidationRead')(); });
+  await page.getByRole('button', { name: '重新读取断点' }).click();
+  await expect(page.getByRole('heading', { name: '巩固练习总结' })).toBeVisible();
+  expect(await readLearningData(page)).toEqual(committed);
+});
+
+test('巩固新建、反复进出断点、总结及直达链接均可返回首页', async ({ page, context, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  const roundUrl = await seedOneConsolidationWord(page, pages.url);
+  const initial = await readLearningData(page);
+  const exit = () => page.getByRole('button', { name: '退出练习' }).click();
+  const resume = () => page.getByRole('button', { name: '继续练习', exact: true }).click();
+  const back = () => page.getByRole('button', { name: '返回', exact: true }).click();
+  await exit();
+  for (let index = 0; index < 2; index++) {
+    await resume();
+    await expect(page).toHaveURL(roundUrl);
+    await exit();
+  }
+  await back();
+  await expect(page).toHaveURL(pages.url + '#/');
+  expect(await readLearningData(page)).toEqual(initial);
+
+  await page.getByRole('button', { name: /^今日巩固/ }).click();
+  await resume();
+  await answer(page, '认识');
+  await expect(page.getByRole('heading', { name: '巩固练习总结' })).toBeVisible();
+  await page.getByRole('link', { name: '返回今日巩固' }).click();
+  await back();
+  await expect(page).toHaveURL(pages.url + '#/');
+
+  const direct = await context.newPage();
+  await direct.clock.setFixedTime(new Date('2026-12-10T13:00:00'));
+  await direct.goto(pages.url + '#/settings');
+  await direct.goto(roundUrl);
+  await expect(direct.getByRole('heading', { name: '巩固练习总结' })).toBeVisible();
+  await direct.getByRole('button', { name: '开始新一轮' }).click();
+  await expect(direct.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
+  await expect(direct).not.toHaveURL(roundUrl);
+  const newRoundUrl = direct.url();
+  const afterNewRound = await readLearningData(direct);
+  expect(afterNewRound.stores.consolidationSessions).toHaveLength(2);
+  expect(afterNewRound.stores.consolidationRatings).toHaveLength(1);
+  await direct.getByRole('button', { name: '退出练习' }).click();
+  await direct.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(direct).toHaveURL(pages.url + '#/');
+  await direct.goto(newRoundUrl);
+  await direct.getByRole('button', { name: '退出练习' }).click();
+  await direct.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(direct).toHaveURL(pages.url + '#/');
+  expect(await readLearningData(direct)).toEqual(afterNewRound);
+});
 
 test('首页巩固完整流程、快速连点、离线重开和背诵拼写数据隔离', async ({ page, context, pages, spellingHarness }) => {
   pages.dictionary = buildRealDictFixture();
@@ -111,7 +235,13 @@ test('首页巩固完整流程、快速连点、离线重开和背诵拼写数�
   await expect(offline.getByRole('button', { name: '继续巩固' })).toBeVisible();
   await expect(offline.getByRole('button', { name: '显示释义' })).toHaveCount(0);
   await offline.reload();
-  await rapidClicks(offline.getByRole('button', { name: '继续巩固' }));
+  const continueButton = offline.getByRole('button', { name: '继续巩固' });
+  // The real click waits for actionability after reload and delivers a second click in the same event turn.
+  await continueButton.evaluate((button: HTMLButtonElement) => {
+    button.addEventListener('click', () => button.click(), { capture: true, once: true });
+  });
+  await continueButton.click();
+  await expect(offline.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
   await answer(offline, '熟练');
   await expect(offline.getByRole('heading', { name: '巩固练习总结' })).toBeVisible();
   await expect(offline.getByText('4 次', { exact: true })).toBeVisible();

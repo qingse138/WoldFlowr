@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import {
-  consolidationNotice, consolidationRoundPath, describeConsolidationError, orderLabels, selectionLabels,
+  consolidationFromHome, consolidationNotice, consolidationRoundPath, describeConsolidationError, orderLabels, selectionLabels,
 } from '../components/consolidation-ui';
 import { formatCount } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
@@ -31,6 +31,7 @@ type Setup = {
 
 export function ConsolidationPage() {
   const navigate = useNavigate();
+  const { state } = useLocation();
   const generation = useDataGeneration();
   const [setup, setSetup] = useState<Setup | null>(null);
   const [loading, setLoading] = useState(true);
@@ -73,7 +74,10 @@ export function ConsolidationPage() {
 
   return (
     <>
-      <NavBar title="今日巩固" fallbackPath="/" />
+      <NavBar title="今日巩固" onBack={() => {
+        if (state === consolidationFromHome) void navigate(-1);
+        else void navigate('/', { replace: true });
+      }} />
       <div className={practice.page}>
         <InlineMessage>{consolidationNotice}</InlineMessage>
         {error && <>
@@ -90,7 +94,7 @@ export function ConsolidationPage() {
               {setup.sessions.map(session => <li className={styles.row} key={session.id}>
                 <span>{session.studyDate} · {selectionLabels[session.selection]} · {orderLabels[session.order]}</span>
                 <Button variant="secondary" compact disabled={disabled || launch.retrying}
-                  onClick={() => void navigate(consolidationRoundPath(session.id))}>继续练习</Button>
+                  onClick={() => void navigate(consolidationRoundPath(session.id), { replace: true, state })}>继续练习</Button>
               </li>)}
             </ul>
           </Card>}

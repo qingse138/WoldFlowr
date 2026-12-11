@@ -181,6 +181,25 @@ describe('independent consolidation practice', () => {
     }
   });
 
+  it('gives an occupied request precedence over round-active for a different source', async () => {
+    await learn([0]);
+    const first = await start();
+    await score(first, 'Good');
+    const requestId = crypto.randomUUID();
+    const second = await service.startNewConsolidationRound(first.session.id, 0, requestId);
+    if (!second) throw new Error('No successor');
+    await expect(service.startNewConsolidationRound(second.session.id, 0, requestId))
+      .rejects.toMatchObject({ code: 'request-conflict' });
+    await expect(service.startNewConsolidationRound(second.session.id, 0, crypto.randomUUID()))
+      .rejects.toMatchObject({ code: 'round-active' });
+    await expect(service.startNewConsolidationRound(second.session.id, 0)).rejects.toMatchObject({ code: 'round-active' });
+    expect(await service.startNewConsolidationRound(first.session.id, 0, requestId)).toEqual(second);
+    expect(await database.consolidationSessions.toCollection().primaryKeys()).toEqual([first.session.id, second.session.id].sort());
+    await database.runtimeState.put({ id: 'generation', value: 1 });
+    await expect(service.startNewConsolidationRound(second.session.id, 0, requestId))
+      .rejects.toMatchObject({ code: 'generation-changed' });
+  });
+
   it('replays successor creation by request and preserves keyed sessions in a v4 restore', async () => {
     await learn([0]);
     const first = await start();

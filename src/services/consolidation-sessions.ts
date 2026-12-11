@@ -134,16 +134,20 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
     return { ...base, session: adjusted, state: 'ready', current: { ...snapshot.get(wordId)!, word: getWordSpelling(wordId), operationId } };
   }
 
-  async function start(input: StartConsolidation, generation: DataGeneration, request?: { prefix: string; id: string }) {
+  async function readStartRequest(key?: { prefix: string; id: string }) {
+    if (!key) return undefined;
+    const prior = await database.consolidationSessions.where('id').startsWith(key.prefix).first();
+    return { id: key.id, prior };
+  }
+
+  async function start(input: StartConsolidation, generation: DataGeneration, request?: { id: string; prior?: ConsolidationSession }) {
     const { settings, at, studyDate } = await context();
     const options = consolidationOptions(input);
-    if (request) {
-      const prior = await database.consolidationSessions.where('id').startsWith(request.prefix).first();
-      if (prior) {
-        if (prior.id !== request.id || prior.wordbookId !== input.wordbookId || prior.studyDate !== input.studyDate ||
-            prior.selection !== options.selection || prior.order !== options.order) throw new ConsolidationError('request-conflict');
-        return inspect(prior, settings, studyDate, generation);
-      }
+    const prior = request?.prior;
+    if (prior) {
+      if (prior.id !== request.id || prior.wordbookId !== input.wordbookId || prior.studyDate !== input.studyDate ||
+          prior.selection !== options.selection || prior.order !== options.order) throw new ConsolidationError('request-conflict');
+      return inspect(prior, settings, studyDate, generation);
     }
     if (input.wordbookId !== settings.activeWordbookId || !await database.wordbooks.get(input.wordbookId)) {
       throw new ConsolidationError('book-changed');
@@ -161,7 +165,7 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
   const startConsolidationSession = trackAppWrite((input: StartConsolidation, generation: DataGeneration, requestId?: string) => {
     const prefix = requestId === undefined ? undefined : requestPrefix(requestId);
     const request = prefix === undefined ? undefined : { prefix, id: `${prefix}start` };
-    return runDataWrite(database, generation, startTables, () => start(input, generation, request));
+    return runDataWrite(database, generation, startTables, async () => start(input, generation, await readStartRequest(request)));
   });
 
   const getConsolidationSession = (id: string) => database.transaction('r', [database.runtimeState, ...checkpointTables], async () => {
@@ -241,8 +245,10 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
     });
 
   const startNewConsolidationRound = trackAppWrite(async (id: string, generation: DataGeneration, requestId?: string) => {
-    const request = requestId === undefined ? undefined : await repeatRequestKey(requestId, id);
+    const key = requestId === undefined ? undefined : await repeatRequestKey(requestId, id);
     return runDataWrite(database, generation, startTables, async () => {
+      const request = await readStartRequest(key);
+      if (request?.prior && request.prior.id !== request.id) throw new ConsolidationError('request-conflict');
       const previous = await requireSession(id);
       if (previous.completedAt === null) throw new ConsolidationError('round-active');
       return start(previous, generation, request);

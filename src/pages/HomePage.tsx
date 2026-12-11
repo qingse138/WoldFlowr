@@ -17,7 +17,7 @@ import {
   studyPath,
 } from '../components/format';
 import { Icon, type IconName } from '../components/Icon';
-import { consolidationPath } from '../components/consolidation-ui';
+import { consolidationFromHome, consolidationPath } from '../components/consolidation-ui';
 import { InlineMessage } from '../components/InlineMessage';
 import { Sheet } from '../components/Sheet';
 import { TextField } from '../components/TextField';
@@ -463,7 +463,7 @@ export function HomePage() {
           icon: 'layers',
           title: '今日巩固',
           subtitle: '练习今日已背诵的单词',
-          onClick: () => void navigate(consolidationPath),
+          onClick: () => void navigate(consolidationPath, { state: consolidationFromHome }),
         },
         {
           key: 'learned',
