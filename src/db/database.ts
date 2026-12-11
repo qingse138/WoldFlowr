@@ -17,7 +17,7 @@ import type {
 } from '../types';
 import type { ConsolidationRating, ConsolidationSession } from '../types/consolidation';
 import type { DictionaryImportState } from './dictionary-import';
-import { databaseName, databaseVersion } from './version';
+import { databaseName } from './version';
 
 interface StoredDictionaryEntry extends DictionaryEntry {
   version: string;
@@ -43,6 +43,7 @@ const consolidationSchema = {
 };
 const v2UserTables = Object.keys(userSchema) as Array<keyof typeof userSchema>;
 const v2Store = (name: keyof typeof userSchema) => `user2_${name}`;
+const retiredKey = '__wordflowRetiredKey';
 const currentUserSchema = { ...userSchema, ...consolidationSchema };
 export type UserTableName = keyof typeof currentUserSchema;
 export const userTableNames = Object.keys(currentUserSchema) as UserTableName[];
@@ -63,7 +64,7 @@ function retireLegacyStores(transaction: IDBTransaction, names: readonly string[
     native.deleteObjectStore(name);
     // The shipped v1 writers supply inline business keys. An empty store with
     // a different key path makes those writes fail even after Dexie reopens v2.
-    const retired = native.createObjectStore(name, { keyPath: '__wordflowRetiredKey' });
+    const retired = native.createObjectStore(name, { keyPath: retiredKey });
     for (const { indexName, keyPath, unique, multiEntry } of indexes) {
       retired.createIndex(indexName, keyPath, { unique, multiEntry });
     }
@@ -88,6 +89,16 @@ export class WordFlowDatabase extends Dexie {
   get consolidationSessions(): EntityTable<ConsolidationSession, 'id'> { return this.table(userStore('consolidationSessions')); }
   get consolidationRatings(): EntityTable<ConsolidationRating, 'id'> { return this.table(userStore('consolidationRatings')); }
 
+  /** Describe the already-installed v2 stores when Dexie compares the upgrade source. */
+  matchInstalledV2Schema() {
+    // Dexie diffs the installed schema against the equal-version declaration
+    // before advancing to v3. The shipped v2 content upgrade already retired
+    // these key paths. Keep the original registration for the v1 upgrade path.
+    this.version(2).stores(Object.fromEntries(v2UserTables.map(name => [
+      name, userSchema[name].replace(/^[^,]+/u, retiredKey),
+    ])));
+  }
+
   constructor(name = databaseName, canMigrate?: () => boolean) {
     super(name, { autoOpen: !canMigrate });
 
@@ -108,7 +119,7 @@ export class WordFlowDatabase extends Dexie {
       retireLegacyStores(tx.idbtrans, v2UserTables);
       await tx.table('runtimeState').add(initialRuntimeState);
     });
-    this.version(databaseVersion).stores({
+    this.version(3).stores({
       ...Object.fromEntries(userTableNames.map(name => [userStore(name), currentUserSchema[name]])),
       [runtimeStoreName]: 'id',
     }).upgrade(async tx => {

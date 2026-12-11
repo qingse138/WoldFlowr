@@ -40,7 +40,7 @@ export async function initializeData(onBlocked: () => void): Promise<DataCutover
     if (cutover !== 'ready') return cutover;
   }
   try {
-    await openWorkspace(needsPermit, onBlocked);
+    await openWorkspace(needsPermit, onBlocked, version);
     return 'ready';
   } catch (error) {
     // A legacy build can create v1 between the probe and the native open.

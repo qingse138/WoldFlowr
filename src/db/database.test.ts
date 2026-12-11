@@ -16,6 +16,8 @@ const v1 = {
 };
 const v2Stores = Object.fromEntries(Object.entries(v1).filter(([name]) => !name.startsWith('dictionary'))
   .map(([name, schema]) => [`user2_${name}`, schema]));
+const retiredV1 = Object.fromEntries(Object.entries(v1).map(([name, schema]) => [name,
+  name.startsWith('dictionary') ? schema : schema.replace(/^[^,]+/u, '__wordflowRetiredKey')]));
 
 describe('WordFlow database', () => {
   let db: WordFlowDatabase;
@@ -81,7 +83,7 @@ describe('WordFlow database', () => {
 
   it('retains v2 data and generation, rolls back a failed copy, and retires v2 write keys', async () => {
     const legacy = new Dexie(db.name);
-    legacy.version(2).stores({ ...v1, ...v2Stores, runtimeState: 'id' });
+    legacy.version(2).stores({ ...retiredV1, ...v2Stores, runtimeState: 'id' });
     const rows = new Map(Object.entries(v2Stores).map(([name, schema]) => {
       const keys = schema.split(',')[0].replace(/[\[\]]/gu, '').split('+');
       return [name, { ...Object.fromEntries(keys.map(key => [key, `saved-${key}`])), marker: name }];
@@ -89,9 +91,13 @@ describe('WordFlow database', () => {
     await Promise.all([...rows].map(([name, row]) => legacy.table(name).add(row)));
     await legacy.table('runtimeState').add({ id: 'generation', value: 7 });
     await legacy.table('dictionaryImports').add({ id: 'device-only' });
+    const isolatedRow = { __wordflowRetiredKey: 'isolated', name: 'Preserved in v1 store' };
+    await legacy.table('wordbooks').add(isolatedRow);
     legacy.close();
 
     const blocked = new WordFlowDatabase(db.name, () => false);
+    blocked.matchInstalledV2Schema();
+    db.matchInstalledV2Schema();
     await expect(blocked.open()).rejects.toBeInstanceOf(DatabaseMigrationPending);
     const add = IDBObjectStore.prototype.add;
     const failure = vi.spyOn(IDBObjectStore.prototype, 'add').mockImplementation(function (this: IDBObjectStore, value, key) {
@@ -117,6 +123,7 @@ describe('WordFlow database', () => {
     try {
       expect(legacy.backendDB().version).toBe(30);
       expect(await legacy.table('runtimeState').get('generation')).toBeUndefined();
+      expect(await legacy.table('wordbooks').toArray()).toEqual([isolatedRow]);
       for (const [name, row] of rows) {
         expect(await db.table(name.replace('user2_', 'user3_')).toArray()).toEqual([row]);
         expect(await legacy.table(name).count()).toBe(0);
