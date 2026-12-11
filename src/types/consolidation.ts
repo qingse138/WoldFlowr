@@ -19,6 +19,7 @@ export interface ConsolidationSession {
   snapshot: ConsolidationQueueItem[];
   /** Snapshot word IDs still pending, including spaced repeats. */
   pending: WordId[];
+  repeating: WordId[];
   position: number;
   lastWordId: WordId | null;
   continuedWordId: WordId | null;

@@ -1,0 +1,223 @@
+import { Dexie } from 'dexie';
+import type { WordFlowDatabase } from '../db/database';
+import { db } from '../db/instance';
+import { trackAppWrite } from '../lib/app-writes';
+import { now } from '../lib/clock';
+import { consolidationOperationId } from '../lib/consolidation-policy';
+import { consolidationGap, maxRecallPresentationMs } from '../lib/recall-policy';
+import { studyDateAt } from '../lib/study-day';
+import { getWordSpelling } from '../lib/word-identity';
+import type { AppSettings, RecallRating, StudyDate, WordbookId, WordId } from '../types';
+import type { ConsolidationQueueItem, ConsolidationRating, ConsolidationSession } from '../types/consolidation';
+import {
+  consolidationCandidateTables, ConsolidationError, consolidationOptions, createConsolidationCandidateService,
+  readConsolidationCandidates, type ConsolidationOptions,
+} from './consolidation-candidates';
+import { readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
+import { readAppSettings } from './settings';
+
+export { ConsolidationError, getConsolidationCandidates } from './consolidation-candidates';
+
+export interface StartConsolidation extends ConsolidationOptions {
+  wordbookId: WordbookId;
+  studyDate: StudyDate;
+}
+
+export interface ScoreConsolidation {
+  sessionId: string;
+  operationId: string;
+  rating: RecallRating;
+  activeDurationMs?: number;
+}
+
+export type ConsolidationView = {
+  session: ConsolidationSession;
+  currentStudyDate: StudyDate;
+  generation: DataGeneration;
+} & (
+  | { state: 'ready'; current: ConsolidationQueueItem & { word: string; operationId: string } }
+  | { state: 'awaiting-continuation'; current: null; continuationOperationId: string }
+  | { state: 'completed' | 'no-pending-words' | 'book-changed' | 'book-deleted'; current: null }
+);
+
+function totals(rows: readonly ConsolidationRating[]) {
+  const ratings: Record<RecallRating, number> = { Again: 0, Hard: 0, Good: 0, Easy: 0 };
+  let activeDurationMs = 0;
+  for (const row of rows) {
+    ratings[row.rating]++;
+    activeDurationMs += row.activeDurationMs;
+  }
+  return { ratings, scoredCount: rows.length, activeDurationMs, uniqueWordCount: new Set(rows.map(row => row.wordId)).size };
+}
+
+export function createConsolidationService(database: WordFlowDatabase, clock = now, random = Math.random) {
+  const checkpointTables = [database.settings, database.wordbooks, database.wordbookMembers, database.recallCards,
+    database.consolidationSessions];
+  const startTables = [...consolidationCandidateTables(database), database.consolidationSessions];
+  const candidateService = createConsolidationCandidateService(database, clock, random);
+
+  async function requireSession(id: string) {
+    const session = await database.consolidationSessions.get(id);
+    if (!session) throw new ConsolidationError('session-not-found');
+    return session;
+  }
+
+  async function context() {
+    const settings = await readAppSettings(database);
+    const at = clock();
+    return { settings, at: +at, studyDate: studyDateAt(at, settings.dayBoundaryMinutes) };
+  }
+
+  async function inspect(session: ConsolidationSession, settings: AppSettings, studyDate: StudyDate,
+      generation: DataGeneration): Promise<ConsolidationView> {
+    const base = { session, currentStudyDate: studyDate, generation };
+    if (session.completedAt !== null) return { ...base, state: 'completed', current: null };
+    if (!await database.wordbooks.get(session.wordbookId)) return { ...base, state: 'book-deleted', current: null };
+    if (settings.activeWordbookId !== session.wordbookId) return { ...base, state: 'book-changed', current: null };
+
+    const snapshot = new Map(session.snapshot.map(item => [item.wordId, item]));
+    const [members, cards] = await Promise.all([
+      database.wordbookMembers.bulkGet(session.pending.map(id => [session.wordbookId, id])),
+      database.recallCards.bulkGet(session.pending),
+    ]);
+    const pending = session.pending.filter((id, index) => members[index] && cards[index] &&
+      cards[index].firstLearnedAt === snapshot.get(id)?.firstLearnedAt);
+    // Removing a word can shorten the spacing. Another eligible word takes
+    // precedence over consecutive automatic presentation of the last word.
+    if (pending.length > 1 && pending[0] === session.lastWordId && pending[0] !== session.continuedWordId) {
+      pending.push(pending.shift()!);
+    }
+    const eligible = new Set(pending);
+    const adjusted = pending.length === session.pending.length && pending[0] === session.pending[0] ? session
+      : { ...session, pending, repeating: session.repeating.filter(id => eligible.has(id)),
+        continuedWordId: session.continuedWordId === pending[0] ? session.continuedWordId : null };
+    const wordId = pending[0];
+    if (!wordId) return { ...base, session: adjusted, state: 'no-pending-words', current: null };
+    const operationId = consolidationOperationId(session.id, session.position, wordId);
+    if (wordId === session.lastWordId && wordId !== adjusted.continuedWordId) {
+      return { ...base, session: adjusted, state: 'awaiting-continuation', current: null, continuationOperationId: operationId };
+    }
+    return { ...base, session: adjusted, state: 'ready', current: { ...snapshot.get(wordId)!, word: getWordSpelling(wordId), operationId } };
+  }
+
+  async function start(input: StartConsolidation, generation: DataGeneration) {
+    const { settings, at, studyDate } = await context();
+    if (input.wordbookId !== settings.activeWordbookId || !await database.wordbooks.get(input.wordbookId)) {
+      throw new ConsolidationError('book-changed');
+    }
+    if (input.studyDate !== studyDate) throw new ConsolidationError('study-date-changed');
+    const options = consolidationOptions(input);
+    const snapshot = await readConsolidationCandidates(database, settings, studyDate, options, random);
+    if (snapshot.length === 0) return null;
+    const session: ConsolidationSession = { ...options, id: `consolidation:${crypto.randomUUID()}`, wordbookId: input.wordbookId,
+      studyDate, snapshot, pending: snapshot.map(item => item.wordId), repeating: [], position: 0, lastWordId: null,
+      continuedWordId: null, startedAt: at, updatedAt: at, completedAt: null, activeDurationMs: 0 };
+    await database.consolidationSessions.add(session);
+    return inspect(session, settings, studyDate, generation);
+  }
+
+  const startConsolidationSession = trackAppWrite((input: StartConsolidation, generation: DataGeneration) =>
+    runDataWrite(database, generation, startTables, () => start(input, generation)));
+
+  const getConsolidationSession = (id: string) => database.transaction('r', [database.runtimeState, ...checkpointTables], async () => {
+    const { settings, studyDate } = await context();
+    return inspect(await requireSession(id), settings, studyDate, await readDataGeneration(database));
+  });
+
+  const listResumableConsolidationSessions = () => database.transaction('r',
+    [database.settings, database.consolidationSessions], async () => {
+      const { activeWordbookId } = await readAppSettings(database);
+      if (activeWordbookId === null) return [];
+      return database.consolidationSessions.where('[wordbookId+studyDate+updatedAt]')
+        .between([activeWordbookId, '', Dexie.minKey], [activeWordbookId, '\uffff', Dexie.maxKey], true, true)
+        .reverse().filter(row => row.completedAt === null).toArray();
+    });
+
+  const resumeConsolidationSession = trackAppWrite((id: string, generation: DataGeneration, continueOperationId?: string) =>
+    runDataWrite(database, generation, checkpointTables, async () => {
+      const { settings, at, studyDate } = await context();
+      const saved = await requireSession(id);
+      const view = await inspect(saved, settings, studyDate, generation);
+      let next = view.session;
+      if (continueOperationId !== undefined) {
+        if (view.state === 'ready' && view.current.operationId === continueOperationId && saved.continuedWordId === view.current.wordId) {
+          return view;
+        }
+        if (view.state !== 'awaiting-continuation' || view.continuationOperationId !== continueOperationId) {
+          throw new ConsolidationError('stale-operation');
+        }
+        next = { ...next, continuedWordId: next.pending[0] };
+      } else if (view.state === 'no-pending-words') {
+        next = { ...next, completedAt: at };
+      }
+      if (next === saved) return view;
+      next = { ...next, updatedAt: at };
+      await database.consolidationSessions.put(next);
+      return inspect(next, settings, studyDate, generation);
+    }));
+
+  const rateConsolidation = trackAppWrite((input: ScoreConsolidation, generation: DataGeneration) => {
+    const { sessionId, operationId, rating, activeDurationMs = 0 } = input;
+    if (!['Again', 'Hard', 'Good', 'Easy'].includes(rating) || !operationId ||
+        !Number.isSafeInteger(activeDurationMs) || activeDurationMs < 0) throw new ConsolidationError('invalid-input');
+    return runDataWrite(database, generation, [...checkpointTables, database.consolidationRatings], async () => {
+      const prior = await database.consolidationRatings.get(operationId);
+      if (prior) {
+        if (prior.sessionId === sessionId && prior.rating === rating) return prior;
+        throw new ConsolidationError('stale-operation');
+      }
+      const { settings, at, studyDate } = await context();
+      const view = await inspect(await requireSession(sessionId), settings, studyDate, generation);
+      if (view.state !== 'ready' || view.current.operationId !== operationId) throw new ConsolidationError('stale-operation');
+      const { session, current: { wordId } } = view;
+      const row: ConsolidationRating = { id: operationId, sessionId, wordId, position: session.position, rating,
+        studyDate, ratedAt: at, activeDurationMs: Math.min(activeDurationMs, maxRecallPresentationMs) };
+      const pending = session.pending.slice(1);
+      const repeating = new Set(session.repeating);
+      if (rating === 'Again' || (rating === 'Hard' && repeating.has(wordId))) {
+        pending.splice(consolidationGap, 0, wordId);
+        repeating.add(wordId);
+      } else {
+        repeating.delete(wordId);
+      }
+      await database.consolidationRatings.add(row);
+      await database.consolidationSessions.put({ ...session, pending, repeating: [...repeating], position: session.position + 1,
+        lastWordId: wordId, continuedWordId: null, updatedAt: at, completedAt: pending.length === 0 ? at : null,
+        activeDurationMs: session.activeDurationMs + row.activeDurationMs });
+      return row;
+    });
+  });
+
+  const getConsolidationSummary = (id: string) => database.transaction('r',
+    [database.consolidationSessions, database.consolidationRatings], async () => {
+      const session = await requireSession(id);
+      const history = await database.consolidationRatings.where('[sessionId+position]')
+        .between([id, Dexie.minKey], [id, Dexie.maxKey], true, true).toArray();
+      return { session, ...totals(history) };
+    });
+
+  const startNewConsolidationRound = trackAppWrite((id: string, generation: DataGeneration) =>
+    runDataWrite(database, generation, startTables, async () => {
+      const previous = await requireSession(id);
+      if (previous.completedAt === null) throw new ConsolidationError('round-active');
+      return start(previous, generation);
+    }));
+
+  async function getConsolidationDailyStats(from: StudyDate, through: StudyDate) {
+    if (from > through) throw new ConsolidationError('invalid-input');
+    const days = new Map<StudyDate, ConsolidationRating[]>();
+    await database.consolidationRatings.where('studyDate').between(from, through, true, true).each(row => {
+      const rows = days.get(row.studyDate) ?? [];
+      rows.push(row);
+      days.set(row.studyDate, rows);
+    });
+    return [...days].map(([studyDate, rows]) => ({ studyDate, ...totals(rows), roundCount: new Set(rows.map(row => row.sessionId)).size }));
+  }
+
+  return { ...candidateService, startConsolidationSession, getConsolidationSession, listResumableConsolidationSessions,
+    resumeConsolidationSession, rateConsolidation, getConsolidationSummary, startNewConsolidationRound, getConsolidationDailyStats };
+}
+
+export const { startConsolidationSession, getConsolidationSession, listResumableConsolidationSessions,
+  resumeConsolidationSession, rateConsolidation, getConsolidationSummary, startNewConsolidationRound, getConsolidationDailyStats } =
+  createConsolidationService(db);
