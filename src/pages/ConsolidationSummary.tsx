@@ -15,10 +15,11 @@ import {
 } from '../services/consolidation-sessions';
 import styles from './ConsolidationPage.module.css';
 
-export function ConsolidationSummary({ view, busy, refresh }: {
+export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
   view: ConsolidationView;
   busy: boolean;
   refresh: () => void;
+  onStartNewRound: () => void;
 }) {
   const { settings } = useSettings();
   const { state } = useLocation();
@@ -69,10 +70,12 @@ export function ConsolidationSummary({ view, busy, refresh }: {
       </>}
       {launch.error && <InlineMessage tone="error">{launch.error}</InlineMessage>}
       {view.state === 'completed' && (canStart || launch.retrying) && (
-        <Button fullWidth busy={launch.busy} disabled={busy || launch.blocked} onClick={() => void launch.launch(requestId =>
-          studyDate === currentStudyDate
+        <Button fullWidth busy={launch.busy} disabled={busy || launch.blocked} onClick={() => {
+          onStartNewRound();
+          void launch.launch(requestId => studyDate === currentStudyDate
             ? startNewConsolidationRound(id, generation, requestId)
-            : startConsolidationSession({ wordbookId, studyDate: currentStudyDate, selection, order }, generation, requestId))}>
+            : startConsolidationSession({ wordbookId, studyDate: currentStudyDate, selection, order }, generation, requestId));
+        }}>
           {launch.retrying ? '重试开始新一轮' : '开始新一轮'}
         </Button>
       )}

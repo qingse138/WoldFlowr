@@ -19,7 +19,7 @@ import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { usePresentationTimer } from '../hooks/usePresentationTimer';
 import { useSettings } from '../hooks/useSettings';
 import {
-  getConsolidationSession, rateConsolidation, resumeConsolidationSession, type ConsolidationView,
+  ConsolidationError, getConsolidationSession, rateConsolidation, resumeConsolidationSession, type ConsolidationView,
 } from '../services/consolidation-sessions';
 import { DataGenerationError } from '../services/data-generation';
 import { getWordDetails, type WordDetails } from '../services/dictionary';
@@ -35,6 +35,9 @@ function checkpointKey(view: ConsolidationView) {
 }
 
 type CheckpointWrite = { checkpoint: string; run: () => Promise<unknown> };
+type WriteError =
+  | { kind: 'checkpoint'; checkpoint: string; message: string }
+  | { kind: 'stale-operation'; synchronized: boolean };
 
 export function ConsolidationRoundPage() {
   const { sessionId } = useParams();
@@ -47,7 +50,7 @@ function ConsolidationRound({ id }: { id: string }) {
   const generation = useDataGeneration();
   const [view, setView] = useState<ConsolidationView | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
-  const [writeError, setWriteError] = useState<{ checkpoint: string; message: string } | null>(null);
+  const [writeError, setWriteError] = useState<WriteError | null>(null);
   const [busy, setBusy] = useState(false);
   const locked = useRef(false);
   const refreshQueued = useRef(false);
@@ -74,7 +77,11 @@ function ConsolidationRound({ id }: { id: string }) {
           savedAwaitingRead.current = true;
         } catch (reason) {
           if (reason instanceof DataGenerationError) throw reason;
-          if (alive.current) setWriteError({ checkpoint: write.checkpoint, message: describeConsolidationError(reason) });
+          if (alive.current) {
+            setWriteError(reason instanceof ConsolidationError && reason.code === 'stale-operation'
+              ? { kind: 'stale-operation', synchronized: false }
+              : { kind: 'checkpoint', checkpoint: write.checkpoint, message: describeConsolidationError(reason) });
+          }
         }
       }
       const next = await getConsolidationSession(id);
@@ -83,7 +90,12 @@ function ConsolidationRound({ id }: { id: string }) {
       if (alive.current) {
         setView(next);
         setReadError(null);
-        setWriteError(previous => previous?.checkpoint === checkpointKey(next) ? previous : null);
+        setWriteError(previous => {
+          if (previous?.kind === 'stale-operation') {
+            return previous.synchronized ? previous : { ...previous, synchronized: true };
+          }
+          return previous?.checkpoint === checkpointKey(next) ? previous : null;
+        });
       }
     } catch (reason) {
       if (alive.current) {
@@ -116,7 +128,14 @@ function ConsolidationRound({ id }: { id: string }) {
         <Button variant="plain" compact disabled={busy} onClick={exit}>退出练习</Button>
       } />
       <div className={styles.page}>
-        {writeError && <InlineMessage tone="error">{writeError.message}</InlineMessage>}
+        {writeError?.kind === 'checkpoint' && <InlineMessage tone="error">{writeError.message}</InlineMessage>}
+        {writeError?.kind === 'stale-operation' && (
+          <InlineMessage tone="error">
+            {writeError.synchronized && view
+              ? '本轮进度已变化，本次操作未生效，已同步最新进度。'
+              : '本轮进度已变化，本次操作未生效。'}
+          </InlineMessage>
+        )}
         {readError && <InlineMessage tone="error">{readError}</InlineMessage>}
         {!view && (readError
           ? <Button variant="secondary" busy={busy} onClick={() => void refresh()}>重新读取断点</Button>
@@ -160,7 +179,7 @@ function ConsolidationRound({ id }: { id: string }) {
           <InlineMessage tone="warning">当前单词本已切换。原断点已保留，请回到<Link to="/">首页</Link>切回原词本后续练。</InlineMessage>
         )}
         {(view?.state === 'completed' || view?.state === 'book-deleted') && (
-          <ConsolidationSummary view={view} busy={busy} refresh={refresh} />
+          <ConsolidationSummary view={view} busy={busy} refresh={refresh} onStartNewRound={() => setWriteError(null)} />
         )}
         <p className={styles.remainingRow}>{consolidationNotice}</p>
       </div>

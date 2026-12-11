@@ -40,6 +40,129 @@ async function seedOneConsolidationWord(page: Page, url: string) {
   return page.url();
 }
 
+async function openRoundInTwoPages(first: Page, second: Page, url: string) {
+  const roundUrl = await seedOneConsolidationWord(first, url);
+  await second.clock.setFixedTime(new Date('2026-12-10T13:00:00'));
+  await second.goto(roundUrl);
+  await expect(second.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
+  for (const page of [first, second]) {
+    await page.getByRole('button', { name: '显示释义' }).click();
+    await expect(page.getByRole('button', { name: '不认识', exact: true })).toBeEnabled();
+  }
+  await first.getByRole('button', { name: '不认识', exact: true }).click();
+  await expect(first.getByRole('button', { name: '继续巩固' })).toBeEnabled();
+}
+
+async function submitFromOldPresentation(page: Page, rating: string) {
+  // Bringing this tab forward would refresh its old presentation before submission.
+  const button = page.getByRole('button', { name: rating, exact: true });
+  await expect(button).toBeEnabled();
+  await button.evaluate((element: HTMLButtonElement) => {
+    if (element.disabled) throw new Error('Expected the original presentation to be actionable');
+    element.click();
+  });
+}
+
+const conflictMessage = '本轮进度已变化，本次操作未生效';
+const synchronizedConflict = `${conflictMessage}，已同步最新进度。`;
+
+for (const failRead of [false, true]) {
+  test(`跨页过期评分保留反馈${failRead ? '（首次重读失败）' : '（直接同步）'}`, async ({ page, context, pages }) => {
+    pages.dictionary = buildRealDictFixture();
+    const peer = await context.newPage();
+    await openRoundInTwoPages(page, peer, pages.url);
+    const before = await readLearningData(page);
+    expect(Object.keys(before.stores)).toHaveLength(13);
+    expect(before.stores.consolidationRatings).toMatchObject([{ position: 0, rating: 'Again', wordId: 'word:v1:abandon' }]);
+    expect(before.stores.consolidationSessions).toMatchObject([{ position: 1, continuedWordId: null }]);
+
+    const conflict = peer.getByRole('alert').filter({ hasText: conflictMessage });
+    if (failRead) {
+      await peer.evaluate(() => {
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (key) {
+          if (this.name === 'user3_consolidationSessions' && this.transaction.mode === 'readonly') {
+            throw new DOMException('Injected checkpoint read failure after conflict', 'UnknownError');
+          }
+          return get.call(this, key);
+        };
+        Reflect.set(window, 'allowConsolidationRead', () => { IDBObjectStore.prototype.get = get; });
+      });
+    }
+    await submitFromOldPresentation(peer, '熟练');
+    if (failRead) {
+      const retryRead = peer.getByRole('button', { name: '重新读取断点' });
+      await expect(retryRead).toBeEnabled();
+      await expect(conflict).toContainText(conflictMessage);
+      await expect(conflict).not.toContainText('已同步最新进度');
+      await expect(peer.getByText(/操作已保存/)).toHaveCount(0);
+      expect(await readLearningData(peer)).toEqual(before);
+      await peer.evaluate(() => { Reflect.get(window, 'allowConsolidationRead')(); });
+      await retryRead.click();
+    }
+
+    const continuation = peer.getByRole('button', { name: '继续巩固' });
+    await expect(continuation).toBeEnabled();
+    await expect(conflict).toHaveText(synchronizedConflict);
+    await lockStore(peer, 'consolidationSessions');
+    try {
+      await peer.bringToFront();
+      await peer.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await expect(continuation).toBeDisabled();
+      await expect(conflict).toHaveText(synchronizedConflict);
+    } finally {
+      await releaseStore(peer);
+    }
+    await expect(continuation).toBeEnabled();
+    await expect(conflict).toHaveText(synchronizedConflict);
+    expect(await readLearningData(peer)).toEqual(before);
+
+    await continuation.click();
+    await expect(peer.getByRole('button', { name: '显示释义' })).toBeEnabled();
+    await expect(conflict).toHaveCount(0);
+    const after = await readLearningData(peer);
+    expect(after.stores.consolidationRatings).toEqual(before.stores.consolidationRatings);
+    expect(after.stores.consolidationSessions).toMatchObject([{ position: 1, continuedWordId: 'word:v1:abandon' }]);
+  });
+}
+
+test('同档评分可安全重放，数据代次变化后拒绝旧题评分', async ({ page, context, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  const peer = await context.newPage();
+  await openRoundInTwoPages(page, peer, pages.url);
+  const afterFirstRating = await readLearningData(page);
+  await submitFromOldPresentation(peer, '不认识');
+  const continuation = peer.getByRole('button', { name: '继续巩固' });
+  await expect(continuation).toBeEnabled();
+  await expect(peer.getByRole('alert')).toHaveCount(0);
+  expect(await readLearningData(peer)).toEqual(afterFirstRating);
+
+  await continuation.click();
+  await peer.getByRole('button', { name: '显示释义' }).click();
+  const beforeGenerationChange = await readLearningData(peer);
+  const nextGeneration = beforeGenerationChange.generation! + 1;
+  // Emulate a completed restore with no notification to the older page.
+  await page.evaluate(generation => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('runtimeState3', 'readwrite');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+      tx.objectStore('runtimeState3').put({ id: 'generation', value: generation });
+    };
+  }), nextGeneration);
+  await submitFromOldPresentation(peer, '熟练');
+  const staleGeneration = peer.getByRole('alert').filter({ hasText: '数据已恢复，旧操作未执行' });
+  await expect(staleGeneration).toBeVisible();
+  await expect(peer.getByRole('button', { name: '熟练', exact: true })).toHaveCount(0);
+  await expect(peer.getByText(conflictMessage, { exact: false })).toHaveCount(0);
+  await peer.getByRole('button', { name: '重新读取断点' }).click();
+  await expect(staleGeneration).toBeVisible();
+  expect(await readLearningData(peer)).toEqual({ ...beforeGenerationChange, generation: nextGeneration });
+});
+
 test('待提交评分遇前台补读与存储失败时保留提示，并由用户重试', async ({ page, pages }) => {
   pages.dictionary = buildRealDictFixture();
   await seedOneConsolidationWord(page, pages.url);
