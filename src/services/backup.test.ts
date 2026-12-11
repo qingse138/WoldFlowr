@@ -18,6 +18,7 @@ import { createRecallQueueService } from './recall-queue';
 import { createRecallResetService } from './recall-reset';
 import { createRecallSessionService } from './recall-sessions';
 import { createSettingsService } from './settings';
+import { createSpellingRequestId, createSpellingSessionService } from './spelling-sessions';
 import { createWordImportService } from './word-import';
 import { createWordbookService } from './wordbooks';
 import { isImportPlaceholder } from './dictionary-data';
@@ -55,8 +56,7 @@ async function seedLearning(database: WordFlowDatabase, name: string) {
   await recall.rateRecall({ sessionId: session.session.id, operationId: session.current.operationId,
     rating: 'Good', activeDurationMs: 12_345 });
 
-  // Spelling business logic is a later phase. Use the existing public row types
-  // and scheduler to exercise persistence of spelling reviews and checkpoints.
+  // Seed a legacy spelling checkpoint without any 3A metadata.
   const adapter = await createFsrsAdapter();
   const fsrs = adapter.review(wordId, adapter.newCard(wordId, at), 'Good', at);
   const studyDate = studyDateAt(at);
@@ -99,9 +99,10 @@ async function prepare() {
   return receiver.prepareRestore(await receiver.validateBackup(file.text));
 }
 
-async function legacyFile(text: string, version: 1 | 2) {
+async function legacyFile(text: string, version: 1 | 2 | 3) {
   const { integrity, counts, tables, ...header } = JSON.parse(text) as Document;
-  const oldNames = backupTableNames.filter(name => name !== 'consolidationSessions' && name !== 'consolidationRatings');
+  const oldNames = version === 3 ? backupTableNames
+    : backupTableNames.filter(name => name !== 'consolidationSessions' && name !== 'consolidationRatings');
   const payload = { ...header, formatVersion: version, databaseVersion: version,
     counts: Object.fromEntries(oldNames.map(name => [name, counts[name]])),
     tables: Object.fromEntries(oldNames.map(name => [name, tables[name]])) };
@@ -212,6 +213,76 @@ describe('complete backup and atomic restore', () => {
       rating: 'Good' }, ready.generation)).rejects.toMatchObject({ code: 'generation-changed' });
     expect(await readStores(target)).toEqual(await readStores(source));
     expect(Object.hasOwn((await target.customWords.get(wordId))!, 'definition')).toBe(true);
+  });
+
+  it.each([1, 2, 3] as const)('restores legal v%i spelling rows and continues the legacy checkpoint', async version => {
+    await seedLearning(source, '历史拼写');
+    const before = await readStores(source);
+    const old = await legacyFile((await origin.exportBackup()).text, version);
+    const validated = await receiver.validateBackup(old);
+    expect(validated.preview).toMatchObject({ formatVersion: version, databaseVersion: version });
+    await expect(receiver.restoreBackup(await receiver.prepareRestore(validated), true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(before);
+    const spelling = createSpellingSessionService(target, clock);
+    const view = await spelling.resumeSpellingSession('spelling-session', 1);
+    if (view.state !== 'ready') throw new Error('Expected a legacy checkpoint');
+    expect(view.session).not.toHaveProperty('spelling');
+    expect(view.current.wordId).toBe('word:v1:Beta');
+    expect((await spelling.getDailySpellingPlan()).completed).toBe(0);
+    const input = { sessionId: view.session.id, operationId: view.current.operationId, answer: 'Beta', activeDurationMs: 100 };
+    await spelling.getSpellingHint(input, 'length', view.generation);
+    expect((await spelling.submitSpellingAnswer(input, view.generation)).review.rating).toBe('Hard');
+    expect(await spelling.getSpellingSummary(view.session.id)).toMatchObject({
+      scoredCount: 2, activeDurationMs: 556, session: { status: 'completed', spelling: { request: null, hintsUsed: [] } },
+    });
+    await expect(receiver.exportBackup()).resolves.toBeDefined();
+  });
+
+  it('round-trips the 3A scheduler, mastery, history, hints and cursor, rejecting the old generation after restore', async () => {
+    const { id } = await seedLearning(source, '新版拼写');
+    const spelling = createSpellingSessionService(source, clock);
+    const start = (wordIds: readonly [typeof wordId] | readonly [typeof wordId, 'word:v1:Beta']) =>
+      spelling.startSpellingSession({ wordIds, wordbookId: id, studyDate: studyDateAt(at),
+        requestId: createSpellingRequestId(), prompt: 'dictation', selection: 'manual' }, 0);
+    const first = await start([wordId, 'word:v1:Beta']);
+    const second = await start([wordId]);
+    if (first?.state !== 'ready' || second?.state !== 'ready') throw new Error('Expected a new checkpoint');
+    for (const view of [first, second]) {
+      await spelling.submitSpellingAnswer({ sessionId: view.session.id, operationId: view.current.operationId,
+        answer: '  ALPHA  ', activeDurationMs: 300 }, 0);
+    }
+    const waiting = await spelling.getSpellingSession(first.session.id);
+    if (waiting.state !== 'ready') throw new Error('Expected the pending Beta checkpoint');
+    const input = { sessionId: first.session.id, operationId: waiting.current.operationId, answer: 'Beta' };
+    await spelling.getSpellingHint(input, 'first-letter', 0);
+    const file = await origin.exportBackup();
+    const validated = await receiver.validateBackup(file.text);
+    expect(validated.preview).toMatchObject({ formatVersion: 4, databaseVersion: 3 });
+    await expect(receiver.restoreBackup(await receiver.prepareRestore(validated), true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(await readStores(source));
+    expect(await target.spellingCards.get(wordId)).toMatchObject({ status: 'mastered', consecutiveFirstTryWithoutHints: 3,
+      fsrs: { reps: 3 } });
+    const resumed = createSpellingSessionService(target, clock);
+    await expect(resumed.submitSpellingAnswer(input, 0)).rejects.toMatchObject({ code: 'generation-changed' });
+    const view = await resumed.resumeSpellingSession(first.session.id, 1);
+    expect(view).toMatchObject({ state: 'ready', current: { ...waiting.current, hintsUsed: ['first-letter'] },
+      session: { position: 1, activeDurationMs: 300 } });
+    const retried = await resumed.submitSpellingAnswer(input, view.generation);
+    expect(retried.review).toMatchObject({ rating: 'Hard', submission: { hintsUsed: ['first-letter'] } });
+    expect(await resumed.getSpellingSummary(first.session.id)).toMatchObject({ scoredCount: 2, activeDurationMs: 300 });
+
+    for (const corrupt of [
+      (payload: Omit<Document, 'integrity'>) => { payload.tables.spellingReviews.find(row => row.submission)!.rating = 'Hard'; },
+      (payload: Omit<Document, 'integrity'>) => { payload.tables.spellingReviews.find(row => row.submission)!.submission!.activeDurationMs++; },
+      (payload: Omit<Document, 'integrity'>) => { payload.tables.spellingReviews.find(row => row.submission)!.submission!.source = 'daily'; },
+      (payload: Omit<Document, 'integrity'>) => { payload.formatVersion = 3; },
+    ]) {
+      const { integrity, ...payload } = JSON.parse(file.text) as Document;
+      corrupt(payload);
+      await expect(receiver.validateBackup(JSON.stringify({ ...payload,
+        integrity: { ...integrity, sha256: await backupDigest(payload) },
+      }))).rejects.toMatchObject({ code: 'invalid-data' });
+    }
   });
 
   it('round-trips explicit undefined custom fields and detects removal of just those own properties', async () => {

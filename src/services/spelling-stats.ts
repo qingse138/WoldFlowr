@@ -11,6 +11,20 @@ export interface SpellingStatisticsOptions {
   through?: StudyDate;
 }
 
+export interface SpellingReviewTotals {
+  ratings: Record<SpellingRating, number>;
+  scoredCount: number;
+  correctCount: number;
+  uniqueWordCount: number;
+  activeDurationMs: number;
+  accuracy: number | null;
+}
+
+export interface SpellingStatistics extends SpellingReviewTotals {
+  statuses: Record<SpellingStatus, number>;
+  days: Array<SpellingReviewTotals & { studyDate: StudyDate }>;
+}
+
 function reviewTally() {
   const words = new Set<WordId>();
   const ratings: Record<SpellingRating, number> = { Again: 0, Hard: 0, Good: 0 };
@@ -22,7 +36,7 @@ function reviewTally() {
       ratings[row.rating]++;
       activeDurationMs += row.submission?.activeDurationMs ?? 0;
     },
-    totals() {
+    totals(): SpellingReviewTotals {
       const correctCount = ratings.Hard + ratings.Good;
       const scoredCount = correctCount + ratings.Again;
       return { ratings, scoredCount, correctCount, uniqueWordCount: words.size, activeDurationMs,
@@ -38,7 +52,7 @@ export function summarizeSpellingReviews(reviews: readonly SpellingReview[]) {
 }
 
 export function createSpellingStatisticsService(database: WordFlowDatabase) {
-  function getSpellingStatistics({ wordbookId, from, through }: SpellingStatisticsOptions = {}) {
+  function getSpellingStatistics({ wordbookId, from, through }: SpellingStatisticsOptions = {}): Promise<SpellingStatistics> {
     if ([from, through].some(day => day !== undefined && !/^\d{4}-\d{2}-\d{2}$/u.test(day)) ||
         (from && through && from > through)) throw new SpellingError('invalid-input');
     return database.transaction('r', [database.wordbooks, database.wordbookMembers, database.spellingCards, database.spellingReviews],

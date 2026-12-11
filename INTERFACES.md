@@ -11,7 +11,7 @@
 | 单词本与成员 | `Wordbook`、`WordbookMember` |
 | FSRS 状态 | `FsrsMemoryState`、`FsrsCardState` |
 | 背诵 | `RecallRating`、`RecallCard`、`RecallTask`、`RecallReview` |
-| 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview` |
+| 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview`、`SpellingTrainingOptions`、`SpellingCheckpoint`、`SpellingSubmission` |
 | 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`、`LearningScope`、`SpellingMode` |
 | 设置 | `AppSettings` |
 | 完整备份与恢复 | `BackupTables`、`BackupPreview`、`BackupFile`、`ValidatedBackup`、`RestorePreparation`、`RestoreResult`（`src/types/backup.ts`） |
@@ -320,9 +320,11 @@ subscribeDataRestore(listener: () => void): () => void
 - `BackupError.code` 区分 `invalid-json`、`invalid-format`、`incompatible-version`、`invalid-data`、`integrity-mismatch`、`integrity-unavailable` 和 `confirmation-required`。存储错误通过 Promise 拒绝传递。完整性依赖 HTTPS 或本机安全上下文提供的 Web Crypto。
 - 单例服务在恢复事务提交后通过 `subscribeDataRestore` 通知本页，并通过 BroadcastChannel 通知同源、同存储分区内支持该协议的标签页。界面将内容和设置重新载入，已打开的背诵路由返回首页，可由用户继续恢复后的会话。恢复与确认备份时间的写入接入应用更新保护。
 
-### 文件格式 v3 及 v1/v2 兼容
+### 文件格式 v4 及 v1–v3 兼容
 
-- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 3`、`databaseVersion: 3`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。版本号独立递增，应用版本用于显示来源。v1/v1 和 v2/v2 文件按原始信封校验后也可恢复。
+- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 4`、`databaseVersion: 3`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。v1/v1、v2/v2 和 v3/v3 文件均按原始信封校验后恢复。
+- v4 保存拼写会话的可选 `spelling` 及拼写流水的可选 `submission`。校验新答案、提示、评分、累计用时、来源与游标位置的一致性。旧格式保留卡片、流水和会话原值，并沿用缺省行为。源版本 v1–v3 只接受原格式的字段。
+- 3A 与正式 2H 共用 Dexie v3。2H 的背诵、词本和设置可继续使用同一库。2H 的备份校验发现新版拼写字段时会拒绝导出或生成保护备份，已生成旧保护备份的恢复也会在事务内拒绝替换。已有 3A 记录时，用 3A 或更新构建导出和恢复。源文件为 v4 时，旧备份服务报告版本不兼容。
 - 新文件包含 `consolidationSessions` 和 `consolidationRatings`。校验包含队列、断点、操作 ID、逐次评分和用时一致性。零评分断点的待办队列必须是已保存快照的有序子序列，允许移除失效项，随机模式也沿用快照原顺序。`BackupPreview.includesConsolidation` 表示源文件是否包含两张表。旧文件预览显示两项均为零，实际全量恢复会清空本机对应表。保护快照保留本机两张表。
 - `tables` 与 `counts` 均使用 13 个表名。记录按 IndexedDB 主键顺序导出，表可为空。现有词本约束仅适用于成员和当前词本设置，历史会话可引用已删除的词本，评分可引用已重置卡片的单词。词条标识可来自另一版本的词典。
   `customWords`、`wordNotes`、`wordbooks`、`wordbookMembers`、`recallCards`、`recallReviews`、`spellingCards`、`spellingReviews`、`dailyPlans`、`learningSessions`、`settings`、`consolidationSessions`、`consolidationRatings`。
@@ -385,6 +387,36 @@ if (view?.state === 'ready') {
 - 后台背诵新增记录不会加入现有轮次。待办词已移除或背诵卡首次学习时间发生变化时跳过。若待办全部失效，读取显示 `no-pending-words`，显式恢复会保存完成状态。Again 后优先间隔三个其他词，待办不足时允许提前。独剩重复项要明确继续。重复中的 Hard 继续排队，Good 和 Easy 退出重现。
 - 所有巩固写入必须使用形成意图时的 `generation`。迁移保持代次，恢复推进代次，旧写入返回 `generation-changed`。巩固不调用 FSRS 调度器，也不写入原背诵或拼写数据。
 - `startConsolidationSession` 和 `startNewConsolidationRound` 当前均不承诺幂等。并发调用或重试可能创建多个独立会话。阶段 5B 正式界面接入前必须明确创建请求重试及重复点击的处理契约。
+
+## 独立拼写
+
+从 `src/services/spelling-sessions.ts` 导入公开服务，从 `src/types/spelling.ts` 导入训练选项、出题方式及提示类型。
+
+```ts
+getSpellingCandidates(options: SpellingTrainingOptions): Promise<SpellingCandidates>
+getDailySpellingPlan(): Promise<DailySpellingPlan & { generation: DataGeneration }>
+updateDailySpellingPlan(target: number, expectedStudyDate: StudyDate, generation: DataGeneration): Promise<DailySpellingPlan & { generation: DataGeneration }>
+createSpellingRequestId(): string
+startSpellingSession(input: StartSpelling, generation: DataGeneration): Promise<SpellingSessionView | null>
+getSpellingSession(id: string): Promise<SpellingSessionView>
+getSpellingHint(input: SpellingOperation, kind: SpellingHintKind, generation: DataGeneration): Promise<{ operationId: string; hint: SpellingHint; hintsUsed: SpellingHintKind[] }>
+submitSpellingAnswer(input: SubmitSpelling, generation: DataGeneration): Promise<{ review: SpellingReview; expected: string; comparison: SpellingComparison }>
+leaveSpellingSession(id: string, generation: DataGeneration): Promise<SpellingSessionView>
+resumeSpellingSession(id: string, generation: DataGeneration): Promise<SpellingSessionView>
+listResumableSpellingSessions(): Promise<{ generation: DataGeneration; sessions: SpellingSession[] }>
+getSpellingSummary(id: string): Promise<SpellingSummary>
+getSpellingStatistics(options?: SpellingStatisticsOptions): Promise<SpellingStatistics>
+```
+
+- `SpellingTrainingOptions.prompt` 是 `translation` 或 `dictation`。选词 `selection` 支持 `daily`、`randomLearned`、`unpracticed`、`incorrect`、`manual`。可传正整数 `limit`。手动模式传 `wordIds`，按请求顺序去重并取当前本成员。已背诵按背诵卡的首次学习时间判断，随机训练用均匀洗牌。错词训练取最新结果为错误的卡片，按其最近评分时间倒序。
+- 候选返回当前 `wordbookId`、`generation`、`plan`、`wordIds` 和 `unavailableWordIds`。释义采用个人或内置释义的首个非空行。缺少释义的候选列入 `unavailableWordIds`，可以重新请求听写。已入队的释义随后缺失时，题目返回带 `fallback: 'translation-unavailable'` 的听写信息。调用方在点击时将听写题的 `pronunciation` 交给 `src/services/pronunciation.ts` 的 `playWordPronunciation`。该服务默认使用现有设备本地英音、美音，可注入其他音源。
+- 每日目标取当日计划、默认目标或 0。更新时保留新词、背诵复习目标和既有流水。普通每日评分按实际学习日和 `WordId` 全局去重。每日候选优先取已到期卡，按 FSRS 可提取性、到期时间、单词标识排序，再按词本顺序补未拼写词。已学未到期的卡片不加入普通每日任务。选词范围为 `daily` 以外的训练无此额度限制。
+- `StartSpelling` 在选项之外接收 `requestId`、`wordbookId` 和 `studyDate`。为一次开始动作生成一个请求 ID 并保留原代次。相同请求重试返回同一会话的当前状态，参数冲突返回 `request-conflict`。有意开始另一轮使用新 ID。空候选返回 `null` 且不创建会话，该 ID 再次请求会重新取候选。首次开始在写事务内校验当前本和学习日。
+- 新会话的 `queue` 是固定的 `WordId[]`。读取当前题为只读操作。恢复或离开会保存跳过失效项后的游标。移出成员后跳过其未答项，已跳过的项即使重新加入也不会倒退。切本返回 `book-changed`，调回原本可续学。删除原本返回 `book-deleted`，保留断点和历史。跨本共享卡片及流水。普通每日断点会跳过当天已计入完成量或变为未到期的词，额度不足时返回 `quota-reached`，额度恢复后可继续。起始日随会话保留，流水使用评分时的学习日。
+- 题目带不透明的 `operationId`，提交与提示都传该 ID、`sessionId` 和原代次。提示 `first-letter`、`length`、`partial-letters` 在返回前持久化，同类提示重复请求无额外写入。答案比较仅忽略首尾空白和大小写，错误对比使用规范化后字符串的 Unicode 码点下标。显式提交空答案会得到全遗漏和 Again。提示后答对映射 Hard，未提示答对映射 Good。Again 和 Hard 将连续次数归零，第三次连续 Good 后状态为 `mastered`。
+- 同一队列项仅接受一次答案。重复提交相同规范化答案返回最初的结果，改答返回 `stale-operation`，时长采用首次成功提交值。核心校验代次、提示和游标并写入卡片、流水和断点。FSRS 在事务外初始化，事务内确认记忆保持率后计算调度。初始化期间保持率变动返回 `settings-changed`，可用同一代次重新发起同一提交。
+- 调用方提交单题累计有效前台毫秒数，按每题最多 60,000 ms 记入已评分流水与会话，未评分停留不入账。会话总结提供评分分布、次数、去重词数、正确率和累计有效用时。独立统计支持 `from`、`through` 两端包含及可选 `wordbookId`，返回当前卡片状态计数、区间评分汇总和逐日汇总。按本统计取当前成员的全局拼写状态及历史，全局统计保留已删除成员或词本的卡片和历史。
+- 保留 `SpellingMode` 六个旧值。新会话在旧字段写入与题型相同的 `translation` 或 `dictation`，选词范围另存在 `spelling.request`。旧会话没有提示信息，继续时起始提示为空、旧听写方式保留，其他旧模式使用释义或听写回退。既有流水保留评分，缺少来源时不计入每日额度，缺少逐题用时的历史只在原会话中保留累计时长。
 
 ## 每日计划与首页
 

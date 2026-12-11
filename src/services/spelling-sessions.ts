@@ -22,9 +22,12 @@ import {
   createSpellingQueueService, isDailySpellingCandidate, readSpellingDay, selectSpellingWords, spellingDayTables,
   spellingOptions, spellingQueueTables, SpellingError,
 } from './spelling-queue';
-import { summarizeSpellingReviews } from './spelling-stats';
+import { summarizeSpellingReviews, type SpellingReviewTotals } from './spelling-stats';
 
 export { SpellingError } from './spelling-queue';
+export type { SpellingComparison, SpellingHint } from '../lib/spelling';
+export type { DailySpellingPlan, SpellingCandidates } from './spelling-queue';
+export type { SpellingStatistics, SpellingStatisticsOptions } from './spelling-stats';
 
 export type StartSpelling = SpellingTrainingOptions & {
   requestId: string;
@@ -40,6 +43,10 @@ export interface SpellingOperation {
 export interface SubmitSpelling extends SpellingOperation {
   answer: string;
   activeDurationMs?: number;
+}
+
+export interface SpellingSummary extends SpellingReviewTotals {
+  session: SpellingSession;
 }
 
 export interface SpellingQuestion {
@@ -258,12 +265,13 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
     return feedback(review);
   });
 
-  const getSpellingSummary = (id: string) => database.transaction('r', [database.learningSessions, database.spellingReviews], async () => {
-    const session = await requireSession(id);
-    const reviews = await database.spellingReviews.where('[sessionId+reviewedAt]')
-      .between([id, Dexie.minKey], [id, Dexie.maxKey], true, true).toArray();
-    return { session, ...summarizeSpellingReviews(reviews), activeDurationMs: session.activeDurationMs };
-  });
+  const getSpellingSummary = (id: string): Promise<SpellingSummary> =>
+    database.transaction('r', [database.learningSessions, database.spellingReviews], async () => {
+      const session = await requireSession(id);
+      const reviews = await database.spellingReviews.where('[sessionId+reviewedAt]')
+        .between([id, Dexie.minKey], [id, Dexie.maxKey], true, true).toArray();
+      return { session, ...summarizeSpellingReviews(reviews), activeDurationMs: session.activeDurationMs };
+    });
 
   return { ...queue, startSpellingSession, getSpellingSession, getSpellingHint, submitSpellingAnswer,
     resumeSpellingSession, leaveSpellingSession: resumeSpellingSession, listResumableSpellingSessions, getSpellingSummary };
