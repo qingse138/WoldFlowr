@@ -132,6 +132,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     });
 
     const boundarySelect = screen.getByLabelText('学习日切换时间') as HTMLSelectElement;
+    await vi.waitFor(() => expect(boundarySelect.disabled).toBe(false));
     expect(boundarySelect.value).toBe('240');
     await user.selectOptions(boundarySelect, '300');
     await vi.waitFor(async () => {
@@ -139,6 +140,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     });
 
     const acrossSwitch = screen.getByRole('switch', { name: '复习所有单词本的到期单词' });
+    await vi.waitFor(() => expect((acrossSwitch as HTMLButtonElement).disabled).toBe(false));
     expect(acrossSwitch.getAttribute('aria-checked')).toBe('false');
     await user.click(acrossSwitch);
     await vi.waitFor(async () => {

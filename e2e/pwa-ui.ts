@@ -1,5 +1,10 @@
 import { expect, type Page } from '@playwright/test';
 import { userTableNames } from '../src/db/database';
+import type { ConsolidationHarness } from './consolidation-harness';
+
+declare global {
+  interface Window { wordFlowConsolidationTest: ConsolidationHarness }
+}
 
 export const software = (page: Page) => page.getByRole('region', { name: '软件与离线' });
 export const checkUpdate = (page: Page) => software(page).getByRole('button', { name: '检查软件更新' });
@@ -33,20 +38,33 @@ export async function rateFirstWord(page: Page) {
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
 }
 
+export async function beginConsolidation(page: Page, script: string) {
+  await page.addScriptTag({ content: script });
+  return page.evaluate(async () => {
+    const service = window.wordFlowConsolidationTest;
+    const { wordbookId, studyDate, generation } = await service.getConsolidationCandidates();
+    if (!wordbookId) throw new Error('Expected a current book');
+    const view = await service.startConsolidationSession({ wordbookId, studyDate }, generation);
+    if (view?.state !== 'ready') throw new Error('Expected a consolidation presentation');
+    return view;
+  });
+}
+
 export async function readLearningData(page: Page, legacy = false) {
   return page.evaluate(({ names, legacy }) => new Promise<{ version: number; generation: number | null; stores: Record<string, unknown[]> }>((done, reject) => {
     const open = indexedDB.open('WordFlow');
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const hasGeneration = db.objectStoreNames.contains('runtimeState');
-      const stores = names.map(name => hasGeneration && !legacy ? 'user2_' + name : name);
-      const transaction = db.transaction(hasGeneration ? [...stores, 'runtimeState'] : stores, 'readonly');
-      const requests = stores.map((name) => transaction.objectStore(name).getAll());
-      const generation = hasGeneration ? transaction.objectStore('runtimeState').get('generation') : null;
+      const prefix = legacy || db.version < 20 ? '' : db.version < 30 ? 'user2_' : 'user3_';
+      const runtime = db.version < 20 ? null : db.version < 30 ? 'runtimeState' : 'runtimeState3';
+      const stores = names.map(name => prefix + name).filter(name => db.objectStoreNames.contains(name));
+      const transaction = db.transaction(runtime ? [...stores, runtime] : stores, 'readonly');
+      const requests = new Map(stores.map(name => [name, transaction.objectStore(name).getAll()]));
+      const generation = runtime ? transaction.objectStore(runtime).get('generation') : null;
       transaction.oncomplete = () => {
         done({ version: db.version, generation: generation?.result?.value ?? null,
-          stores: Object.fromEntries(names.map((name, i) => [name, requests[i].result])) });
+          stores: Object.fromEntries(names.map(name => [name, requests.get(prefix + name)?.result ?? []])) });
         db.close();
       };
       transaction.onabort = () => {
@@ -63,7 +81,8 @@ export function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'l
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const name = db.objectStoreNames.contains('runtimeState') ? 'user2_' + storeName : storeName;
+      const prefix = db.version < 20 ? '' : db.version < 30 ? 'user2_' : 'user3_';
+      const name = prefix + storeName;
       const transaction = db.transaction(name, 'readwrite');
       const store = transaction.objectStore(name);
       let locked = true;
