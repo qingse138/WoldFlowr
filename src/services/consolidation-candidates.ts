@@ -23,7 +23,7 @@ export interface ConsolidationCandidates extends Required<ConsolidationOptions> 
 
 export class ConsolidationError extends Error {
   constructor(readonly code: 'invalid-input' | 'book-changed' | 'study-date-changed' |
-    'session-not-found' | 'round-active' | 'stale-operation') {
+    'session-not-found' | 'round-active' | 'stale-operation' | 'request-conflict') {
     super(code);
     this.name = 'ConsolidationError';
   }

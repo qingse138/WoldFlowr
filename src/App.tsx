@@ -7,6 +7,8 @@ import { DictionaryProvider } from './hooks/useDictionaryStatus';
 import { SettingsProvider, useSettings } from './hooks/useSettings';
 import { WordbooksProvider, useWordbooks } from './hooks/useWordbooks';
 import { CustomWordEditorPage } from './pages/CustomWordEditorPage';
+import { ConsolidationPage } from './pages/ConsolidationPage';
+import { ConsolidationRoundPage } from './pages/ConsolidationRoundPage';
 import { HomePage } from './pages/HomePage';
 import { ImportPage } from './pages/ImportPage';
 import { RecallStudyPage } from './pages/RecallStudyPage';
@@ -36,7 +38,8 @@ function UserDataRoutes() {
   const previousRevision = useRef(revision);
   const restored = previousRevision.current !== revision;
   const { pathname } = useLocation();
-  const returnToHome = restored && (pathname === '/study' || pathname.startsWith('/study/'));
+  const returnToHome = restored && (pathname === '/study' || pathname.startsWith('/study/') ||
+    pathname === '/consolidation' || pathname.startsWith('/consolidation/'));
   useEffect(() => {
     if (restored && !returnToHome) previousRevision.current = revision;
   }, [restored, returnToHome, revision]);
@@ -63,6 +66,8 @@ function UserDataRoutes() {
               <Route path="books/:bookId/import" element={<ImportPage />} />
               <Route path="study/:sessionId/summary" element={<RecallSummaryPage />} />
               <Route path="study/:sessionId?" element={<RecallStudyPage />} />
+              <Route path="consolidation" element={<ConsolidationPage />} />
+              <Route path="consolidation/:sessionId" element={<ConsolidationRoundPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
           </Routes>

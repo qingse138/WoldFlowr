@@ -9,6 +9,7 @@ export function NavBar({
   fallbackPath = '/',
   showBack = true,
   backLabel = '返回',
+  onBack,
   trailing,
 }: {
   title?: string;
@@ -16,6 +17,7 @@ export function NavBar({
   fallbackPath?: string;
   showBack?: boolean;
   backLabel?: string;
+  onBack?: () => void;
   trailing?: ReactNode;
 }) {
   const navigate = useNavigate();
@@ -37,7 +39,7 @@ export function NavBar({
             type="button"
             className={styles.backButton}
             aria-label={backLabel}
-            onClick={handleBack}
+            onClick={onBack ?? handleBack}
           >
             <Icon name="chevronLeft" size={22} />
             {!center && <span>{backLabel}</span>}

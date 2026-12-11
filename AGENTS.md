@@ -5,7 +5,7 @@
 - Codex 统一负责开发、修复、测试和交付。
 - 核心层：src/db/、src/services/、src/lib/、src/types/ 及对应测试。
 - 界面层：src/pages/、src/components/、src/hooks/、src/styles/、src/App.tsx 及对应测试。界面通过服务接口访问数据。
-- 按 SPEC 第十四节推进 2G、2H、3A、4A、4B、5A、5B、5C。核心业务和数据层优先。核心服务独立于 React、页面和路由，每个核心模块交付时验证服务、真实持久存储及调用入口的集成。非紧急体验优化留在阶段 5。
+- 按 SPEC 第十四节和 PROGRESS.md 中已确认的阶段顺序推进。3A 之后依次为 2I 今日巩固前端、3B 拼写前端、4A 统计、4B 综合验收、阶段 5 统一 UI 设计与替换。核心服务独立于 React、页面和路由，每个核心模块交付时验证服务、真实持久存储及调用入口的集成。非紧急体验优化留在阶段 5。
 - src/types/ 和 INTERFACES.md 是公共接口，修改须在 PR 中说明，并经用户确认
 - 根目录配置文件（package.json、vite.config.ts、tsconfig.json、index.html 等）、src/main.tsx 及根目录文档按需修改，并在 PR 中说明变更原因。
 

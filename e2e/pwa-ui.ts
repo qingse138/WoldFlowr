@@ -88,7 +88,7 @@ export async function readLearningData(page: Page, legacy = false) {
   }), { names: userTableNames, legacy });
 }
 
-export function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'learningSessions') {
+export function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'learningSessions' | 'consolidationSessions') {
   return page.evaluate((storeName) => new Promise<void>((resolve, reject) => {
     const open = indexedDB.open('WordFlow');
     open.onerror = () => reject(open.error);
