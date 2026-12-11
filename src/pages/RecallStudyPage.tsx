@@ -10,19 +10,15 @@ import {
   describeError,
   formatCount,
   formatPreviewInterval,
-  recallRatingLabel,
   recallTaskLabel,
-  splitLines,
   studyPath,
   studySummaryPath,
-  tagLabel,
   wordPath,
 } from '../components/format';
 import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import { ProgressBar } from '../components/ProgressBar';
-import { PronounceButtons } from '../components/PronounceButtons';
 import { Spinner } from '../components/Spinner';
 import { Tag } from '../components/Tag';
 import { useToast } from '../components/Toast';
@@ -42,9 +38,10 @@ import {
 } from '../services/recall-sessions';
 import { getActiveWordbook } from '../services/wordbooks';
 import type { RecallRating, RecallTask, WordId } from '../types';
-import styles from './RecallStudyPage.module.css';
+import { StudyCard } from '../components/StudyCard';
+import { StudyRatingButtons } from '../components/StudyRatingButtons';
+import styles from '../components/StudyPractice.module.css';
 
-const RATING_ORDER: readonly RecallRating[] = ['Again', 'Hard', 'Good', 'Easy'];
 
 async function callWithSettingsRetry<T>(fn: () => Promise<T>): Promise<T> {
   try {
@@ -59,23 +56,6 @@ async function callWithSettingsRetry<T>(fn: () => Promise<T>): Promise<T> {
 
 // Opening a saved session can reconcile its queue and persist the checkpoint.
 const readRecallCheckpoint = trackAppWrite((id: string, generation: number) => callWithSettingsRetry(() => getRecallSession(id, generation)));
-
-function renderMeaningLine(line: string, index: number, className: string) {
-  const match = /^([a-z]{1,5}\.)\s+(.+)$/i.exec(line);
-  if (match) {
-    return (
-      <p key={`${index}-${line}`} className={className}>
-        <span className={styles.posPrefix}>{match[1]}</span>
-        <span>{match[2]}</span>
-      </p>
-    );
-  }
-  return (
-    <p key={`${index}-${line}`} className={className}>
-      {line}
-    </p>
-  );
-}
 
 function fallbackWordSpelling(wordId: WordId): string {
   return wordId.startsWith('word:v1:') ? wordId.slice('word:v1:'.length) : wordId;
@@ -190,7 +170,6 @@ export function RecallStudyPage() {
   const readyDetails =
     activeDetailState?.status === 'ready' ? activeDetailState.data : null;
   const isDetailReady = activeDetailState?.status === 'ready';
-  const isDetailLoading = activeDetailState?.status === 'loading';
   const detailError =
     activeDetailState?.status === 'error' ? activeDetailState.error : null;
 
@@ -1003,43 +982,9 @@ export function RecallStudyPage() {
   // activeSessionView.state === 'ready'
   const current = activeSessionView.current;
   const wordText = readyDetails?.word ?? fallbackWordSpelling(current.wordId);
-  const dict = readyDetails?.dictionary ?? null;
-  const custom = readyDetails?.custom ?? null;
-  const note = readyDetails?.note ?? null;
-
-  const headerPhonetic = custom?.phonetic?.trim() || dict?.phonetic || '';
   const revealCard = !isRevealed && !isPostScoreLocked && !detailError
     ? () => setRevealedOpId(current.operationId)
     : undefined;
-  const dictTranslations = dict ? splitLines(dict.translation) : [];
-  const dictDefinitions = dict ? splitLines(dict.definition) : [];
-  const dictPos = dict?.partOfSpeech.trim() ?? '';
-  const dictInflections = dict?.inflections ?? [];
-  const hasTags =
-    Boolean(dict?.tags.length) ||
-    Boolean(dict && dict.collins > 0) ||
-    Boolean(dict?.oxford);
-
-  const customTranslations = custom ? splitLines(custom.translation) : [];
-  const customDefinitions = custom?.definition ? splitLines(custom.definition) : [];
-  const customPos = custom?.partOfSpeech?.trim() ?? '';
-  const customHasContent =
-    customTranslations.length > 0 ||
-    customDefinitions.length > 0 ||
-    Boolean(customPos);
-
-  const noteExamples = note?.examples.filter((item) => item.trim()) ?? [];
-  const hasNoteContent = Boolean(
-    note && (note.text.trim().length > 0 || noteExamples.length > 0),
-  );
-
-  const hasAnyMeaning =
-    customHasContent ||
-    dictTranslations.length > 0 ||
-    dictDefinitions.length > 0 ||
-    Boolean(dictPos) ||
-    dictInflections.length > 0 ||
-    hasTags;
 
   const taskTone =
     current.task === 'new'
@@ -1117,216 +1062,25 @@ export function RecallStudyPage() {
           <InlineMessage tone="error">{submitError}</InlineMessage>
         )}
 
-        <Card
-          className={styles.flashcard}
-          data-revealable={revealCard ? true : undefined}
-          onClick={revealCard && ((event) => {
-            if (event.target instanceof Element && !event.target.closest('button, a')) {
-              revealCard();
-            }
-          })}
-        >
-          <div className={styles.frontBlock}>
-            <h1 className={styles.word}>{wordText}</h1>
-
-            {headerPhonetic && (
-              <div className={styles.phoneticRow}>
-                <span className={styles.phoneticLabel}>音标</span>
-                <span className={styles.phoneticText}>/{headerPhonetic}/</span>
-              </div>
-            )}
-
-            <div className={styles.pronounceWrap}>
-              <PronounceButtons
-                word={wordText}
-                preferredAccent={settings?.pronunciation ?? 'en-GB'}
-              />
-            </div>
-          </div>
-
-          {detailError ? (
-            <div className={styles.detailErrorBox} role="alert">
-              <InlineMessage tone="error">
-                词条详情加载失败：{detailError}。为避免误评，当前暂不可评分，请重试加载。
-              </InlineMessage>
-              <Button
-                variant="secondary"
-                onClick={() => void loadWordDetail(current.wordId, false)}
-              >
-                重试加载词条
-              </Button>
-            </div>
-          ) : !isRevealed ? (
-            <div className={styles.revealPrompt}>
-              <p className={styles.revealHint}>回忆词义后点击展开释义与个人笔记</p>
-              <Button
-                fullWidth
-                disabled={!revealCard}
-                onClick={revealCard}
-                className={styles.revealBtn}
-              >
-                显示释义
-              </Button>
-            </div>
-          ) : (
-            <div className={styles.meaningSection} role="region" aria-label="词条释义">
-              {isDetailLoading || !isDetailReady ? (
-                <div className={styles.loadingInline}>
-                  <Spinner size={16} />
-                  <span>正在加载释义…</span>
-                </div>
-              ) : (
-                <>
-                  {custom && customHasContent && (
-                    <div className={styles.meaningBlock}>
-                      <div className={styles.blockHeader}>
-                        <span className={styles.blockLabel}>自定义释义</span>
-                        <Tag tone="primary">自定义</Tag>
-                      </div>
-                      {customPos && <p className={styles.line}>{customPos}</p>}
-                      {customTranslations.map((line, i) => (
-                        <p key={`ct-${i}-${line}`} className={styles.line}>
-                          {line}
-                        </p>
-                      ))}
-                      {customDefinitions.map((line, i) => (
-                        <p key={`cd-${i}-${line}`} className={styles.enLine}>
-                          {line}
-                        </p>
-                      ))}
-                    </div>
-                  )}
-
-                  {dictTranslations.length > 0 && (
-                    <div className={styles.meaningBlock}>
-                      <span className={styles.blockLabel}>中文释义</span>
-                      <div className={styles.lines}>
-                        {dictTranslations.map((line, i) =>
-                          renderMeaningLine(line, i, styles.line),
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {dictDefinitions.length > 0 && (
-                    <div className={styles.meaningBlock}>
-                      <span className={styles.blockLabel}>英文释义</span>
-                      <div className={styles.lines}>
-                        {dictDefinitions.map((line, i) =>
-                          renderMeaningLine(line, i, styles.enLine),
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {dictPos && (
-                    <div className={styles.meaningBlock}>
-                      <span className={styles.blockLabel}>词性</span>
-                      <p className={styles.line}>{dictPos}</p>
-                    </div>
-                  )}
-
-                  {dictInflections.length > 0 && (
-                    <div className={styles.meaningBlock}>
-                      <span className={styles.blockLabel}>词形变化</span>
-                      <div className={styles.inflections}>
-                        {dictInflections.map((inf, idx) => (
-                          <span
-                            key={`${inf.label}-${inf.form}-${idx}`}
-                            className={styles.inflectionChip}
-                          >
-                            <span className={styles.inflectionLabel}>{inf.label}：</span>
-                            <span className={styles.inflectionForm}>{inf.form}</span>
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {hasTags && dict && (
-                    <div className={styles.tagsRow}>
-                      {dict.tags.map((tag) => (
-                        <Tag
-                          key={tag}
-                          tone={tag.toLowerCase() === 'ky' ? 'primary' : 'default'}
-                        >
-                          {tagLabel(tag)}
-                        </Tag>
-                      ))}
-                      {dict.collins > 0 && <Tag>柯林斯 {dict.collins} 星</Tag>}
-                      {dict.oxford && <Tag>牛津核心词</Tag>}
-                    </div>
-                  )}
-
-                  {!hasAnyMeaning && (
-                    <p className={styles.emptyMeaning}>暂无释义</p>
-                  )}
-
-                  {hasNoteContent && note && (
-                    <div className={styles.noteBox}>
-                      <span className={styles.blockLabel}>我的笔记</span>
-                      {note.text.trim() && (
-                        <p className={styles.noteText}>{note.text}</p>
-                      )}
-                      {noteExamples.length > 0 && (
-                        <ul className={styles.examples}>
-                          {noteExamples.map((ex, idx) => (
-                            <li key={`${idx}-${ex}`} className={styles.exampleItem}>
-                              {ex}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
-
-                  <div className={styles.detailLinkRow}>
-                    <Button
-                      variant="plain"
-                      compact
-                      onClick={() => void navigate(wordPath(current.wordId))}
-                    >
-                      查看完整词条与历史
-                    </Button>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-        </Card>
+        <StudyCard
+          wordText={wordText}
+          accent={settings?.pronunciation ?? 'en-GB'}
+          details={readyDetails}
+          detailError={detailError}
+          isDetailReady={isDetailReady}
+          isRevealed={isRevealed}
+          revealCard={revealCard}
+          retryDetails={() => void loadWordDetail(current.wordId, false)}
+          openWord={() => void navigate(wordPath(current.wordId))}
+        />
 
         {isRevealed && !detailError && isDetailReady && (
-          <section
-            className={styles.ratingBar}
-            aria-label="记忆程度评分"
-          >
-            {RATING_ORDER.map((rating) => {
-              const interval = previewMap.get(rating) ?? '—';
-              const toneClass =
-                rating === 'Again'
-                  ? styles.rateAgain
-                  : rating === 'Hard'
-                    ? styles.rateHard
-                    : rating === 'Good'
-                      ? styles.rateGood
-                      : styles.rateEasy;
-              const locked = submitting || isPostScoreLocked;
-
-              return (
-                <button
-                  key={rating}
-                  type="button"
-                  disabled={locked}
-                  aria-busy={submitting || undefined}
-                  className={`${styles.rateBtn} ${toneClass}`}
-                  onClick={() => void handleRate(rating)}
-                >
-                  <span className={styles.rateLabel}>{recallRatingLabel(rating)}</span>
-                  <span className={styles.rateInterval}>{interval}</span>
-                </button>
-              );
-            })}
-          </section>
+          <StudyRatingButtons
+            intervals={previewMap}
+            busy={submitting}
+            disabled={isPostScoreLocked}
+            onRate={(rating) => void handleRate(rating)}
+          />
         )}
       </div>
     </>

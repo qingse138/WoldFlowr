@@ -27,21 +27,25 @@ test('真实 IndexedDB 离线巩固、跨页评分与关闭后续练', async ({ 
   const plan = await page.evaluate(() => window.wordFlowConsolidationTest.updateDailyRecallPlan({ newWordTarget: 0, reviewTarget: 0 }));
   expect(plan).toMatchObject({ targets: { newWordTarget: 0, reviewTarget: 0 }, completed: { new: 2, review: 0 } });
   const before = await readLearningData(page);
-  const opened = await page.evaluate(async () => {
+  const request = await page.evaluate(async () => {
     const service = window.wordFlowConsolidationTest;
     const { wordbookId, studyDate, generation } = await service.getConsolidationCandidates();
     if (!wordbookId) throw new Error('No active book');
-    return service.startConsolidationSession({ wordbookId, studyDate }, generation);
+    return { input: { wordbookId, studyDate }, generation, requestId: crypto.randomUUID() };
   });
+  const peer = await context.newPage();
+  await peer.goto(pages.url + '#/settings');
+  await expect(software(peer).getByText(/构建 pwa-old/)).toBeVisible();
+  await peer.addScriptTag({ content: consolidationHarness });
+  const [opened, replay] = await Promise.all([page, peer].map(tab => tab.evaluate(({ input, generation, requestId }) =>
+    window.wordFlowConsolidationTest.startConsolidationSession(input, generation, requestId), request)));
+  expect(replay).toEqual(opened);
+  expect((await readLearningData(peer)).stores.consolidationSessions).toHaveLength(1);
   if (opened?.state !== 'ready') throw new Error('No consolidation presentation');
   expect(opened.current.word).toBe('abandon');
   expect(opened.session.snapshot).toHaveLength(2);
   const id = opened.session.id;
 
-  const peer = await context.newPage();
-  await peer.goto(pages.url + '#/settings');
-  await expect(software(peer).getByText(/构建 pwa-old/)).toBeVisible();
-  await peer.addScriptTag({ content: consolidationHarness });
   expect(await peer.evaluate(id => window.wordFlowConsolidationTest.getConsolidationSession(id), id)).toEqual(opened);
   const input = { sessionId: id, operationId: opened.current.operationId, rating: 'Again' as const, activeDurationMs: 350 };
   const scores = await Promise.all([rate(page, input, opened.generation), rate(peer, input, opened.generation)]);

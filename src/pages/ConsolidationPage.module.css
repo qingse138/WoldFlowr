@@ -1,0 +1,73 @@
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.heading {
+  font-size: var(--text-headline);
+  color: var(--text);
+}
+
+.options {
+  display: grid;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.options legend {
+  margin-bottom: var(--space-2);
+  font-weight: 600;
+}
+
+.option,
+.row {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.row {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.option input {
+  accent-color: var(--primary);
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.option strong {
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.metrics div {
+  padding: var(--space-2) var(--space-1);
+  text-align: center;
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+}
+
+.metrics dt {
+  color: var(--text-2);
+  font-size: var(--text-footnote);
+}
+
+.metrics dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}

@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({
   testDir: 'e2e',
-  testMatch: ['pwa.spec.ts', 'pwa-audit.spec.ts', 'pwa-worker-restart.spec.ts', 'backup.spec.ts', 'consolidation.spec.ts', 'spelling.spec.ts'],
+  testMatch: ['pwa.spec.ts', 'pwa-audit.spec.ts', 'pwa-worker-restart.spec.ts', 'backup.spec.ts', 'consolidation*.spec.ts', 'spelling.spec.ts'],
   workers: 1,
   timeout: 90_000,
   expect: { timeout: 15_000 },

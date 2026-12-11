@@ -40,6 +40,21 @@ export type ConsolidationView = {
   | { state: 'completed' | 'no-pending-words' | 'book-changed' | 'book-deleted'; current: null }
 );
 
+function requestPrefix(requestId: string) {
+  if (typeof requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(requestId)) {
+    throw new ConsolidationError('invalid-input');
+  }
+  return `consolidation:request:${requestId}:`;
+}
+
+async function repeatRequestKey(requestId: string, previousId: string) {
+  const prefix = requestPrefix(requestId);
+  // Keep the key bounded even when the preceding round already uses a request key.
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(previousId));
+  const source = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+  return { prefix, id: `${prefix}next:${source}` };
+}
+
 function totals(rows: readonly ConsolidationRating[]) {
   const ratings: Record<RecallRating, number> = { Again: 0, Hard: 0, Good: 0, Easy: 0 };
   let activeDurationMs = 0;
@@ -53,7 +68,7 @@ function totals(rows: readonly ConsolidationRating[]) {
 export function createConsolidationService(database: WordFlowDatabase, clock = now, random = Math.random) {
   const checkpointTables = [database.settings, database.wordbooks, database.wordbookMembers, database.recallCards,
     database.consolidationSessions, database.consolidationRatings];
-  const startTables = [...consolidationCandidateTables(database), database.consolidationSessions];
+  const startTables = [...consolidationCandidateTables(database), database.consolidationSessions, database.consolidationRatings];
   const candidateService = createConsolidationCandidateService(database, clock, random);
 
   async function requireSession(id: string) {
@@ -119,24 +134,35 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
     return { ...base, session: adjusted, state: 'ready', current: { ...snapshot.get(wordId)!, word: getWordSpelling(wordId), operationId } };
   }
 
-  async function start(input: StartConsolidation, generation: DataGeneration) {
+  async function start(input: StartConsolidation, generation: DataGeneration, request?: { prefix: string; id: string }) {
     const { settings, at, studyDate } = await context();
+    const options = consolidationOptions(input);
+    if (request) {
+      const prior = await database.consolidationSessions.where('id').startsWith(request.prefix).first();
+      if (prior) {
+        if (prior.id !== request.id || prior.wordbookId !== input.wordbookId || prior.studyDate !== input.studyDate ||
+            prior.selection !== options.selection || prior.order !== options.order) throw new ConsolidationError('request-conflict');
+        return inspect(prior, settings, studyDate, generation);
+      }
+    }
     if (input.wordbookId !== settings.activeWordbookId || !await database.wordbooks.get(input.wordbookId)) {
       throw new ConsolidationError('book-changed');
     }
     if (input.studyDate !== studyDate) throw new ConsolidationError('study-date-changed');
-    const options = consolidationOptions(input);
     const snapshot = await readConsolidationCandidates(database, settings, studyDate, options, random);
     if (snapshot.length === 0) return null;
-    const session: ConsolidationSession = { ...options, id: `consolidation:${crypto.randomUUID()}`, wordbookId: input.wordbookId,
+    const session: ConsolidationSession = { ...options, id: request?.id ?? `consolidation:${crypto.randomUUID()}`, wordbookId: input.wordbookId,
       studyDate, snapshot, pending: snapshot.map(item => item.wordId), repeating: [], position: 0, lastWordId: null,
       continuedWordId: null, startedAt: at, updatedAt: at, completedAt: null, activeDurationMs: 0 };
     await database.consolidationSessions.add(session);
     return inspect(session, settings, studyDate, generation);
   }
 
-  const startConsolidationSession = trackAppWrite((input: StartConsolidation, generation: DataGeneration) =>
-    runDataWrite(database, generation, startTables, () => start(input, generation)));
+  const startConsolidationSession = trackAppWrite((input: StartConsolidation, generation: DataGeneration, requestId?: string) => {
+    const prefix = requestId === undefined ? undefined : requestPrefix(requestId);
+    const request = prefix === undefined ? undefined : { prefix, id: `${prefix}start` };
+    return runDataWrite(database, generation, startTables, () => start(input, generation, request));
+  });
 
   const getConsolidationSession = (id: string) => database.transaction('r', [database.runtimeState, ...checkpointTables], async () => {
     const { settings, studyDate } = await context();
@@ -214,12 +240,14 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
       return { session, ...totals(history) };
     });
 
-  const startNewConsolidationRound = trackAppWrite((id: string, generation: DataGeneration) =>
-    runDataWrite(database, generation, startTables, async () => {
+  const startNewConsolidationRound = trackAppWrite(async (id: string, generation: DataGeneration, requestId?: string) => {
+    const request = requestId === undefined ? undefined : await repeatRequestKey(requestId, id);
+    return runDataWrite(database, generation, startTables, async () => {
       const previous = await requireSession(id);
       if (previous.completedAt === null) throw new ConsolidationError('round-active');
-      return start(previous, generation);
-    }));
+      return start(previous, generation, request);
+    });
+  });
 
   async function getConsolidationDailyStats(from: StudyDate, through: StudyDate) {
     if (from > through) throw new ConsolidationError('invalid-input');

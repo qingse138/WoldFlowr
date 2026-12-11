@@ -3,6 +3,7 @@ import { WordFlowDatabase } from '../db/database';
 import { hasAppWrites } from '../lib/app-writes';
 import { createWordId } from '../lib/word-identity';
 import type { RecallRating } from '../types';
+import { createBackupService } from './backup';
 import { createConsolidationService, type ConsolidationView } from './consolidation-sessions';
 import { createDailyRecallPlanService } from './daily-recall-plan';
 import { createRecallSessionService } from './recall-sessions';
@@ -149,6 +150,68 @@ describe('independent consolidation practice', () => {
     await score(resumed, 'Good');
     const next = await service.startNewConsolidationRound(id, 0);
     expect(next?.session.snapshot.map(row => row.wordId)).toEqual(words.slice(2));
+  });
+
+  it('converges concurrent starts and replays an existing request after scoring or rollover', async () => {
+    await learn([0, 1]);
+    const input = { studyDate, wordbookId: bookId, order: 'random' as const };
+    const requestId = crypto.randomUUID();
+    const peer = new WordFlowDatabase(database.name);
+    try {
+      const other = createConsolidationService(peer, clock);
+      const [one, two] = await Promise.all([
+        service.startConsolidationSession(input, 0, requestId),
+        other.startConsolidationSession({ ...input }, 0, requestId),
+      ]);
+      expect(one).toEqual(two);
+      if (!one) throw new Error('No consolidation session');
+      await score(one, 'Again');
+      await score(await service.getConsolidationSession(one.session.id), 'Good');
+      time = new Date(2026, 11, 11, 4, 0);
+      await expect(other.startConsolidationSession(input, 0, requestId)).resolves.toMatchObject({
+        state: 'ready', currentStudyDate: '2026-12-11', session: { id: one.session.id, position: 2 },
+      });
+      await expect(other.startConsolidationSession({ ...input, selection: 'review' }, 0, requestId))
+        .rejects.toMatchObject({ code: 'request-conflict' });
+      expect(await database.consolidationSessions.count()).toBe(1);
+      await database.runtimeState.put({ id: 'generation', value: 1 });
+      await expect(other.startConsolidationSession(input, 0, requestId)).rejects.toMatchObject({ code: 'generation-changed' });
+    } finally {
+      peer.close();
+    }
+  });
+
+  it('replays successor creation by request and preserves keyed sessions in a v4 restore', async () => {
+    await learn([0]);
+    const first = await start();
+    await score(first, 'Good');
+    const requestId = crypto.randomUUID();
+    const [one, two] = await Promise.all([
+      service.startNewConsolidationRound(first.session.id, 0, requestId),
+      service.startNewConsolidationRound(first.session.id, 0, requestId),
+    ]);
+    expect(one).toEqual(two);
+    if (!one) throw new Error('No successor');
+    await score(one, 'Easy');
+    await expect(service.startNewConsolidationRound(one.session.id, 0, requestId)).rejects.toMatchObject({ code: 'request-conflict' });
+    await expect(service.startConsolidationSession({ wordbookId: bookId, studyDate }, 0, requestId))
+      .rejects.toMatchObject({ code: 'request-conflict' });
+    const second = await service.startNewConsolidationRound(one.session.id, 0, crypto.randomUUID());
+    expect(second?.session.id).not.toBe(one.session.id);
+    const backup = createBackupService(database, clock);
+    const file = await backup.exportBackup();
+    const incoming = await backup.validateBackup(file.text);
+    const target = new WordFlowDatabase(crypto.randomUUID());
+    try {
+      const restore = createBackupService(target, clock);
+      const preparation = await restore.prepareRestore(await restore.validateBackup(file.text));
+      await restore.restoreBackup(preparation, true);
+      expect(incoming.preview.counts).toMatchObject({ consolidationSessions: 3, consolidationRatings: 2 });
+      await expect(createConsolidationService(target, clock).startNewConsolidationRound(first.session.id, 1, requestId))
+        .resolves.toMatchObject({ state: 'completed', session: { id: one.session.id } });
+    } finally {
+      await target.delete();
+    }
   });
 
   it('preserves the three-word gap after a planned intervening word is removed when another word is still available', async () => {

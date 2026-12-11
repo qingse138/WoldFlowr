@@ -374,20 +374,20 @@ if (view?.state === 'ready') {
 | 函数 | 契约 |
 | --- | --- |
 | `getConsolidationCandidates(options?)` | 只读返回当前词本、学习日、代次及去重后的候选词。`selection` 可选 `new`、`review`、`all`，默认 `all`。`order` 可选 `wordbook`、`random`，默认按词本成员顺序。 |
-| `startConsolidationSession({ wordbookId, studyDate, selection?, order? }, generation)` | 从候选结果取得词本、学习日和代次。在事务中核对上下文并锁定新快照。没有候选时返回 `null`。 |
+| `startConsolidationSession({ wordbookId, studyDate, selection?, order? }, generation, requestId?)` | 从候选结果取得词本、学习日和代次。在事务中核对上下文并锁定新快照。没有候选时返回 `null`。 |
 | `getConsolidationSession(id)` | 只读返回断点视图。`ready` 含当前单词、资格和本次展示的操作 ID。正式调用方可用同一 `wordId` 获取词详情。 |
 | `listResumableConsolidationSessions()` | 按原日及更新时间倒序列出当前词本保存的未完成断点，包括往日断点。用原会话 ID 打开。 |
 | `resumeConsolidationSession(id, generation, continueOperationId?)` | 保存清理后的断点。`awaiting-continuation` 需要用户明确继续并传入视图的 `continuationOperationId`，原操作 ID 只适用于本次暂停。 |
 | `rateConsolidation({ sessionId, operationId, rating, activeDurationMs? }, generation)` | 原子写入独立评分和断点，返回对应流水。重复使用同操作 ID 和同评分返回原流水，不同评分或失效展示返回 `stale-operation`。时长按本次实际前台毫秒计，默认 0，每次最多 60,000 毫秒。 |
 | `getConsolidationSummary(id)` | 返回会话、评分次数、四档分布、去重词数和合计时长。 |
-| `startNewConsolidationRound(id, generation)` | 仅接受已完成会话。在原词本和当天按原选择重新取候选，生成新的会话 ID。 |
+| `startNewConsolidationRound(id, generation, requestId?)` | 同日从已完成会话开始新一轮，在原词本按原范围与顺序重取候选。跨日从当天的候选上下文调用 `startConsolidationSession`。 |
 | `getConsolidationDailyStats(from, through)` | 按实际评分日返回有巩固记录的日期，范围含首尾，汇总评分次数、四档分布、去重词数、用时和涉及的轮次数。供 4A 使用。 |
 
 - 当前本成员可用任何词本产生的同一 `WordId` 背诵评分。按原评分的 `studyDate` 读取。`earlyReview` 算复习，同一词有新学和复习时可出现在两个筛选内，全部列表仅一条。空词本或无记录时返回空候选。巩固评分和每日额度不参与候选查询。
 - 断点视图保留 `session.studyDate`，并另有 `currentStudyDate`。往日练习可按原 ID 继续，最新评分按实际评分日统计。重新开当天练习须重新取得候选上下文；旧上下文失败为 `study-date-changed`。切换词本返回 `book-changed`，删除词本返回 `book-deleted`，原历史可读。
 - 后台背诵新增记录不会加入现有轮次。待办词已移除或背诵卡首次学习时间发生变化时跳过。若待办全部失效，读取显示 `no-pending-words`，显式恢复会保存完成状态。Again 后优先间隔三个其他词，待办不足时允许提前。独剩重复项要明确继续。重复中的 Hard 继续排队，Good 和 Easy 退出重现。
 - 所有巩固写入必须使用形成意图时的 `generation`。迁移保持代次，恢复推进代次，旧写入返回 `generation-changed`。巩固不调用 FSRS 调度器，也不写入原背诵或拼写数据。
-- `startConsolidationSession` 和 `startNewConsolidationRound` 当前均不承诺幂等。并发调用或重试可能创建多个独立会话。阶段 5B 正式界面接入前必须明确创建请求重试及重复点击的处理契约。
+- 两种创建操作均接受可选的小写 UUID 请求 ID。调用方为一次明确的创建意图生成一个 ID，连同原代次和参数保留至成功或放弃。同一请求已创建会话时，重试返回原会话的最新断点，即使已经推进或跨日。重用 ID 但更改参数、入口或来源轮次会返回 `request-conflict`。新意图使用新 ID。空候选没有创建会话，也不占用 ID。省略 ID 沿用每次调用独立创建的兼容行为。标识保存在现有会话主键中，不增加数据库字段或备份版本。
 
 ## 独立拼写
 
