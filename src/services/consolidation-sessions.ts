@@ -15,6 +15,7 @@ import {
 } from './consolidation-candidates';
 import { readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
 import { readAppSettings } from './settings';
+import { scanStatisticsRows, statisticsBatchSize } from './statistics-batches';
 
 export { ConsolidationError, getConsolidationCandidates } from './consolidation-candidates';
 
@@ -55,14 +56,26 @@ async function repeatRequestKey(requestId: string, previousId: string) {
   return { prefix, id: `${prefix}next:${source}` };
 }
 
-function totals(rows: readonly ConsolidationRating[]) {
+function consolidationTally() {
   const ratings: Record<RecallRating, number> = { Again: 0, Hard: 0, Good: 0, Easy: 0 };
+  const words = new Set<WordId>();
+  let scoredCount = 0;
   let activeDurationMs = 0;
-  for (const row of rows) {
-    ratings[row.rating]++;
-    activeDurationMs += row.activeDurationMs;
-  }
-  return { ratings, scoredCount: rows.length, activeDurationMs, uniqueWordCount: new Set(rows.map(row => row.wordId)).size };
+  return {
+    add(row: ConsolidationRating) {
+      ratings[row.rating]++;
+      scoredCount++;
+      activeDurationMs += row.activeDurationMs;
+      words.add(row.wordId);
+    },
+    totals: () => ({ ratings, scoredCount, activeDurationMs, uniqueWordCount: words.size }),
+  };
+}
+
+function totals(rows: readonly ConsolidationRating[]) {
+  const tally = consolidationTally();
+  for (const row of rows) tally.add(row);
+  return tally.totals();
 }
 
 export function createConsolidationService(database: WordFlowDatabase, clock = now, random = Math.random) {
@@ -257,13 +270,30 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
 
   async function getConsolidationDailyStats(from: StudyDate, through: StudyDate) {
     if (from > through) throw new ConsolidationError('invalid-input');
-    const days = new Map<StudyDate, ConsolidationRating[]>();
-    await database.consolidationRatings.where('studyDate').between(from, through, true, true).each(row => {
-      const rows = days.get(row.studyDate) ?? [];
-      rows.push(row);
-      days.set(row.studyDate, rows);
+    const ratings = database.consolidationRatings;
+    return database.transaction('r', ratings, async () => {
+      const days = new Map<StudyDate, { tally: ReturnType<typeof consolidationTally>; rounds: Set<string> }>();
+      function add(row: ConsolidationRating) {
+        const day = days.get(row.studyDate) ?? { tally: consolidationTally(), rounds: new Set<string>() };
+        day.tally.add(row);
+        day.rounds.add(row.sessionId);
+        days.set(row.studyDate, day);
+      }
+
+      const selected = ratings.where('studyDate').between(from, through, true, true);
+      if (await selected.count() <= statisticsBatchSize) {
+        (await selected.toArray()).forEach(add);
+      } else {
+        // Primary keys uniquely identify a continuation point even when a single study day spans batches.
+        await scanStatisticsRows(ratings, row => row.id, row => {
+          if (row.studyDate >= from && row.studyDate <= through) add(row);
+        });
+      }
+      return [...days.keys()].sort().map(studyDate => {
+        const { tally, rounds } = days.get(studyDate)!;
+        return { studyDate, ...tally.totals(), roundCount: rounds.size };
+      });
     });
-    return [...days].map(([studyDate, rows]) => ({ studyDate, ...totals(rows), roundCount: new Set(rows.map(row => row.sessionId)).size }));
   }
 
   return { ...candidateService, startConsolidationSession, getConsolidationSession, listResumableConsolidationSessions,

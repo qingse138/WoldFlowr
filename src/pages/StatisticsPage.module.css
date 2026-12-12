@@ -1,0 +1,137 @@
+.page {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.header,
+.filters,
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.header h1 {
+  font-size: var(--text-title);
+}
+
+.stack {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: var(--space-3);
+}
+
+.stack h2 {
+  font-size: var(--text-headline);
+}
+
+.stack h3 {
+  font-size: var(--text-subhead);
+}
+
+.muted {
+  color: var(--text-2);
+  font-size: var(--text-footnote);
+}
+
+.filters label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.filters select {
+  min-height: var(--touch);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.columns,
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--space-3);
+}
+
+.metrics {
+  grid-template-columns: repeat(auto-fit, minmax(95px, 1fr));
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.metrics div {
+  padding: var(--space-2);
+  background: var(--surface-2);
+  border-radius: var(--radius-control);
+}
+
+.metrics dt {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+}
+
+.metrics dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tableScroll {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.trend {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-footnote);
+  font-variant-numeric: tabular-nums;
+}
+
+.trend th,
+.trend td {
+  border-bottom: 1px solid var(--separator);
+  padding: var(--space-2);
+  text-align: start;
+  vertical-align: middle;
+}
+
+.trend th {
+  color: var(--text-2);
+}
+
+.trend tbody th,
+.trendValue {
+  white-space: nowrap;
+}
+
+.trendTrack {
+  display: block;
+  height: 4px;
+  margin-top: var(--space-1);
+  background: var(--surface-2);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+
+.trendBar {
+  display: block;
+  height: 100%;
+  background: var(--primary);
+}
+
+.book + .book {
+  border-top: 1px solid var(--separator);
+  padding-top: var(--space-3);
+}
+
+.book h3 {
+  overflow-wrap: anywhere;
+}
