@@ -15,6 +15,8 @@ import { RecallStudyPage } from './pages/RecallStudyPage';
 import { RecallSummaryPage } from './pages/RecallSummaryPage';
 import { SearchPage } from './pages/SearchPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SpellingPage } from './pages/SpellingPage';
+import { SpellingRoundPage } from './pages/SpellingRoundPage';
 import { WordbookDetailPage } from './pages/WordbookDetailPage';
 import { WordbooksPage } from './pages/WordbooksPage';
 import { WordDetailPage } from './pages/WordDetailPage';
@@ -39,7 +41,8 @@ function UserDataRoutes() {
   const restored = previousRevision.current !== revision;
   const { pathname } = useLocation();
   const returnToHome = restored && (pathname === '/study' || pathname.startsWith('/study/') ||
-    pathname === '/consolidation' || pathname.startsWith('/consolidation/'));
+    pathname === '/consolidation' || pathname.startsWith('/consolidation/') ||
+    pathname === '/spelling' || pathname.startsWith('/spelling/'));
   useEffect(() => {
     if (restored && !returnToHome) previousRevision.current = revision;
   }, [restored, returnToHome, revision]);
@@ -68,6 +71,8 @@ function UserDataRoutes() {
               <Route path="study/:sessionId?" element={<RecallStudyPage />} />
               <Route path="consolidation" element={<ConsolidationPage />} />
               <Route path="consolidation/:sessionId" element={<ConsolidationRoundPage />} />
+              <Route path="spelling" element={<SpellingPage />} />
+              <Route path="spelling/:sessionId" element={<SpellingRoundPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
           </Routes>

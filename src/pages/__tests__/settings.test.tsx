@@ -109,7 +109,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     expect(setItemSpy).not.toHaveBeenCalled();
 
     // Keep future modules hidden and expose the two functional backup controls.
-    expect(screen.queryByText(/拼写/)).toBeNull();
+    expect(screen.getByRole('link', { name: '拼写' })).toBeTruthy();
     expect(screen.queryByText(/统计/)).toBeNull();
     expect(screen.getByRole('button', { name: '完整备份' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '选择备份文件恢复' })).toBeTruthy();

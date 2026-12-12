@@ -18,6 +18,7 @@ import {
 } from '../components/format';
 import { Icon, type IconName } from '../components/Icon';
 import { consolidationFromHome, consolidationPath } from '../components/consolidation-ui';
+import { spellingFromHome, spellingPath } from '../components/spelling-ui';
 import { InlineMessage } from '../components/InlineMessage';
 import { Sheet } from '../components/Sheet';
 import { TextField } from '../components/TextField';
@@ -464,6 +465,13 @@ export function HomePage() {
           title: '今日巩固',
           subtitle: '练习今日已背诵的单词',
           onClick: () => void navigate(consolidationPath, { state: consolidationFromHome }),
+        },
+        {
+          key: 'spelling',
+          icon: 'edit',
+          title: '单词拼写',
+          subtitle: '释义拼写与英文听写',
+          onClick: () => void navigate(spellingPath, { state: spellingFromHome }),
         },
         {
           key: 'learned',

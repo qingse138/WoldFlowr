@@ -3,7 +3,7 @@ import { defaultBoundaryMinutes, studyDateAt } from '../lib/study-day';
 import { useSettings } from './useSettings';
 
 /** Refresh local study data on foreground return, book changes, and day rollover. */
-export function useConsolidationRefresh(refresh: () => void) {
+export function useStudyRefresh(refresh: () => void) {
   const { settings } = useSettings();
   const bookId = settings?.activeWordbookId;
   const boundary = settings?.dayBoundaryMinutes ?? defaultBoundaryMinutes;

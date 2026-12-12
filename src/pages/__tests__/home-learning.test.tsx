@@ -89,7 +89,6 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
 
     // 正常首页无重复的导入单词按钮，无未实现模块入口
     expect(screen.queryByRole('button', { name: '导入单词' })).toBeNull();
-    expect(screen.queryByText(/拼写/)).toBeNull();
     expect(screen.queryByText(/统计/)).toBeNull();
     expect(screen.getByRole('link', { name: '前往设置备份' }).getAttribute('href')).toBe('/settings');
 
@@ -102,6 +101,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect(within(quick).getByRole('button', { name: /已学习单词/ })).toBeTruthy();
     expect(within(quick).getByRole('button', { name: /未学习单词/ })).toBeTruthy();
     expect(within(quick).getByRole('button', { name: /设置/ })).toBeTruthy();
+    expect(within(quick).getByRole('button', { name: /^单词拼写/ })).toBeTruthy();
   });
 
   it('空词本保留导入引导且无任务时禁用学习按钮', async () => {

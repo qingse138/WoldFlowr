@@ -5,7 +5,7 @@ import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { TabBar } from './TabBar';
 import styles from './AppLayout.module.css';
 
-const TOP_LEVEL_PATHS = new Set(['/', '/books', '/settings']);
+const TOP_LEVEL_PATHS = new Set(['/', '/books', '/spelling', '/settings']);
 
 export function AppLayout() {
   const location = useLocation();

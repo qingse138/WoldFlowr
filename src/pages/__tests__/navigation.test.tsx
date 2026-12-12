@@ -21,14 +21,13 @@ describe('应用导航与底部标签栏', () => {
     cleanup();
   });
 
-  it('底部导航仅包含首页、单词本、设置三项，不显示未开发功能入口', async () => {
+  it('底部导航包含首页、单词本、拼写、设置，不显示统计入口', async () => {
     renderApp('/');
 
     const nav = await screen.findByRole('navigation', { name: '主导航' });
     const links = within(nav).getAllByRole('link');
-    expect(links.map((el) => el.textContent?.trim())).toEqual(['首页', '单词本', '设置']);
+    expect(links.map((el) => el.textContent?.trim())).toEqual(['首页', '单词本', '拼写', '设置']);
 
-    expect(screen.queryByText(/拼写/)).toBeNull();
     expect(screen.queryByText(/统计/)).toBeNull();
     expect(screen.queryByText(/开始学习/)).toBeNull();
   });
@@ -40,6 +39,8 @@ describe('应用导航与底部标签栏', () => {
     const nav = await screen.findByRole('navigation', { name: '主导航' });
     await user.click(within(nav).getByRole('link', { name: '单词本' }));
     expect(await screen.findByRole('heading', { name: '单词本' })).toBeTruthy();
+    await user.click(within(nav).getByRole('link', { name: '拼写' }));
+    expect(await screen.findByRole('heading', { name: '单词拼写' })).toBeTruthy();
 
     await user.click(within(nav).getByRole('link', { name: '设置' }));
     expect(await screen.findByRole('heading', { name: '设置' })).toBeTruthy();
