@@ -461,9 +461,12 @@ test('跨日续练、额度变化、切本、移除成员及删除原词本', as
   await peer.getByRole('button', { name: '切换词本' }).click();
   await peer.getByRole('option', { name: /^另一本/ }).click();
   await expect(peer.getByText('当前词本：另一本')).toBeVisible();
+  const switched = await readLearningData(page);
+  expect(Object.keys(switched.stores)).toHaveLength(13);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.getByText(/^当前单词本已切换/)).toBeVisible();
   await expect(submit(page)).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(switched);
 
   await peer.getByRole('button', { name: '切换词本' }).click();
   await peer.getByRole('option', { name: new RegExp(`^${book.name}`) }).click();
@@ -486,9 +489,13 @@ test('跨日续练、额度变化、切本、移除成员及删除原词本', as
   await peer.getByText('删除单词本', { exact: true }).click();
   await peer.getByRole('dialog').getByRole('button', { name: '删除单词本' }).click();
   await expect(peer).toHaveURL(pages.url + '#/books');
+  const deleted = await readLearningData(page);
+  expect(Object.keys(deleted.stores)).toHaveLength(13);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.getByText(/原单词本已删除/)).toBeVisible();
-  const { stores } = await readLearningData(page);
+  const afterDeleteRead = await readLearningData(page);
+  expect(afterDeleteRead).toEqual(deleted);
+  const { stores } = afterDeleteRead;
   expect(stores.spellingReviews).toMatchObject([{ studyDate: nextDay, rating: 'Good' }]);
   expect(stores.learningSessions).toEqual(expect.arrayContaining([
     expect.objectContaining({ wordbookId: book.id, studyDate: day, position: 2, status: 'completed' }),
@@ -617,6 +624,96 @@ async function openPeer(context: BrowserContext, page: Page) {
   await peer.goto(page.url());
   return peer;
 }
+
+test('已完成轮次切本或删本仅清除反馈，切回时原页面只显示总结', async ({ page, context, pages, spellingHarness }) => {
+  const { book, bookUrl } = await seed(page, pages);
+  await setup(page, pages);
+  await chooseManual(page, /^abandon/);
+  await start(page).click();
+  await score(page, 'abandon', 'Good');
+  const reference = await page.evaluate(() => history.state.usr.feedback as {
+    sessionId: string; generation: number; operationId: string;
+  });
+  const peer = await openPeer(context, page);
+  await peer.goto(pages.url + '#/books');
+  await peer.getByRole('button', { name: '新建单词本' }).click();
+  await peer.getByLabel('单词本名称').fill('另一本');
+  await peer.getByRole('button', { name: '创建单词本' }).click();
+  await expect(peer.getByText('另一本', { exact: true })).toBeVisible();
+  await setup(peer, pages);
+  await peer.addScriptTag({ content: spellingHarness });
+
+  async function readSnapshot() {
+    const before = await readLearningData(page);
+    expect(Object.keys(before.stores)).toHaveLength(13);
+    expect(before.generation).toBe(reference.generation);
+    const snapshot = await peer.evaluate(({ sessionId, generation, operationId }) =>
+      window.wordFlowSpellingTest.getSpellingRoundSnapshot(sessionId, generation, operationId), reference);
+    expect(await readLearningData(page)).toEqual(before);
+    expect(snapshot.view.state).toBe('completed');
+    expect(snapshot.view.session).toEqual(before.stores.learningSessions[0]);
+    return snapshot;
+  }
+
+  async function switchBook(name: string) {
+    await peer.getByRole('button', { name: '切换词本' }).click();
+    await peer.getByRole('option', { name: new RegExp(`^${name}`) }).click();
+    await expect(peer.getByText(`当前词本：${name}`)).toBeVisible();
+  }
+
+  async function reloadSummary() {
+    const before = await readLearningData(page);
+    await page.reload();
+    await expect(page.getByRole('heading', { name: '拼写总结' })).toBeVisible();
+    await expect(page.getByText(/正确率 100%/)).toBeVisible();
+    await expect(feedback(page)).toHaveCount(0);
+    expect(await readLearningData(page)).toEqual(before);
+  }
+
+  const original = await readLearningData(page);
+  const normal = await readSnapshot();
+  expect(normal.feedback?.review).toEqual(original.stores.spellingReviews[0]);
+  expect(normal.summary).toMatchObject({ scoredCount: 1, accuracy: 1, ratings: { Good: 1 } });
+  await page.reload();
+  await expect(feedback(page).getByRole('heading', { name: /^Good/ })).toBeVisible();
+  expect(await readLearningData(page)).toEqual(original);
+
+  await switchBook('另一本');
+  expect(await readSnapshot()).toEqual({ ...normal, feedback: null });
+  await reloadSummary();
+  await switchBook(book.name);
+  expect(await readSnapshot()).toEqual(normal);
+  await reloadSummary();
+  expect(await page.evaluate(id => sessionStorage.getItem(`wordflow:spelling-feedback:${id}`), reference.sessionId)).toBeNull();
+
+  await peer.goto(bookUrl);
+  await peer.getByRole('button', { name: '单词本更多操作' }).click();
+  await peer.getByText('删除单词本', { exact: true }).click();
+  await peer.getByRole('dialog').getByRole('button', { name: '删除单词本' }).click();
+  await expect(peer).toHaveURL(pages.url + '#/books');
+  const deleted = await readLearningData(page);
+  expect(deleted.stores.wordbooks).not.toContainEqual(expect.objectContaining({ id: book.id }));
+  expect(deleted.stores.spellingReviews).toEqual(original.stores.spellingReviews);
+  expect(deleted.stores.learningSessions).toEqual(original.stores.learningSessions);
+  expect(await readSnapshot()).toEqual({ ...normal, feedback: null });
+  await reloadSummary();
+
+  // Isolate the existence check with a test-only active ID that points to the deleted book.
+  await peer.evaluate(id => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('user3_settings', 'readwrite');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+      const settings = tx.objectStore('user3_settings');
+      const get = settings.get('app');
+      get.onsuccess = () => settings.put({ ...get.result, activeWordbookId: id });
+    };
+  }), book.id);
+  expect(await readSnapshot()).toEqual({ ...normal, feedback: null });
+});
 
 test('反馈刷新只显示本页真实评分，其他页面完成下一题后显示总结', async ({ page, context, pages }) => {
   await startDailyRound(page, pages);

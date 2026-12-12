@@ -204,12 +204,16 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
     database.transaction('r', [database.runtimeState, ...checkpointTables], async () => {
       if (await readDataGeneration(database) !== generation) throw new DataGenerationError('generation-changed');
       const session = await requireSession(id);
-      const view = await inspect(session, await context(), generation);
+      const ctx = await context();
+      const view = await inspect(session, ctx, generation);
       const summaryReviews = view.state === 'completed' || view.state === 'book-deleted'
         ? await reviewsInSession(id).toArray() : null;
       const summary = summaryReviews ? summarizeSession(session, summaryReviews) : null;
       const snapshot = { view, summary, feedback: null };
       if (!feedbackOperationId || view.state === 'book-changed' || view.state === 'book-deleted') return snapshot;
+      // inspect preserves completed sessions before checking the wordbook.
+      if (session.status === 'completed' &&
+          (ctx.settings.activeWordbookId !== session.wordbookId || !await database.wordbooks.get(session.wordbookId))) return snapshot;
 
       const review = await database.spellingReviews.get(feedbackOperationId);
       if (!review || review.id !== feedbackOperationId || !matchesSpellingSubmission(review, session)) return snapshot;
