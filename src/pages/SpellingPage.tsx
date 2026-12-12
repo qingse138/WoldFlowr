@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -30,6 +30,13 @@ import styles from './SpellingPage.module.css';
 const pickerPageSize = 30;
 const noWords: WordId[] = [];
 
+function readPracticeLimit(input: HTMLInputElement): number | undefined | null {
+  if (!input.validity.valid) return null;
+  if (input.value === '') return undefined;
+  const value = input.valueAsNumber;
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 export function SpellingPage() {
   const generation = useDataGeneration();
   const { state } = useLocation();
@@ -44,7 +51,8 @@ export function SpellingPage() {
   const [prompt, setPrompt] = useState<SpellingPrompt>(training?.request.prompt ?? 'translation');
   const [selection, setSelection] = useState<SpellingSelection>(training?.request.selection ?? (initialWords ? 'manual' : 'daily'));
   const [manual, setManual] = useState(initialWords);
-  const [limitText, setLimitText] = useState(training?.request.limit?.toString() ?? '');
+  const [limit, setLimit] = useState(training?.request.limit ?? undefined);
+  const [validLimit, setValidLimit] = useState(true);
   const [goalEdit, setGoalEdit] = useState<{ snapshot: SpellingCandidates; text: string } | null>(null);
   const [data, setData] = useState<{
     options: SpellingTrainingOptions;
@@ -69,9 +77,6 @@ export function SpellingPage() {
     return () => { alive.current = false; sequence.current++; };
   }, []);
 
-  const limitValue = limitText === '' ? undefined : Number(limitText);
-  const validLimit = limitValue === undefined || (Number.isSafeInteger(limitValue) && limitValue > 0);
-  const limit = validLimit ? limitValue : undefined;
   const manualIds = manual?.ids ?? noWords;
   const options = useMemo<SpellingTrainingOptions>(() => selection === 'manual'
     ? { prompt, selection, wordIds: manualIds, limit }
@@ -134,8 +139,14 @@ export function SpellingPage() {
     }
   }
 
-  function start() {
-    if (!ready || !data || !bookId || mismatched || disabled || !validLimit || !data.candidates.wordIds.length) return;
+  function start(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const input = event.currentTarget.elements.namedItem('spellingLimit');
+    if (!(input instanceof HTMLInputElement)) return;
+    const requestedLimit = readPracticeLimit(input);
+    setValidLimit(requestedLimit !== null);
+    if (requestedLimit === null || !ready || !data || requestedLimit !== data.options.limit ||
+        !bookId || mismatched || disabled || !data.candidates.wordIds.length) return;
     const snapshot = data.candidates;
     const request = { ...data.options, requestId: createSpellingRequestId(), wordbookId: bookId, studyDate: snapshot.plan.studyDate };
     void run(async () => {
@@ -224,18 +235,25 @@ export function SpellingPage() {
               {spellingSelections.map(value => <option key={value} value={value}>{selectionLabels[value]}</option>)}
             </select>
           </label>
-          <TextField label="练习数量上限" type="number" min={1} step={1} placeholder="不限" value={limitText}
-            error={validLimit ? undefined : '请输入正整数，或留空使用全部可用候选。'}
-            disabled={disabled} onChange={event => setLimitText(event.target.value)} />
-          {!ready && !readError && <p role="status">正在读取可练习单词…</p>}
-          {ready && validLimit && <div aria-live="polite">
-            <p>可练习 {mismatched ? 0 : data.candidates.wordIds.length} 词</p>
-            {!mismatched && data.candidates.unavailableWordIds.length > 0 &&
-              <p>{data.candidates.unavailableWordIds.length} 词缺少中文释义，可切换为英文听写。</p>}
-            {selection === 'daily' && plan?.remaining === 0 && <p>今日拼写额度已用完或目标为 0，可调整目标或选择其他范围。</p>}
-            {!mismatched && !data.candidates.wordIds.length && <p>所选范围当前没有可练习的单词。</p>}
-          </div>}
-          <Button disabled={disabled || !ready || !validLimit || mismatched || !data.candidates.wordIds.length} onClick={start}>开始练习</Button>
+          <form className={styles.stack} noValidate onSubmit={start}>
+            <TextField label="练习数量上限" name="spellingLimit" type="number" min={1} step={1}
+              max={Number.MAX_SAFE_INTEGER} placeholder="不限" defaultValue={limit ?? ''}
+              error={validLimit ? undefined : '请输入正整数，或留空使用全部可用候选。'}
+              disabled={disabled} onInput={event => {
+                const value = readPracticeLimit(event.currentTarget);
+                setValidLimit(value !== null);
+                if (value !== null) setLimit(value);
+              }} />
+            {!ready && !readError && <p role="status">正在读取可练习单词…</p>}
+            {ready && <div aria-live="polite">
+              <p>可练习 {mismatched ? 0 : data.candidates.wordIds.length} 词</p>
+              {!mismatched && data.candidates.unavailableWordIds.length > 0 &&
+                <p>{data.candidates.unavailableWordIds.length} 词缺少中文释义，可切换为英文听写。</p>}
+              {selection === 'daily' && plan?.remaining === 0 && <p>今日拼写额度已用完或目标为 0，可调整目标或选择其他范围。</p>}
+              {!mismatched && !data.candidates.wordIds.length && <p>所选范围当前没有可练习的单词。</p>}
+            </div>}
+            <Button type="submit" disabled={disabled || !ready || !validLimit || mismatched || !data.candidates.wordIds.length}>开始练习</Button>
+          </form>
           {selection === 'manual' && bookId && <>
             {mismatched && <InlineMessage tone="warning">所选单词来自另一个词本。请切回原词本，或在当前词本重新选择。</InlineMessage>}
             <ManualWordPicker key={bookId} bookId={bookId} ids={ids} disabled={disabled}

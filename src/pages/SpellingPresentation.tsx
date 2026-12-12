@@ -17,12 +17,15 @@ import styles from './SpellingPage.module.css';
 
 export type SpellingFeedback = Awaited<ReturnType<typeof submitSpellingAnswer>>;
 
+// One word or short phrase, with room for local voice startup and slower speech.
+const spellingSpeechTimeoutMs = 15_000;
+
 function PronunciationButton({ pronunciation, disabled }: { pronunciation: WordPronunciation; disabled?: boolean }) {
-  const speech = useSpeech();
+  const speech = useSpeech(spellingSpeechTimeoutMs);
   return <div className={styles.stack}>
     <Button variant="secondary" disabled={disabled} busy={speech.speakingAccent !== null}
       onClick={() => playWordPronunciation(pronunciation, speech.speak)}>
-      {speech.error ? '重试发音' : '播放发音'}
+      {speech.error && !speech.timedOut ? '重试发音' : '播放发音'}
     </Button>
     {speech.error && <InlineMessage tone="error">{speech.error}</InlineMessage>}
   </div>;
@@ -104,7 +107,7 @@ export function SpellingAnswerFeedback({ result, disabled, nextLabel, onNext }: 
   return <Card className={styles.stack} role="region" aria-label="答案反馈">
     <h2 className={styles.heading}>{spellingRatingLabels[review.rating]}</h2>
     <dl className={styles.stack}>
-      <div><dt>你的输入</dt><dd className={styles.answer}>{review.submission?.answer || '（空答案）'}</dd></div>
+      <div><dt>已保存的输入</dt><dd className={styles.answer}>{review.submission?.answer || '（空答案）'}</dd></div>
       <div><dt>正确拼写</dt><dd className={styles.answer}>{expected}</dd></div>
     </dl>
     {comparison.characters.length > 0 && <ul className={styles.characters} aria-label="逐字符对比">

@@ -400,6 +400,7 @@ updateDailySpellingPlan(target: number, expectedStudyDate: StudyDate, generation
 createSpellingRequestId(): string
 startSpellingSession(input: StartSpelling, generation: DataGeneration): Promise<SpellingSessionView | null>
 getSpellingSession(id: string): Promise<SpellingSessionView>
+getSpellingRoundSnapshot(id: string, generation: DataGeneration, feedbackOperationId?: string): Promise<SpellingRoundSnapshot>
 getSpellingHint(input: SpellingOperation, kind: SpellingHintKind, generation: DataGeneration): Promise<{ operationId: string; hint: SpellingHint; hintsUsed: SpellingHintKind[] }>
 submitSpellingAnswer(input: SubmitSpelling, generation: DataGeneration): Promise<{ review: SpellingReview; expected: string; comparison: SpellingComparison }>
 leaveSpellingSession(id: string, generation: DataGeneration): Promise<SpellingSessionView>
@@ -416,6 +417,7 @@ getSpellingStatistics(options?: SpellingStatisticsOptions): Promise<SpellingStat
 - 新会话的 `queue` 是固定的 `WordId[]`。读取当前题为只读操作。恢复或离开会保存跳过失效项后的游标。移出成员后跳过其未答项，已跳过的项即使重新加入也不会倒退。切本返回 `book-changed`，调回原本可续学。删除原本返回 `book-deleted`，保留断点和历史。跨本共享卡片及流水。普通每日断点会跳过当天已计入完成量或变为未到期的词，额度不足时返回 `quota-reached`，额度恢复后可继续。起始日随会话保留，流水使用评分时的学习日。
 - 题目带不透明的 `operationId`，提交与提示都传该 ID、`sessionId` 和原代次。提示 `first-letter`、`length`、`partial-letters` 在返回前持久化，同类提示重复请求无额外写入。答案比较仅忽略首尾空白和大小写，错误对比使用规范化后字符串的 Unicode 码点下标。显式提交空答案会得到全遗漏和 Again。提示后答对映射 Hard，未提示答对映射 Good。Again 和 Hard 将连续次数归零，第三次连续 Good 后状态为 `mastered`。
 - 同一队列项仅接受一次答案。重复提交相同规范化答案返回最初的结果，改答返回 `stale-operation`，时长采用首次成功提交值。核心校验代次、提示和游标并写入卡片、流水和断点。FSRS 在事务外初始化，事务内确认记忆保持率后计算调度。初始化期间保持率变动返回 `settings-changed`，可用同一代次重新发起同一提交。
+- `getSpellingRoundSnapshot` 在同一个只读事务内验证指定代次，读取实际断点、结束状态下的总结和可选的指定反馈，返回 `{ view, summary, feedback }`。反馈复用提交结果的 `{ review, expected, comparison }` 形状。只有指定流水与会话、操作 ID、已通过的队列位置和单词匹配，而且没有更后位置评分时才返回反馈。跳过未评分项可以推进游标。流水缺失或不匹配、已有更后评分、词本已切换或删除时，反馈为 `null`。旧代次仍返回 `generation-changed`，旧会话和流水沿用原读取兼容性。
 - 调用方提交单题累计有效前台毫秒数，按每题最多 60,000 ms 记入已评分流水与会话，未评分停留不入账。会话总结提供评分分布、次数、去重词数、正确率和累计有效用时。独立统计支持 `from`、`through` 两端包含及可选 `wordbookId`，返回当前卡片状态计数、区间评分汇总和逐日汇总。按本统计取当前成员的全局拼写状态及历史，全局统计保留已删除成员或词本的卡片和历史。
 - 保留 `SpellingMode` 六个旧值。新会话在旧字段写入与题型相同的 `translation` 或 `dictation`，选词范围另存在 `spelling.request`。旧会话没有提示信息，继续时起始提示为空、旧听写方式保留，其他旧模式使用释义或听写回退。既有流水保留评分，缺少来源时不计入每日额度，缺少逐题用时的历史只在原会话中保留累计时长。
 - 非空 `spelling.request` 使用正式入口生成的 `spelling:<requestId>` 会话标识，手动队列必须是规范化请求词表的有序子序列。孤立流水占用的会话 ID 返回 `request-conflict`，缺少已推进断点的重放返回 `stale-operation`。统计与备份共用日历日期校验，单日区间有效。

@@ -13,27 +13,55 @@ import practice from '../components/StudyPractice.module.css';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useStudyRefresh } from '../hooks/useStudyRefresh';
-import { DataGenerationError, getDataGeneration, type DataGeneration } from '../services/data-generation';
+import { DataGenerationError, type DataGeneration } from '../services/data-generation';
 import {
-  getSpellingHint, getSpellingSession, getSpellingSummary, leaveSpellingSession, resumeSpellingSession,
-  SpellingError, submitSpellingAnswer, type SpellingSessionView, type SpellingSummary,
+  getSpellingHint, getSpellingRoundSnapshot, leaveSpellingSession, resumeSpellingSession,
+  SpellingError, submitSpellingAnswer, type SpellingRoundSnapshot, type SpellingSessionView,
 } from '../services/spelling-sessions';
-import { SpellingAnswerFeedback, SpellingQuestionCard, type SpellingFeedback } from './SpellingPresentation';
+import { SpellingAnswerFeedback, SpellingQuestionCard } from './SpellingPresentation';
 import styles from './SpellingPage.module.css';
 
-type RoundLocation = Pick<SpellingSetupLocation, 'entry'> & {
-  feedback?: { generation: DataGeneration; result: SpellingFeedback };
+type FeedbackReference = {
+  sessionId: string;
+  generation: DataGeneration;
+  operationId: string;
 };
 
-type Snapshot = { view: SpellingSessionView; summary: SpellingSummary | null };
+type RoundLocation = Pick<SpellingSetupLocation, 'entry'> & { feedback?: FeedbackReference };
+
+function feedbackStorageKey(id: string): string {
+  return `wordflow:spelling-feedback:${id}`;
+}
+
+function restoreFeedbackReference(reference: FeedbackReference | undefined, id: string, generation: DataGeneration) {
+  if (reference?.sessionId !== id || reference.generation !== generation || typeof reference.operationId !== 'string') return null;
+  const locator = { sessionId: id, generation, operationId: reference.operationId };
+  try {
+    return window.sessionStorage.getItem(feedbackStorageKey(id)) === JSON.stringify(locator) ? locator : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeFeedbackReference(id: string, reference: FeedbackReference | null) {
+  try {
+    const key = feedbackStorageKey(id);
+    if (reference) window.sessionStorage.setItem(key, JSON.stringify(reference));
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    // Keep in-page feedback usable even if the browser blocks tab storage.
+  }
+}
+
 type Write = {
   key: string;
   exits?: boolean;
+  submitsAnswer?: boolean;
   run: () => Promise<void>;
 };
 type Notice = { kind: 'retry'; message: string; write: Write }
   | { kind: 'conflict'; message: string; synced: boolean }
-  | { kind: 'saved'; message: string }
+  | { kind: 'saved'; submitsAnswer: boolean }
   | { kind: 'expired'; message: string };
 
 function checkpoint(view: SpellingSessionView | undefined): string {
@@ -51,10 +79,7 @@ function SpellingRound({ id }: { id: string }) {
   const location = state as RoundLocation | null;
   const navigate = useNavigate();
   const { view: dictionary } = useDictionaryStatus();
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [feedback, setFeedback] = useState(location?.feedback?.generation === generation &&
-    location.feedback.result.review.sessionId === id ? location.feedback.result : null);
-  const [feedbackJustSaved, setFeedbackJustSaved] = useState(false);
+  const [snapshot, setSnapshot] = useState<SpellingRoundSnapshot | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
   const [reading, setReading] = useState(true);
@@ -62,12 +87,16 @@ function SpellingRound({ id }: { id: string }) {
   const active = useRef(true);
   const locked = useRef(false);
   const readSequence = useRef(0);
+  const feedbackReference = useRef<FeedbackReference | null | undefined>(undefined);
+  if (feedbackReference.current === undefined) {
+    feedbackReference.current = restoreFeedbackReference(location?.feedback, id, generation);
+  }
   const view = snapshot?.view;
   const busy = reading || writing;
   const expired = notice?.kind === 'expired';
   const blocked = busy || Boolean(readError) || expired;
-  const shownFeedback = feedback && !expired && (feedbackJustSaved ||
-    (view && feedback.review.submission && view.session.position > feedback.review.submission.position)) ? feedback : null;
+  const shownFeedback = readError ? null : snapshot?.feedback;
+  const savedAwaitingRead = notice?.kind === 'saved';
 
   useEffect(() => {
     active.current = true;
@@ -76,19 +105,26 @@ function SpellingRound({ id }: { id: string }) {
 
   const read = useCallback(async () => {
     const request = ++readSequence.current;
+    const reference = feedbackReference.current;
     setReading(true);
+    setNotice(current => current?.kind === 'conflict' && current.synced ? { ...current, synced: false } : current);
     try {
-      const next = await getSpellingSession(id);
-      if (next.generation !== generation) throw new DataGenerationError('generation-changed');
-      const summary = next.state === 'completed' || next.state === 'book-deleted' ? await getSpellingSummary(id) : null;
-      if (summary && await getDataGeneration() !== generation) throw new DataGenerationError('generation-changed');
+      const next = await getSpellingRoundSnapshot(id, generation, reference?.operationId);
       if (request !== readSequence.current) return;
-      setSnapshot({ view: next, summary });
+      if (reference === feedbackReference.current) {
+        setSnapshot(next);
+        if (reference && !next.feedback) {
+          feedbackReference.current = null;
+          storeFeedbackReference(id, null);
+        }
+      } else {
+        setSnapshot({ ...next, feedback: null });
+      }
       setReadError(null);
       setNotice(current => {
         if (current?.kind === 'saved') return null;
         if (current?.kind === 'conflict') return { ...current, synced: true };
-        if (current?.kind === 'retry' && current.write.key !== checkpoint(next)) {
+        if (current?.kind === 'retry' && current.write.key !== checkpoint(next.view)) {
           return { kind: 'conflict', message: '本轮断点已变化，原操作无法重试。', synced: true };
         }
         return current;
@@ -98,7 +134,8 @@ function SpellingRound({ id }: { id: string }) {
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
-        setFeedback(null);
+        feedbackReference.current = null;
+        storeFeedbackReference(id, null);
         setReadError(null);
       } else {
         setReadError(describeSpellingError(error));
@@ -113,11 +150,16 @@ function SpellingRound({ id }: { id: string }) {
   }, [read, expired, dictionary.activeVersion]);
   useStudyRefresh(refresh);
 
-  function saveFeedback(result: SpellingFeedback | null) {
-    setFeedback(result);
-    setFeedbackJustSaved(result !== null);
-    const state: RoundLocation = { entry: location?.entry, feedback: result ? { generation, result } : undefined };
+  function saveFeedbackReference(reference: FeedbackReference | null) {
+    feedbackReference.current = reference;
+    storeFeedbackReference(id, reference);
+    const state: RoundLocation = { entry: location?.entry, feedback: reference ?? undefined };
     void navigate(pathname, { replace: true, state });
+  }
+
+  function continueAfterFeedback() {
+    saveFeedbackReference(null);
+    setSnapshot(current => current && { ...current, feedback: null });
   }
 
   async function write(action: Write) {
@@ -131,7 +173,7 @@ function SpellingRound({ id }: { id: string }) {
       await action.run();
       if (!active.current) return;
       if (!action.exits) {
-        setNotice({ kind: 'saved', message: '操作已保存。' });
+        setNotice({ kind: 'saved', submitsAnswer: action.submitsAnswer === true });
         await read();
       }
     } catch (error) {
@@ -139,7 +181,8 @@ function SpellingRound({ id }: { id: string }) {
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
-        setFeedback(null);
+        feedbackReference.current = null;
+        storeFeedbackReference(id, null);
         setReadError(null);
       } else if (error instanceof SpellingError &&
         (error.code === 'stale-operation' || error.code === 'quota-reached' || error.code === 'session-not-found')) {
@@ -156,6 +199,8 @@ function SpellingRound({ id }: { id: string }) {
   }
 
   function backToSetup(repeat = false) {
+    feedbackReference.current = null;
+    storeFeedbackReference(id, null);
     const request = repeat ? view?.session.spelling?.request : null;
     const state: SpellingSetupLocation = { entry: location?.entry, training: request && view ? {
       request, generation: view.generation, wordbookId: view.session.wordbookId,
@@ -181,11 +226,11 @@ function SpellingRound({ id }: { id: string }) {
 
   return <>
     <NavBar title="拼写练习" showBack={false} trailing={
-      <Button compact variant="plain" disabled={busy || notice?.kind === 'retry'} onClick={exit}>退出练习</Button>
+      <Button compact variant="plain" disabled={busy || savedAwaitingRead || notice?.kind === 'retry'} onClick={exit}>退出练习</Button>
     } />
     <div className={practice.page}>
       {notice && notice.kind !== 'saved' && <InlineMessage tone="error">
-        {notice.message}{staleNotice && notice.synced && ' 已同步最新进度。'}
+        {notice.message}{staleNotice && notice.synced && !reading && !readError && ' 已同步最新进度。'}
       </InlineMessage>}
       {notice?.kind === 'retry' && <div className={styles.actions}>
         <Button variant="secondary" disabled={blocked} onClick={() => void write(notice.write)}>重试保存</Button>
@@ -205,21 +250,25 @@ function SpellingRound({ id }: { id: string }) {
           <InlineMessage tone="info">正在续练 {view.session.studyDate} 的轮次。新评分计入 {view.currentStudyDate}。</InlineMessage>}
       </section>}
       {shownFeedback ? <SpellingAnswerFeedback key={shownFeedback.review.id}
-        result={shownFeedback} disabled={blocked} nextLabel={completionLabel} onNext={() => saveFeedback(null)} />
-        : view?.state === 'ready' && <SpellingQuestionCard key={view.current.operationId}
+        result={shownFeedback} disabled={blocked} nextLabel={completionLabel} onNext={continueAfterFeedback} />
+        : !(notice?.kind === 'saved' && notice.submitsAnswer) && view?.state === 'ready' && <SpellingQuestionCard key={view.current.operationId}
           question={view.current} disabled={blocked || notice?.kind === 'retry'}
           onHint={kind => {
             const operation = { sessionId: id, operationId: view.current.operationId };
             void write({ key: checkpoint(view), run: async () => {
               const hint = await getSpellingHint(operation, kind, view.generation);
-              if (active.current) setSnapshot({ view: { ...view, current: { ...view.current, hintsUsed: hint.hintsUsed } }, summary: null });
+              if (active.current) setSnapshot({
+                view: { ...view, current: { ...view.current, hintsUsed: hint.hintsUsed } }, summary: null, feedback: null,
+              });
             } });
           }}
           onSubmit={(answer, activeDurationMs) => {
             const input = { sessionId: id, operationId: view.current.operationId, answer, activeDurationMs };
-            void write({ key: checkpoint(view), run: async () => {
-              const result = await submitSpellingAnswer(input, view.generation);
-              if (active.current) saveFeedback(result);
+            void write({ key: checkpoint(view), submitsAnswer: true, run: async () => {
+              await submitSpellingAnswer(input, view.generation);
+              if (active.current) saveFeedbackReference({
+                sessionId: input.sessionId, generation: view.generation, operationId: input.operationId,
+              });
             } });
           }} />}
       {!shownFeedback && view?.state === 'book-changed' && <InlineMessage tone="warning">

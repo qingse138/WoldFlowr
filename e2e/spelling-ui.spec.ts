@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { expect, type Locator, type Page } from '@playwright/test';
+import { expect, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { buildRealDictFixture } from './dict-fixture';
 import { test, type PagesFixture } from './pwa-server';
 import { createBook, lockStore, rateFirstWord, readLearningData, releaseStore, software } from './pwa-ui';
@@ -321,14 +321,16 @@ test('普通保存失败可以重试，已保存后的断点读取失败只重�
   });
   await retry.click();
   await expect(page.getByRole('alert').filter({ hasText: '操作已保存，断点读取失败' })).toBeVisible();
-  await expect(feedback(page).getByRole('heading', { name: /^Good/ })).toBeVisible();
+  await expect(feedback(page)).toHaveCount(0);
   await expect(retry).toHaveCount(0);
   await expect(submit(page)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '退出练习' })).toBeDisabled();
   const committed = await readLearningData(page);
   expect(committed.stores.spellingReviews).toHaveLength(1);
   expect(committed.stores.learningSessions).toMatchObject([{ position: 1, status: 'completed' }]);
   await page.evaluate(() => Reflect.get(window, 'allowSpellingRead')());
   await page.getByRole('button', { name: '重新读取断点' }).click();
+  await expect(feedback(page).getByRole('heading', { name: /^Good/ })).toBeVisible();
   await page.getByRole('button', { name: '查看总结' }).click();
   await expect(page.getByRole('heading', { name: '拼写总结' })).toBeVisible();
   expect(await readLearningData(page)).toEqual(committed);
@@ -591,4 +593,361 @@ test('释义缺失回退为听写，处理无语音、启动失败和播放后�
   await page.evaluate(() => Reflect.get(window, 'wordFlowEndPlayback')(false));
   await expect(playback).toBeEnabled();
   expect((await readLearningData(page)).stores.spellingReviews).toHaveLength(1);
+});
+
+async function startDailyRound(page: Page, pages: PagesFixture, words = ['abandon', 'ability']) {
+  const { bookUrl } = await seed(page, pages);
+  if (words.length > 2) {
+    await page.goto(bookUrl);
+    await page.getByRole('button', { name: '导入单词', exact: true }).click();
+    await page.getByRole('radio', { name: '批量粘贴' }).click();
+    await page.getByLabel('粘贴单词列表').fill(words.slice(2).join(' '));
+    await page.getByRole('button', { name: '开始导入' }).click();
+    await expect(page.getByText('其中 2 个匹配词典')).toBeVisible();
+  }
+  await setup(page, pages);
+  await setGoal(page, words.length);
+  await start(page).click();
+  await expect(answer(page)).toBeEnabled();
+}
+
+async function openPeer(context: BrowserContext, page: Page) {
+  const peer = await context.newPage();
+  await peer.clock.setFixedTime(timeOn(day));
+  await peer.goto(page.url());
+  return peer;
+}
+
+test('反馈刷新只显示本页真实评分，其他页面完成下一题后显示总结', async ({ page, context, pages }) => {
+  await startDailyRound(page, pages);
+  await score(page, ' ABANDON ', 'Good');
+  const first = await readLearningData(page);
+  expect(Object.keys(first.stores)).toHaveLength(13);
+  await page.reload();
+  await expect(feedback(page).getByRole('heading', { name: /^Good/ })).toBeVisible();
+  await expect(feedback(page).getByText('ABANDON', { exact: true })).toBeVisible();
+  expect(await readLearningData(page)).toEqual(first);
+
+  const peer = await openPeer(context, page);
+  await score(peer, 'zzz', 'Again');
+  const finished = await readLearningData(peer);
+  await page.reload();
+  await expect(page.getByRole('heading', { name: '拼写总结' })).toBeVisible();
+  await expect(feedback(page)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '查看总结' })).toHaveCount(0);
+  await expect(page.getByText(/正确率 50%/)).toBeVisible();
+  expect(await readLearningData(page)).toEqual(finished);
+
+  await peer.reload();
+  await expect(feedback(peer).getByText('zzz', { exact: true })).toBeVisible();
+  await peer.getByRole('button', { name: '查看总结' }).click();
+  await peer.reload();
+  await expect(peer.getByRole('heading', { name: '拼写总结' })).toBeVisible();
+  await expect(feedback(peer)).toHaveCount(0);
+  expect(await readLearningData(peer)).toEqual(finished);
+});
+
+test('历史记录中的答案与评分无效，也不能指向另一页已保存的真实操作', async ({ page, context, pages }) => {
+  await startDailyRound(page, pages);
+  await score(page, 'oops', 'Again');
+  const first = await readLearningData(page);
+  await page.evaluate(() => {
+    const state = history.state;
+    Object.assign(state.usr.feedback, { result: { review: { rating: 'Good', submission: { answer: 'fake' } } } });
+    history.replaceState(state, '');
+  });
+  await page.reload();
+  await expect(feedback(page).getByRole('heading', { name: /^Again/ })).toBeVisible();
+  await expect(feedback(page).getByText('oops', { exact: true })).toBeVisible();
+  expect(await readLearningData(page)).toEqual(first);
+
+  const peer = await openPeer(context, page);
+  await score(peer, 'ability', 'Good');
+  const operationId = await peer.evaluate(() => history.state.usr.feedback.operationId as string);
+  const finished = await readLearningData(peer);
+  await page.evaluate(operationId => {
+    const state = history.state;
+    state.usr.feedback.operationId = operationId;
+    history.replaceState(state, '');
+  }, operationId);
+  await page.reload();
+  await expect(page.getByRole('heading', { name: '拼写总结' })).toBeVisible();
+  await expect(feedback(page)).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(finished);
+});
+
+test('四题轮次重放第一题只同步第四题，按流水位置判断且不重复评分', async ({ page, context, pages }) => {
+  await startDailyRound(page, pages, ['abandon', 'ability', 'able', 'about']);
+  await answer(page).fill(' ABANDON ');
+  const peer = await openPeer(context, page);
+  for (const [index, word] of ['abandon', 'ability', 'able'].entries()) {
+    await peer.clock.setFixedTime(new Date(`${day}T1${3 - index}:00:00`));
+    await score(peer, word, 'Good');
+    await peer.getByRole('button', { name: '继续下一题' }).click();
+  }
+  const advanced = await readLearningData(peer);
+  expect(Object.keys(advanced.stores)).toHaveLength(13);
+  expect(advanced.stores.learningSessions).toMatchObject([{ position: 3 }]);
+  expect(advanced.stores.spellingReviews).toHaveLength(3);
+  await backgroundClick(submit(page));
+  await expect(page.getByText('4 / 4 题', { exact: true })).toBeVisible();
+  await expect(answer(page)).toHaveValue('');
+  await expect(submit(page)).toBeEnabled();
+  await expect(feedback(page)).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(advanced);
+});
+
+for (const mutation of ['delete', 'change-session'] as const) {
+  test(`真实评分${mutation === 'delete' ? '不存在' : '与会话不匹配'}时安全放弃历史反馈`, async ({ page, pages }) => {
+    await startDailyRound(page, pages);
+    await score(page, 'abandon', 'Good');
+    await page.evaluate(mutation => new Promise<void>((resolve, reject) => {
+      const id = history.state.usr.feedback.operationId as string;
+      const open = indexedDB.open('WordFlow');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('user3_spellingReviews', 'readwrite');
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onabort = () => { db.close(); reject(tx.error); };
+        const store = tx.objectStore('user3_spellingReviews');
+        const request = store.get(id);
+        request.onsuccess = () => {
+          if (!request.result) { tx.abort(); return; }
+          if (mutation === 'delete') store.delete(id);
+          else store.put({ ...request.result, sessionId: 'unrelated-session' });
+        };
+      };
+    }), mutation);
+    const original = await readLearningData(page);
+    expect(Object.keys(original.stores)).toHaveLength(13);
+    await page.reload();
+    await expect(submit(page)).toBeEnabled();
+    await expect(feedback(page)).toHaveCount(0);
+    expect(await readLearningData(page)).toEqual(original);
+  });
+}
+
+test('实际整库恢复后同一会话的旧历史反馈随代次失效', async ({ page, context, pages }) => {
+  await startDailyRound(page, pages);
+  await score(page, 'abandon', 'Good');
+  const before = await readLearningData(page);
+  const restorer = await context.newPage();
+  await restorer.clock.setFixedTime(timeOn(day));
+  await restorer.addInitScript(() => {
+    Object.defineProperty(navigator, 'canShare', { value: () => false });
+    const post = BroadcastChannel.prototype.postMessage;
+    BroadcastChannel.prototype.postMessage = function (data) {
+      if (this.name !== 'wordflow:data-restore') post.call(this, data);
+    };
+  });
+  await restorer.goto(pages.url + '#/settings');
+  await restoreIdenticalBackup(restorer);
+  await page.reload();
+  await expect(submit(page)).toBeEnabled();
+  await expect(page.getByText('2 / 2 题', { exact: true })).toBeVisible();
+  await expect(feedback(page)).toHaveCount(0);
+  expect(Object.keys(before.stores)).toHaveLength(13);
+  expect(await readLearningData(page)).toEqual({ ...before, generation: before.generation! + 1 });
+});
+
+test('冲突已同步后再次前台读取失败撤销同步文案，仅重读恢复', async ({ page, context, pages }) => {
+  await startDailyRound(page, pages);
+  const peer = await openPeer(context, page);
+  await answer(peer).fill('wrong');
+  await score(page, 'abandon', 'Good');
+  await backgroundClick(submit(peer));
+  const conflict = peer.getByRole('alert').filter({ hasText: '本次操作未生效' });
+  await expect(conflict).toContainText('已同步最新进度');
+  await expect(submit(peer)).toBeEnabled();
+  const first = await readLearningData(peer);
+  expect(first.stores.learningSessions).toMatchObject([{ position: 1 }]);
+  expect(first.stores.spellingReviews).toHaveLength(1);
+  await page.getByRole('button', { name: '继续下一题' }).click();
+  await score(page, 'ability', 'Good');
+  const completed = await readLearningData(page);
+  expect(completed.stores.learningSessions).toMatchObject([{ position: 2 }]);
+  expect(completed.stores.spellingReviews).toHaveLength(2);
+
+  await lockStore(peer, 'learningSessions');
+  try {
+    await peer.evaluate(() => {
+      const get = IDBObjectStore.prototype.get;
+      IDBObjectStore.prototype.get = function (key) {
+        if (this.name === 'user3_learningSessions' && this.transaction.mode === 'readonly') {
+          throw new DOMException('Cannot read the new checkpoint', 'UnknownError');
+        }
+        return get.call(this, key);
+      };
+      Reflect.set(window, 'allowSpellingRead', () => { IDBObjectStore.prototype.get = get; });
+      window.dispatchEvent(new Event('focus'));
+    });
+    await expect(conflict).not.toContainText('已同步最新进度');
+    await expect(submit(peer)).toBeDisabled();
+  } finally {
+    await releaseStore(peer);
+  }
+  const reread = peer.getByRole('button', { name: '重新读取断点' });
+  await expect(reread).toBeEnabled();
+  await expect(conflict).not.toContainText('已同步最新进度');
+  await expect(submit(peer)).toBeDisabled();
+  expect(Object.keys(completed.stores)).toHaveLength(13);
+  expect(await readLearningData(peer)).toEqual(completed);
+
+  await peer.evaluate(() => Reflect.get(window, 'allowSpellingRead')());
+  await reread.click();
+  await expect(conflict).toContainText('已同步最新进度');
+  await expect(peer.getByRole('heading', { name: '拼写总结' })).toBeVisible();
+  await expect(submit(peer)).toHaveCount(0);
+  expect(await readLearningData(peer)).toEqual(completed);
+});
+
+test('听写无终止回调时超时解锁，迟到回调与离页计时不干扰新发音', async ({ page, pages }) => {
+  await page.addInitScript(() => {
+    const calls: SpeechSynthesisUtterance[] = [];
+    let canceled = 0;
+    const synth = Object.assign(new EventTarget(), {
+      cancel() { canceled++; },
+      getVoices: () => ['en-GB', 'en-US'].map(lang => ({ voiceURI: lang, lang, default: true, localService: true })),
+      speak(utterance: SpeechSynthesisUtterance) { calls.push(utterance); },
+    });
+    class Utterance {
+      constructor(readonly text: string) {}
+    }
+    Object.defineProperties(window, {
+      speechSynthesis: { configurable: true, value: synth },
+      SpeechSynthesisUtterance: { configurable: true, value: Utterance },
+    });
+    Reflect.set(window, 'speechTestState', () => ({ canceled, accents: calls.map(call => call.lang) }));
+    Reflect.set(window, 'speechTestEmit', (index: number, error: string | null) => {
+      const utterance = calls[index];
+      if (error) utterance.onerror?.call(utterance, { error } as SpeechSynthesisErrorEvent);
+      else utterance.onend?.call(utterance, new Event('end') as SpeechSynthesisEvent);
+    });
+  });
+  await seed(page, pages);
+  await setup(page, pages);
+  await chooseManual(page, /^abandon/);
+  await page.getByLabel('出题方式').selectOption('dictation');
+  await start(page).click();
+  await page.clock.install({ time: timeOn(day) });
+  const original = await readLearningData(page);
+  const playback = page.getByRole('button', { name: '播放发音', exact: true });
+  const emit = (index: number, error: string | null) =>
+    page.evaluate(([index, error]) => Reflect.get(window, 'speechTestEmit')(index, error), [index, error] as const);
+  const speechState = () => page.evaluate(() => Reflect.get(window, 'speechTestState')());
+
+  for (const [index, error] of ['canceled', 'interrupted', null].entries()) {
+    await playback.click();
+    await emit(index, error);
+    await expect(playback).toBeEnabled();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  }
+  await playback.click();
+  await expect(playback).toBeDisabled();
+  await page.clock.fastForward(10_000);
+  await expect(playback).toBeDisabled();
+  await page.clock.fastForward(5_000);
+  await expect(page.getByRole('alert')).toContainText('未收到发音结束确认');
+  await expect(playback).toBeEnabled();
+  expect(await speechState()).toMatchObject({ canceled: 4, accents: ['en-GB', 'en-GB', 'en-GB', 'en-GB'] });
+  await playback.click();
+  await emit(3, 'audio-busy');
+  await expect(playback).toBeDisabled();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await emit(4, 'audio-busy');
+  await expect(page.getByRole('alert')).toContainText('发音失败');
+  await page.getByRole('button', { name: '重试发音' }).click();
+
+  await exit(page);
+  await expect(continueRound(page)).toBeEnabled();
+  expect(Object.keys(original.stores)).toHaveLength(13);
+  expect(await readLearningData(page)).toEqual(original);
+  await page.goto(pages.url + '#/word/word%3Av1%3Aability');
+  await page.getByRole('button', { name: '美音朗读 ability' }).click();
+  const detailPlayback = await speechState();
+  expect(detailPlayback.accents.at(-1)).toBe('en-US');
+  await page.clock.fastForward(20_000);
+  await emit(5, 'audio-busy');
+  expect(await speechState()).toEqual(detailPlayback);
+  await expect(page.getByText(/发音失败|未收到发音结束确认/)).toHaveCount(0);
+  await emit(6, null);
+  expect(await readLearningData(page)).toEqual(original);
+
+  await page.goto(pages.url + '#/');
+  await page.getByRole('button', { name: '开始学习' }).click();
+  const recall = page.getByRole('button', { name: '英音朗读 abandon' });
+  await expect(recall).toBeEnabled();
+  const recallBeforeAudio = await readLearningData(page);
+  await recall.click();
+  await emit(7, 'audio-busy');
+  await expect(page.getByText(/发音失败/)).toBeVisible();
+  await recall.click();
+  await emit(8, null);
+  await expect(page.getByText(/发音失败/)).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(recallBeforeAudio);
+  await page.getByRole('button', { name: '显示释义' }).click();
+  await page.getByRole('button', { name: /^熟练/ }).click();
+  await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
+
+  await page.goto(pages.url + '#/');
+  await page.getByRole('button', { name: /^今日巩固/ }).click();
+  await start(page).click();
+  const consolidation = page.getByRole('button', { name: '美音朗读 abandon' });
+  await expect(consolidation).toBeEnabled();
+  const consolidationBeforeAudio = await readLearningData(page);
+  await consolidation.click();
+  await emit(9, 'interrupted');
+  await consolidation.click();
+  await emit(10, null);
+  await expect(page.getByText(/发音失败|未收到发音结束确认/)).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(consolidationBeforeAudio);
+});
+
+test('数量上限的无效原生输入不能提交，修正及真正留空正常创建', async ({ page, pages }) => {
+  await seed(page, pages);
+  await setup(page, pages);
+  await page.getByLabel('选词范围').selectOption('unpracticed');
+  await expect(start(page)).toBeEnabled();
+  const limit = page.getByLabel('练习数量上限');
+  const error = page.getByRole('alert').filter({ hasText: '请输入正整数' });
+  const original = await readLearningData(page);
+  expect(Object.keys(original.stores)).toHaveLength(13);
+
+  for (const text of ['1e', '2e-']) {
+    await limit.fill('');
+    await limit.pressSequentially(text);
+    expect(await limit.evaluate((input: HTMLInputElement) => ({ value: input.value, bad: input.validity.badInput })))
+      .toEqual({ value: '', bad: true });
+    await expect(error).toBeVisible();
+    await expect(start(page)).toBeDisabled();
+    await limit.evaluate((input: HTMLInputElement) => input.form?.requestSubmit());
+    expect(await readLearningData(page)).toEqual(original);
+  }
+  for (const text of ['-1', '1.5', '0', '9007199254740992']) {
+    await limit.fill(text);
+    await expect(error).toBeVisible();
+    await expect(start(page)).toBeDisabled();
+    await limit.evaluate((input: HTMLInputElement) => input.form?.requestSubmit());
+    expect(await readLearningData(page)).toEqual(original);
+  }
+
+  await limit.fill('1');
+  await expect(error).toHaveCount(0);
+  await start(page).click();
+  await expect(page.getByText('1 / 1 题', { exact: true })).toBeVisible();
+  await exit(page);
+  await page.getByLabel('选词范围').selectOption('unpracticed');
+  await expect(limit).toHaveValue('');
+  await expect(error).toHaveCount(0);
+  await start(page).click();
+  await expect(page.getByText('1 / 2 题', { exact: true })).toBeVisible();
+  const after = await readLearningData(page);
+  expect(after.stores.learningSessions).toHaveLength(2);
+  expect(after.stores.learningSessions).toEqual(expect.arrayContaining([
+    expect.objectContaining({ queue: ['word:v1:abandon'], spelling: { request: expect.objectContaining({ limit: 1 }), hintsUsed: [] } }),
+    expect.objectContaining({ queue: ['word:v1:abandon', 'word:v1:ability'], spelling: { request: expect.objectContaining({ limit: null }), hintsUsed: [] } }),
+  ]));
+  expect({ ...after.stores, learningSessions: [] }).toEqual(original.stores);
+  expect(after.generation).toBe(original.generation);
 });
