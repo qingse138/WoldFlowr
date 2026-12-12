@@ -9,6 +9,13 @@ export function isStudyDate(value: unknown): value is StudyDate {
   return Number.isFinite(+day) && day.toISOString().startsWith(value);
 }
 
+/** Advance a calendar label without applying local time or a 24-hour epoch interval. */
+export function addStudyDays(day: StudyDate, count: number): StudyDate {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + count);
+  return date.toISOString().split('T')[0];
+}
+
 /** Date resolves a missing local boundary forward and a repeated boundary to its first occurrence. */
 export function studyDateAt(instant = now(), boundaryMinutes = defaultBoundaryMinutes): StudyDate {
   if (!Number.isFinite(instant.getTime()) || !Number.isInteger(boundaryMinutes) ||

@@ -1,6 +1,7 @@
 import { Dexie } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
-import type { Wordbook, WordbookId, WordId } from '../types';
+import { recallStatus } from '../lib/recall-policy';
+import type { RecallCard, SpellingCard, SpellingStatus, Wordbook, WordbookId, WordId } from '../types';
 
 export class WordbookError extends Error {
   constructor(
@@ -30,6 +31,26 @@ export async function readWordbookRecallCards(database: WordFlowDatabase, wordbo
   const keys = await orderedWordbookMembers(database, wordbookId).primaryKeys();
   const wordIds = keys.map(([, wordId]) => wordId);
   return { wordIds, cards: await database.recallCards.bulkGet(wordIds) };
+}
+
+export function wordbookProgressTally() {
+  let learned = 0;
+  let recallMastered = 0;
+  const spelling: Record<SpellingStatus, number> = { unpracticed: 0, incorrect: 0, correct: 0, mastered: 0 };
+  return {
+    add(recall: RecallCard | undefined, card: SpellingCard | undefined) {
+      const status = recallStatus(recall);
+      learned += Number(status !== 'unlearned');
+      recallMastered += Number(status === 'mastered');
+      spelling[card?.status ?? 'unpracticed']++;
+    },
+    totals() {
+      const { unpracticed, incorrect, correct, mastered } = spelling;
+      const practiced = incorrect + correct + mastered;
+      const total = practiced + unpracticed;
+      return { total, learned, unlearned: total - learned, practiced, unpracticed, recallMastered, spelling: { ...spelling } };
+    },
+  };
 }
 
 /** Caller owns the write transaction, validates the book and excludes existing members. */

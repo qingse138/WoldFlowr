@@ -17,6 +17,7 @@ import { SearchPage } from './pages/SearchPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SpellingPage } from './pages/SpellingPage';
 import { SpellingRoundPage } from './pages/SpellingRoundPage';
+import { StatisticsPage } from './pages/StatisticsPage';
 import { WordbookDetailPage } from './pages/WordbookDetailPage';
 import { WordbooksPage } from './pages/WordbooksPage';
 import { WordDetailPage } from './pages/WordDetailPage';
@@ -73,6 +74,7 @@ function UserDataRoutes() {
               <Route path="consolidation/:sessionId" element={<ConsolidationRoundPage />} />
               <Route path="spelling" element={<SpellingPage />} />
               <Route path="spelling/:sessionId" element={<SpellingRoundPage />} />
+              <Route path="statistics" element={<StatisticsPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
           </Routes>

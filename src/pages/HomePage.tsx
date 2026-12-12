@@ -421,6 +421,13 @@ export function HomePage() {
     }
   });
 
+  const statisticsEntry = {
+    key: 'statistics',
+    icon: 'clock' as const,
+    title: '学习统计',
+    subtitle: '进度、时长与待复习',
+    onClick: () => void navigate('/statistics'),
+  };
   const quickEntries: ReadonlyArray<{
     key: string;
     icon: IconName;
@@ -489,6 +496,7 @@ export function HomePage() {
           subtitle: progress ? `${formatCount(progress.unlearned)} 词` : '查看未学',
           onClick: () => void navigate(bookListPath(active.id, 'unlearned')),
         },
+        statisticsEntry,
         {
           key: 'settings',
           icon: 'gear',
@@ -497,7 +505,7 @@ export function HomePage() {
           onClick: () => void navigate('/settings'),
         },
       ]
-    : [];
+    : [statisticsEntry];
 
   const editingCompleted =
     editingPlanField === 'newWordTarget'
@@ -730,7 +738,7 @@ export function HomePage() {
         </Card>
       )}
 
-      {!loading && active && (
+      {!loading && (
         <section className={styles.quickGrid} aria-label="快捷入口">
           {quickEntries.map((entry) => (
             <button

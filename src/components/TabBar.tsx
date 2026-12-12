@@ -14,6 +14,7 @@ const TABS: readonly TabItem[] = [
   { to: '/', label: '首页', icon: 'home', end: true },
   { to: '/books', label: '单词本', icon: 'book' },
   { to: spellingPath, label: '拼写', icon: 'edit' },
+  { to: '/statistics', label: '统计', icon: 'clock' },
   { to: '/settings', label: '设置', icon: 'gear' },
 ];
 

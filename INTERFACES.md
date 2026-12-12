@@ -509,6 +509,28 @@ getWordLearningHistory(wordId: WordId, options?: {
 - 总结还提供 `state` 和未评分 `pending`，按 new、review、earlyReview 各自去重。暂停或删除起始本时，使用保存的断点；当前可继续时，按最新成员、卡片和额度计算。已提交的历史可在删除起始本后查询。
 - 词历史在同一只读事务中返回 `recallCard: RecallCard | null`、`spellingCard: SpellingCard | null` 和 `recall`、`spelling` 两个独立的 `{ total, items }`。当前卡片缺失时对应值为 `null`。确认背诵重置后 `recallCard` 为 `null`，仍可读取背诵与拼写流水，以及已有的 `spellingCard`。两个分页分别设置，默认从 0 取 50 条，各允许 1–500。流水按评分时间倒序，同一时间按流水 ID 倒序，背诵流水附带 `source`。按精确标识查询，成员或词本移除后仍可读取保留的数据。
 
+## 综合学习统计
+
+从 `src/services/learning-statistics.ts` 导入。阶段 4A 已确认下列只读接口。
+
+```ts
+type StatisticsRange = '7d' | '30d' | '90d' | 'all'
+getLearningStatistics(range?: StatisticsRange): Promise<LearningStatisticsSnapshot>
+subscribeLearningStatistics(
+  range: StatisticsRange,
+  onSnapshot: (snapshot: LearningStatisticsSnapshot) => void,
+  onError: (reason: unknown) => void,
+): () => void
+```
+
+- `getLearningStatistics` 默认读取最近 7 天。四个选项均以单个只读事务返回，包含 `generation`、读取时刻 `readAt` 和按当前设置求得的 `studyDate`。无效范围以 `RangeError` 拒绝。订阅先报告初次结果，再在相关本地存储变化时重读，返回取消订阅函数。读取错误报告给 `onError`，显式重读可重新订阅。界面在重新可见、前台返回和学习日切换时刷新，并沿用应用的恢复通知。
+- `current` 和 `wordbooks[]` 反映当前成员的总数、背诵已学、未学、熟练数，以及已拼写和四种当前拼写状态。各词本独立、全局按 `WordId` 去重。背诵熟练沿用 FSRS `review` 状态。拼写熟练为三次连续无提示拼对后的独立卡片状态。
+- `lifetime` 是存留的累计评分历史。`history` 包含 `range`、`from`、`through`、`days` 和区间内的背诵、拼写评分汇总。每日与区间各自按 `WordId` 去重，同时返回实际评分次数。复习合计包含 `earlyReview`，提前复习另有次数及词数。拼写的 `correctCount` 为 `Hard` 加 `Good`，`accuracy` 在没有评分时为 `null`，有评分时为 0 至 1 的比率。移出成员、删除词本或重置背诵卡不影响保留的评分历史。
+- 最近 N 天包含当前学习日，按流水保存的 `studyDate` 取闭区间，每天均有记录行。全部时间涵盖保存的最早和最晚记录及当前学习日，返回有记录日期和当前日，区间内其余日期按零记录呈现。`streak` 含当前及最长连续天数、有效学习日数与最后有效日期。以有效背诵或拼写评分的学习日并集计算，当前连续段可结束于当前日或昨日。巩固评分独立归属，每日返回评分次数、去重词数、评分分布、有效用时与该日评分覆盖的轮次。
+- `history.time` 区分可日归属用时和缺少可日归属用时的评分次数，时长均为毫秒。背诵只在评分数与会话已完成位置匹配、累计用时符合单题 60 秒上限、起始日及全部评分保存日一致时将会话累计值归入该日。拼写采用保存的逐题时长。`lifetime.unallocatedRecallMs` 和 `unallocatedSpellingMs` 分别保留全库无法按日分配的已知会话时长，拼写按会话累计值扣除该会话已有逐题时长。今日巩固使用单独的逐题有效用时。
+- `forecast` 分背诵、拼写，使用当前成员已学或已练卡片的 `fsrs.dueAt`。`dueNow` 包含 `overdue`，后者的到期学习日早于当前日。`laterToday` 为今天尚未到时刻的数量。`days` 涵盖明日起连续 30 个学习日，包含零到期日期。预测以读取时的排程为准，实际后续训练会改变数量。每日计划额度不参与这些计数。
+- 沿用数据库结构 v3、备份格式 v4 与现有统计服务返回契约。统计仅读取当前逻辑表和持久代次，未加载内置词典。
+
 ## 服务测试入口
 
 背诵服务提供 `createRecallQueueService(db, clock?)`、`createRecallSessionService(db, clock?)`。可注入返回 `Date` 的时钟和独立 Dexie 连接。默认服务使用统一 Clock。

@@ -2,7 +2,6 @@ import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { runDataWrite, type DataGeneration } from './data-generation';
 import { now } from '../lib/clock';
-import { hasLearnedRecall } from '../lib/recall-policy';
 import { createWordId, getWordSpelling } from '../lib/word-identity';
 import type {
   RecallCard, SpellingCard, Wordbook, WordbookId, WordbookMember, WordId,
@@ -13,7 +12,7 @@ import {
 } from './dictionary-data';
 import { readAppSettings } from './settings';
 import {
-  appendWordbookMembers, orderedWordbookMembers, readWordbookRecallCards, requireWordbook, WordbookError,
+  appendWordbookMembers, orderedWordbookMembers, readWordbookRecallCards, requireWordbook, WordbookError, wordbookProgressTally,
 } from './wordbook-data';
 
 export { WordbookError } from './wordbook-data';
@@ -176,10 +175,10 @@ export function createWordbookService(database: WordFlowDatabase) {
       await requireWordbook(database, id);
       const { wordIds, cards } = await readWordbookRecallCards(database, id);
       const spelling = await spellingCards.bulkGet(wordIds);
-      const learned = cards.filter(hasLearnedRecall).length;
-      const practiced = spelling.filter((card) => card && card.status !== 'unpracticed').length;
-      const total = wordIds.length;
-      return { total, learned, unlearned: total - learned, practiced, unpracticed: total - practiced };
+      const progress = wordbookProgressTally();
+      cards.forEach((card, index) => progress.add(card, spelling[index]));
+      const { total, learned, unlearned, practiced, unpracticed } = progress.totals();
+      return { total, learned, unlearned, practiced, unpracticed };
     });
   }
 
