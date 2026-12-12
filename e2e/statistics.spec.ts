@@ -3,12 +3,51 @@ import { expect, type Page } from '@playwright/test';
 import { buildRealDictFixture } from './dict-fixture';
 import { test } from './pwa-server';
 import { beginConsolidation, createBook, rateFirstWord, readLearningData, software } from './pwa-ui';
+import {
+  armStatisticsRead, clearStatisticsFault, installStatisticsReadControl, readStatisticsTrace, releaseStatisticsRead,
+  waitForStatisticsRead,
+} from './statistics-read-control';
 
 const fixedTime = new Date('2028-02-29T13:00:00');
 const nav = (page: Page) => page.getByRole('navigation', { name: '主导航' });
 const dataPanel = (page: Page) => page.getByRole('region', { name: '数据备份与恢复' });
 const dayRow = (page: Page, tableName: string, day: string) =>
   page.getByRole('table', { name: tableName }).getByRole('row', { name: new RegExp(`^${day}`) });
+const overview = (page: Page) => page.getByRole('heading', { name: '学习数据总览' });
+const rangeSelect = (page: Page) => page.getByLabel('时间范围');
+const refresh = (page: Page) => page.getByRole('button', { name: '重新读取' });
+const counts = (page: Page) => dayRow(page, '每日学习数量', '2028-02-29').getByRole('cell');
+
+async function expectLoading(page: Page, range: string) {
+  await expect(rangeSelect(page)).toHaveValue(range);
+  await expect(page.getByText('正在读取学习统计…')).toBeVisible();
+  await expect(overview(page)).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+}
+
+async function expectReadError(page: Page) {
+  await expect(page.getByRole('alert')).toContainText('读取学习统计失败');
+  await expect(page.getByText('正在读取学习统计…')).toHaveCount(0);
+  await expect(overview(page)).toHaveCount(0);
+  await expect(refresh(page)).toBeEnabled();
+}
+
+async function seedOrClearRecall(page: Page, seed: boolean) {
+  await page.evaluate(seed => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('user3_recallReviews', 'readwrite');
+      const reviews = tx.objectStore('user3_recallReviews');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+      if (seed) reviews.add({ id: 'audit-score', studyDate: '2028-02-29', reviewedAt: Date.now(),
+        wordId: 'word:v1:abandon', sessionId: 'historical-session', task: 'new', rating: 'Again' });
+      else reviews.delete('audit-score');
+    };
+  }), seed);
+}
 
 async function downloadBackup(page: Page) {
   const download = page.waitForEvent('download');
@@ -16,6 +55,17 @@ async function downloadBackup(page: Page) {
   const path = await (await download).path();
   if (!path) throw new Error('Missing the downloaded backup');
   return readFile(path);
+}
+
+async function restoreStatisticsBackup(page: Page, buffer: Buffer) {
+  const chooser = page.waitForEvent('filechooser');
+  await dataPanel(page).getByRole('button', { name: '选择备份文件恢复' }).click();
+  await (await chooser).setFiles({ name: 'wordflow-backup.json', mimeType: 'application/json', buffer });
+  await dataPanel(page).getByRole('button', { name: '生成恢复前保护备份' }).click();
+  await downloadBackup(page);
+  await dataPanel(page).getByRole('button', { name: '我已保存保护备份' }).click();
+  await page.getByRole('button', { name: '确认替换并恢复' }).click();
+  await expect(page.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible();
 }
 
 test('统计入口、空数据、范围切换、深色显示与读取失败重试保持全表一致', async ({ page, pages }) => {
@@ -75,14 +125,23 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   const baseline = await readLearningData(page);
   expect(Object.keys(baseline.stores)).toHaveLength(13);
   const stats = await context.newPage();
+  await installStatisticsReadControl(stats);
   await stats.clock.setFixedTime(fixedTime);
   await stats.goto(pages.url + '#/statistics');
-  const counts = (target: Page) => dayRow(target, '每日学习数量', '2028-02-29').getByRole('cell');
   await expect(counts(stats)).toHaveText(['0', '0', '0']);
   expect(await readLearningData(stats)).toEqual(baseline);
 
   await page.goto(pages.url + '#/');
+  const lastRead = (await readStatisticsTrace(stats)).at(-1)!.id;
+  await armStatisticsRead(stats, 'abort', true);
   await rateFirstWord(page);
+  const afterRecall = await readLearningData(page);
+  expect(afterRecall.stores.recallReviews).toHaveLength(1);
+  await waitForStatisticsRead(stats, lastRead, { range: '7d', outcome: 'abort' });
+  await expectReadError(stats);
+  expect(await readLearningData(stats)).toEqual(afterRecall);
+  await clearStatisticsFault(stats);
+  await refresh(stats).click();
   await expect(counts(stats)).toHaveText(['1', '0', '0']);
   await page.goto(pages.url + '#/');
   const round = await beginConsolidation(page, consolidationHarness);
@@ -110,14 +169,7 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   expect(await readLearningData(stats)).toEqual(scored);
 
   await page.goto(pages.url + '#/settings');
-  const chooser = page.waitForEvent('filechooser');
-  await dataPanel(page).getByRole('button', { name: '选择备份文件恢复' }).click();
-  await (await chooser).setFiles({ name: 'wordflow-backup.json', mimeType: 'application/json', buffer: initial });
-  await dataPanel(page).getByRole('button', { name: '生成恢复前保护备份' }).click();
-  await downloadBackup(page);
-  await dataPanel(page).getByRole('button', { name: '我已保存保护备份' }).click();
-  await page.getByRole('button', { name: '确认替换并恢复' }).click();
-  await expect(page.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible();
+  await restoreStatisticsBackup(page, initial);
   await expect(counts(stats)).toHaveText(['0', '0', '0']);
   await expect(consolidation).toHaveText(['0', '0', '0', '0秒', '0', '0', '0', '0']);
   expect(await readLearningData(stats)).toEqual({ ...baseline, generation: 1 });
@@ -132,6 +184,180 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   await expect(offline.getByRole('heading', { name: '手机测试词本' })).toBeVisible();
   expect(await readLearningData(offline)).toEqual({ ...baseline, generation: 1 });
 });
+
+for (const fault of ['abort', 'unknown'] as const) {
+  test(`P2-1 真实统计事务首次失败及手动重读 (${fault})`, async ({ page, pages }) => {
+    pages.dictionary = buildRealDictFixture();
+    await installStatisticsReadControl(page);
+    await page.clock.setFixedTime(fixedTime);
+    await page.goto(pages.url + '#/settings');
+    await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+    await seedOrClearRecall(page, true);
+    const baseline = await readLearningData(page);
+    expect(baseline).toMatchObject({ version: 30, generation: 0 });
+    expect(Object.keys(baseline.stores)).toHaveLength(13);
+
+    await armStatisticsRead(page, fault, true);
+    await nav(page).getByRole('link', { name: '统计' }).click();
+    await waitForStatisticsRead(page, 0, { range: '7d', outcome: fault });
+    await expectReadError(page);
+    expect(await readLearningData(page)).toEqual(baseline);
+    const last = (await readStatisticsTrace(page)).at(-1)!.id;
+    await clearStatisticsFault(page);
+    await refresh(page).click();
+    await waitForStatisticsRead(page, last, { range: '7d', outcome: 'complete' });
+    await expect(counts(page)).toHaveText(['1', '0', '0']);
+    await expect(refresh(page)).toBeEnabled();
+    expect(await readLearningData(page)).toEqual(baseline);
+  });
+}
+
+test('P2-1 已有统计后中止、故障期间离页、迟到错误及重新进入', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await installStatisticsReadControl(page);
+  await page.clock.setFixedTime(fixedTime);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await seedOrClearRecall(page, true);
+  const baseline = await readLearningData(page);
+  await nav(page).getByRole('link', { name: '统计' }).click();
+  await expect(counts(page)).toHaveText(['1', '0', '0']);
+
+  const start = (await readStatisticsTrace(page)).at(-1)!.id;
+  await armStatisticsRead(page, 'abort');
+  await refresh(page).click();
+  const failed = await waitForStatisticsRead(page, start, { range: '7d', outcome: 'abort' });
+  await expectReadError(page);
+  expect(await readLearningData(page)).toEqual(baseline);
+  await refresh(page).click();
+  const recovered = await waitForStatisticsRead(page, failed.id, { range: '7d', outcome: 'complete' });
+  await expect(counts(page)).toHaveText(['1', '0', '0']);
+
+  await armStatisticsRead(page, 'hold-abort');
+  await refresh(page).click();
+  const held = await waitForStatisticsRead(page, recovered.id, { range: '7d', outcome: 'abort' });
+  await expectLoading(page, '7d');
+  await nav(page).getByRole('link', { name: '设置' }).click();
+  await expect(page.getByRole('heading', { name: '设置' })).toBeVisible();
+  await releaseStatisticsRead(page, held.id);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(baseline);
+  await nav(page).getByRole('link', { name: '统计' }).click();
+  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expect(refresh(page)).toBeEnabled();
+  expect(await readLearningData(page)).toEqual(baseline);
+});
+
+test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取身份', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await installStatisticsReadControl(page);
+  await page.clock.setFixedTime(fixedTime);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await nav(page).getByRole('link', { name: '统计' }).click();
+  await expect(counts(page)).toHaveText(['0', '0', '0']);
+  const baseline = await readLearningData(page);
+  const first = (await readStatisticsTrace(page)).at(-1)!;
+  await armStatisticsRead(page, 'hold-complete');
+  await rangeSelect(page).selectOption('30d');
+  const old = await waitForStatisticsRead(page, first.id, { range: '30d', outcome: 'complete', generation: 0, scores: 0 });
+  await expectLoading(page, '30d');
+  expect(await readLearningData(page)).toEqual(baseline);
+  await seedOrClearRecall(page, true);
+  const scored = await readLearningData(page);
+  expect(scored).toEqual({ ...baseline, stores: { ...baseline.stores, recallReviews: [expect.objectContaining({ id: 'audit-score' })] } });
+  await armStatisticsRead(page, 'hold-complete');
+  await rangeSelect(page).selectOption('7d');
+  const again = await waitForStatisticsRead(page, old.id, { range: '7d', outcome: 'complete', generation: 0, scores: 1 });
+  await expectLoading(page, '7d');
+  await releaseStatisticsRead(page, again.id);
+  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await releaseStatisticsRead(page, old.id);
+  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  expect(await readLearningData(page)).toEqual(scored);
+
+  await armStatisticsRead(page, 'hold-abort');
+  await refresh(page).click();
+  const refreshRead = await waitForStatisticsRead(page, again.id, { range: '7d', outcome: 'abort' });
+  await page.evaluate(() => { location.hash = '/statistics?range=30d'; });
+  const next = await waitForStatisticsRead(page, refreshRead.id, { range: '30d', outcome: 'complete' });
+  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await releaseStatisticsRead(page, refreshRead.id);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  await armStatisticsRead(page, 'hold-complete');
+  await page.evaluate(() => history.back());
+  const back = await waitForStatisticsRead(page, next.id, { range: '7d', outcome: 'complete', generation: 0, scores: 1 });
+  await expectLoading(page, '7d');
+  await releaseStatisticsRead(page, back.id);
+  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await armStatisticsRead(page, 'hold-complete');
+  await page.evaluate(() => history.forward());
+  const forward = await waitForStatisticsRead(page, back.id, { range: '30d', outcome: 'complete', generation: 0, scores: 1 });
+  await expectLoading(page, '30d');
+  await releaseStatisticsRead(page, forward.id);
+  await expect(counts(page)).toHaveText(['1', '0', '0']);
+
+  for (let i = 0; i < 3; i++) {
+    await nav(page).getByRole('link', { name: '设置' }).click();
+    await expect(overview(page)).toHaveCount(0);
+    const count = (await readStatisticsTrace(page)).length;
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    expect((await readStatisticsTrace(page)).length).toBe(count);
+    await nav(page).getByRole('link', { name: '统计' }).click();
+    await expect(counts(page)).toHaveText(['1', '0', '0']);
+    expect((await readStatisticsTrace(page)).length).toBe(count + 1);
+    expect(await readLearningData(page)).toEqual(scored);
+  }
+});
+
+for (const broadcast of [true, false]) {
+  test(`P2-2 7→30→7 与真实全量恢复交错 (${broadcast ? '有' : '无'}恢复广播)`, async ({ page, context, pages }) => {
+    pages.dictionary = buildRealDictFixture();
+    if (!broadcast) await page.addInitScript(() => {
+      const post = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function (value) {
+        if (this.name !== 'wordflow:data-restore') post.call(this, value);
+      };
+    });
+    await page.clock.setFixedTime(fixedTime);
+    await page.goto(pages.url + '#/settings');
+    await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+    await seedOrClearRecall(page, true);
+    await dataPanel(page).getByRole('button', { name: '完整备份', exact: true }).click();
+    const file = await downloadBackup(page);
+    const incoming = await readLearningData(page);
+    await seedOrClearRecall(page, false);
+    const before = await readLearningData(page);
+    expect(before.stores.recallReviews).toHaveLength(0);
+    expect(incoming.stores.recallReviews).toHaveLength(1);
+
+    const stats = await context.newPage();
+    await installStatisticsReadControl(stats);
+    await stats.clock.setFixedTime(fixedTime);
+    await stats.goto(pages.url + '#/statistics');
+    await expect(counts(stats)).toHaveText(['0', '0', '0']);
+    const first = (await readStatisticsTrace(stats)).at(-1)!;
+    await armStatisticsRead(stats, 'hold-complete', true);
+    await rangeSelect(stats).selectOption('30d');
+    const old = await waitForStatisticsRead(stats, first.id, { range: '30d', outcome: 'complete', generation: 0, scores: 0 });
+    await expectLoading(stats, '30d');
+    expect(await readLearningData(stats)).toEqual(before);
+    await restoreStatisticsBackup(page, file);
+    const restored = { ...incoming, generation: 1 };
+    expect(await readLearningData(stats)).toEqual(restored);
+    await rangeSelect(stats).selectOption('7d');
+    const latest = await waitForStatisticsRead(stats, old.id, { range: '7d', outcome: 'complete', generation: 1, scores: 1 });
+    await expectLoading(stats, '7d');
+    await clearStatisticsFault(stats);
+    await releaseStatisticsRead(stats, latest.id);
+    await expect(counts(stats)).toHaveText(['1', '0', '0']);
+    await releaseStatisticsRead(stats, old.id);
+    await expect(counts(stats)).toHaveText(['1', '0', '0']);
+    await expect(stats.getByRole('alert')).toHaveCount(0);
+    expect(await readLearningData(stats)).toEqual(restored);
+  });
+}
 
 test('大词本和大量历史仍可读取，查询前后 13 张用户表与代次一致', async ({ page, pages, browserName }, testInfo) => {
   test.setTimeout(120_000);
@@ -186,5 +412,71 @@ test('大词本和大量历史仍可读取，查询前后 13 张用户表与代�
   expect(elapsed).toBeLessThan(15_000);
   await expect(dayRow(page, '每日学习数量', '2028-02-29').getByRole('cell')).toHaveText(['0', memberCount.toLocaleString('zh-CN'), '0']);
   expect(baseline.stores.recallReviews).toHaveLength(4 * memberCount);
+  expect(await readLearningData(page)).toEqual(baseline);
+});
+
+test('P2-3 同规模混合流水在 5 秒内呈现，今日巩固跨批完整', async ({ page, pages }, testInfo) => {
+  // WebKit prepares the native fixture separately from the measured page read.
+  test.setTimeout(240_000);
+  pages.dictionary = buildRealDictFixture();
+  await page.clock.setFixedTime(fixedTime);
+  await page.goto(pages.url + '#/settings');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const preparation = performance.now();
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const studyDate = '2028-02-29';
+    const now = Date.now();
+    const history = Array.from({ length: 1_000 }, (_, index) => ({
+      id: `r${index * 13 + 1}`, wordId: `word:v1:w${index * 13}`, studyDate, sessionId: `s${index}`,
+      rating: ['Again', 'Hard', 'Good'][index % 3], reviewedAt: index,
+    }));
+    const seed: Array<[string, unknown[]]> = [
+      ['wordbooks', [{ id: 'a', name: '混合流水 A', createdAt: now }, { id: 'b', name: '混合流水 B', createdAt: now }]],
+      ['wordbookMembers', history.flatMap(({ wordId }, position) => ['a', 'b'].map(wordbookId => ({ wordId, wordbookId, position })))],
+      ['recallReviews', history.map((row, index) => ({ ...row, task: ['new', 'review', 'earlyReview'][index % 3] }))],
+      ['spellingReviews', history],
+      ['consolidationRatings', history.flatMap(({ id, wordId, sessionId, reviewedAt }, index) => [0, 1].map(position => ({
+        id: `${id}-${position}`, wordId, sessionId, position, studyDate, ratedAt: reviewedAt,
+        activeDurationMs: 100, rating: ['Again', 'Hard', 'Good', 'Easy'][(2 * index + position) % 4],
+      })))],
+      ['learningSessions', history.map(({ sessionId }) => ({ id: sessionId, mode: 'recall', position: 1, studyDate, activeDurationMs: 100 }))],
+      ['recallCards', history.map(({ wordId }) => ({ wordId, firstLearnedAt: 10, fsrs: { state: 'review', dueAt: now } }))],
+      ['spellingCards', history.map(({ wordId }) => ({ wordId, status: 'mastered', fsrs: { dueAt: now + 10 } }))],
+    ];
+    try {
+      for (const [name, rows] of seed) {
+        for (let offset = 0; offset < rows.length; offset += 400) {
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(`user3_${name}`, 'readwrite');
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error);
+            const table = tx.objectStore(`user3_${name}`);
+            for (const row of rows.slice(offset, offset + 400)) table.add(row);
+          });
+        }
+      }
+    } finally { db.close(); }
+  });
+  testInfo.annotations.push({ type: 'statistics-mixed-preparation-ms', description: String(Math.round(performance.now() - preparation)) });
+  const baseline = await readLearningData(page);
+  expect(baseline).toMatchObject({ version: 30, generation: 0 });
+  expect(baseline.stores.wordbookMembers).toHaveLength(2_000);
+  expect(baseline.stores.recallReviews).toHaveLength(1_000);
+  expect(baseline.stores.spellingReviews).toHaveLength(1_000);
+  expect(baseline.stores.consolidationRatings).toHaveLength(2_000);
+  const started = performance.now();
+  await page.evaluate(() => { location.hash = '/statistics?range=all'; });
+  await expect(page.getByRole('heading', { name: '混合流水 B' })).toBeVisible({ timeout: 5_000 });
+  const rendered = Math.round(performance.now() - started);
+  testInfo.annotations.push({ type: 'statistics-mixed-render-ms', description: String(rendered) });
+  expect(rendered).toBeLessThan(5_000);
+  await expect(counts(page)).toHaveText(['334', '666', '1,000']);
+  await expect(dayRow(page, '今日巩固每日统计', '2028-02-29').getByRole('cell'))
+    .toHaveText(['2,000', '1,000', '1,000', '3分 20秒', '500', '500', '500', '500']);
   expect(await readLearningData(page)).toEqual(baseline);
 });

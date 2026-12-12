@@ -18,6 +18,19 @@ export function subscribeLearningStatistics(
   onSnapshot: (snapshot: LearningStatisticsSnapshot) => void,
   onError: (reason: unknown) => void,
 ): () => void {
-  const subscription = liveQuery(() => getLearningStatistics(range)).subscribe({ next: onSnapshot, error: onError });
+  const subscription = liveQuery(async () => {
+    try {
+      return { state: 'ready', data: await getLearningStatistics(range) } as const;
+    } catch (reason) {
+      // Deliver database aborts as results so liveQuery can still discard queries it cancelled.
+      return { state: 'error', reason } as const;
+    }
+  }).subscribe({
+    next(result) {
+      if (result.state === 'ready') onSnapshot(result.data);
+      else onError(result.reason);
+    },
+    error: onError,
+  });
   return () => subscription.unsubscribe();
 }

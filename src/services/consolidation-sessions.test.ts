@@ -3,6 +3,7 @@ import { WordFlowDatabase } from '../db/database';
 import { hasAppWrites } from '../lib/app-writes';
 import { createWordId } from '../lib/word-identity';
 import type { RecallRating } from '../types';
+import type { ConsolidationRating } from '../types/consolidation';
 import { createBackupService } from './backup';
 import { createConsolidationService, type ConsolidationView } from './consolidation-sessions';
 import { createDailyRecallPlanService } from './daily-recall-plan';
@@ -134,6 +135,31 @@ describe('independent consolidation practice', () => {
     await expect(service.startNewConsolidationRound(id, 0)).rejects.toMatchObject({ code: 'study-date-changed' });
     expect((await service.getConsolidationDailyStats(studyDate, '2026-12-11')).map(row => row.studyDate))
       .toEqual([studyDate, '2026-12-11']);
+  });
+
+  it.each([999, 1000, 1001, 1999, 2000, 2001])('aggregates %i nonconsecutive same-day scores across batches and date edges', async count => {
+    const ratings = ['Again', 'Hard', 'Good', 'Easy'] as const;
+    function row(day: string, index: number): ConsolidationRating {
+      return { id: `${index * 13 + 7}-${day}`, studyDate: day, wordId: createWordId(`word${index % 7}`),
+        sessionId: `round-${index % 3}`, position: index, rating: ratings[index % 4],
+        activeDurationMs: 5 + index % 2, ratedAt: Date.UTC(2028, 0, 1) - index };
+    }
+    await database.consolidationRatings.bulkAdd([
+      ...Array.from({ length: count }, (_, i) => row('2028-02-29', i)),
+      row('2028-02-28', 3), row('2028-03-01', 3),
+      ...Array.from({ length: 2_100 }, (_, i) => row(i % 2 ? '2028-02-27' : '2028-03-02', i)),
+    ]);
+    const middle = { studyDate: '2028-02-29', scoredCount: count, uniqueWordCount: 7, roundCount: 3,
+      activeDurationMs: 5 * count + Math.floor(count / 2),
+      ratings: { Again: Math.floor((count + 3) / 4), Hard: Math.floor((count + 2) / 4),
+        Good: Math.floor((count + 1) / 4), Easy: Math.floor(count / 4) } };
+    const edge = { scoredCount: 1, uniqueWordCount: 1, roundCount: 1, activeDurationMs: 6,
+      ratings: { Again: 0, Hard: 0, Good: 0, Easy: 1 } };
+    expect(await service.getConsolidationDailyStats('2028-02-29', '2028-02-29')).toEqual([middle]);
+    time = new Date(2027, 11, 31);
+    expect(await service.getConsolidationDailyStats('2028-02-28', '2028-03-01')).toEqual([
+      { studyDate: '2028-02-28', ...edge }, middle, { studyDate: '2028-03-01', ...edge },
+    ]);
   });
 
   it('keeps the initial snapshot when learning changes and skips removed or reset entries', async () => {

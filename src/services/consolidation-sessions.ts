@@ -15,6 +15,7 @@ import {
 } from './consolidation-candidates';
 import { readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
 import { readAppSettings } from './settings';
+import { scanStatisticsRows, statisticsBatchSize } from './statistics-batches';
 
 export { ConsolidationError, getConsolidationCandidates } from './consolidation-candidates';
 
@@ -269,14 +270,30 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
 
   async function getConsolidationDailyStats(from: StudyDate, through: StudyDate) {
     if (from > through) throw new ConsolidationError('invalid-input');
-    const days = new Map<StudyDate, { tally: ReturnType<typeof consolidationTally>; rounds: Set<string> }>();
-    await database.consolidationRatings.where('studyDate').between(from, through, true, true).each(row => {
-      const day = days.get(row.studyDate) ?? { tally: consolidationTally(), rounds: new Set<string>() };
-      day.tally.add(row);
-      day.rounds.add(row.sessionId);
-      days.set(row.studyDate, day);
+    const ratings = database.consolidationRatings;
+    return database.transaction('r', ratings, async () => {
+      const days = new Map<StudyDate, { tally: ReturnType<typeof consolidationTally>; rounds: Set<string> }>();
+      function add(row: ConsolidationRating) {
+        const day = days.get(row.studyDate) ?? { tally: consolidationTally(), rounds: new Set<string>() };
+        day.tally.add(row);
+        day.rounds.add(row.sessionId);
+        days.set(row.studyDate, day);
+      }
+
+      const selected = ratings.where('studyDate').between(from, through, true, true);
+      if (await selected.count() <= statisticsBatchSize) {
+        (await selected.toArray()).forEach(add);
+      } else {
+        // Primary keys uniquely identify a continuation point even when a single study day spans batches.
+        await scanStatisticsRows(ratings, row => row.id, row => {
+          if (row.studyDate >= from && row.studyDate <= through) add(row);
+        });
+      }
+      return [...days.keys()].sort().map(studyDate => {
+        const { tally, rounds } = days.get(studyDate)!;
+        return { studyDate, ...tally.totals(), roundCount: rounds.size };
+      });
     });
-    return [...days].map(([studyDate, { tally, rounds }]) => ({ studyDate, ...tally.totals(), roundCount: rounds.size }));
   }
 
   return { ...candidateService, startConsolidationSession, getConsolidationSession, listResumableConsolidationSessions,
