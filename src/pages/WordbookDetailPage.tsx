@@ -23,6 +23,7 @@ import { NavBar } from '../components/NavBar';
 import { SearchField } from '../components/SearchField';
 import { Sheet } from '../components/Sheet';
 import { Spinner } from '../components/Spinner';
+import { spellingPath, type SpellingSetupLocation } from '../components/spelling-ui';
 import { Tag } from '../components/Tag';
 import { TextField } from '../components/TextField';
 import { useToast } from '../components/Toast';
@@ -67,6 +68,13 @@ import styles from './WordbookDetailPage.module.css';
 const PAGE_SIZE = 50;
 const REFRESH_BATCH_SIZE = 500;
 const NO_SELECTION: ReadonlySet<WordId> = new Set();
+type SelectedStudyAction = 'selected' | 'early' | 'spelling';
+
+const selectedStudyLabels: Record<SelectedStudyAction, string> = {
+  selected: '开始指定词学习',
+  early: '开始提前复习',
+  spelling: '打开所选单词的拼写设置',
+};
 
 interface WordListQuery {
   bookId: string;
@@ -208,7 +216,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
 
-  const [pendingStudyAction, setPendingStudyAction] = useState<'selected' | 'early' | null>(
+  const [pendingStudyAction, setPendingStudyAction] = useState<SelectedStudyAction | null>(
     null,
   );
   const [resetPreview, setResetPreview] = useState<RecallResetPreview | null>(null);
@@ -605,7 +613,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     clearSelection();
   };
 
-  const runStudyForSelection = trackAppWrite(async (mode: 'selected' | 'early', switchFirst: boolean) => {
+  const runStudyForSelection = trackAppWrite(async (mode: SelectedStudyAction, switchFirst: boolean) => {
     if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     batchBusyRef.current = true;
     setBatchBusy(true);
@@ -615,6 +623,13 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
       if (switchFirst) {
         await selectActive(targetBookId);
         if (!aliveRef.current || query !== queryRef.current) return;
+      }
+      if (mode === 'spelling') {
+        const state: SpellingSetupLocation = { entry: { from: 'wordbook', wordbookId: targetBookId, generation, wordIds: ids } };
+        setPendingStudyAction(null);
+        exitSelectMode();
+        void navigate(spellingPath, { state });
+        return;
       }
       const session =
         mode === 'selected'
@@ -648,7 +663,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     }
   });
 
-  const triggerStudyAction = (mode: 'selected' | 'early') => {
+  const triggerStudyAction = (mode: SelectedStudyAction) => {
     if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
     if (active?.id !== book.id) {
       setPendingStudyAction(mode);
@@ -1221,6 +1236,9 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             >
               提前复习
             </Button>
+            <Button variant="secondary" compact disabled={!canBatch} onClick={() => triggerStudyAction('spelling')}>
+              拼写所选
+            </Button>
             <Button
               variant="secondary"
               compact
@@ -1433,8 +1451,8 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
 
       <ConfirmDialog
         open={pendingStudyAction !== null && hasSelection}
-        title="切换当前单词本并开始学习？"
-        description={`「${book.name}」目前不是当前学习单词本。确认后将把它设为当前单词本并开始${pendingStudyAction === 'early' ? '提前复习' : '指定词学习'}（原单词本的未完成断点会保留）。`}
+        title={pendingStudyAction === 'spelling' ? '切换当前单词本并设置拼写？' : '切换当前单词本并开始学习？'}
+        description={`「${book.name}」目前不是当前学习单词本。确认后将把它设为当前单词本并${selectedStudyLabels[pendingStudyAction ?? 'selected']}（原单词本的未完成断点会保留）。`}
         confirmLabel="切换并开始"
         busy={batchBusy}
         onConfirm={() => {

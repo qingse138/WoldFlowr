@@ -10,7 +10,7 @@ import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import practice from '../components/StudyPractice.module.css';
 import { useConsolidationLaunch } from '../hooks/useConsolidationLaunch';
-import { useConsolidationRefresh } from '../hooks/useConsolidationRefresh';
+import { useStudyRefresh } from '../hooks/useStudyRefresh';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import {
   getConsolidationCandidates, listResumableConsolidationSessions, startConsolidationSession,
@@ -64,7 +64,7 @@ export function ConsolidationPage() {
     }
   }, [generation]);
 
-  useConsolidationRefresh(refresh);
+  useStudyRefresh(refresh);
   const launch = useConsolidationLaunch(() => void refresh());
   const counts = { new: 0, review: 0, all: setup?.candidates.items.length ?? 0 };
   for (const item of setup?.candidates.items ?? []) {

@@ -13,7 +13,7 @@ import { StudyCard } from '../components/StudyCard';
 import { StudyRatingButtons } from '../components/StudyRatingButtons';
 import styles from '../components/StudyPractice.module.css';
 import { Tag } from '../components/Tag';
-import { useConsolidationRefresh } from '../hooks/useConsolidationRefresh';
+import { useStudyRefresh } from '../hooks/useStudyRefresh';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { usePresentationTimer } from '../hooks/usePresentationTimer';
@@ -114,7 +114,7 @@ function ConsolidationRound({ id }: { id: string }) {
     }
   }, [generation, id]);
 
-  useConsolidationRefresh(refresh);
+  useStudyRefresh(refresh);
 
   function writeCheckpoint(view: ConsolidationView, run: CheckpointWrite['run']) {
     void refresh({ checkpoint: checkpointKey(view), run });

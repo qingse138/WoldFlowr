@@ -16,7 +16,7 @@ import {
   spellingHintKinds, type SpellingHintKind, type SpellingRequest, type SpellingSession, type SpellingTrainingOptions,
   type WordPronunciation,
 } from '../types/spelling';
-import { readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
+import { DataGenerationError, readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
 import { readBriefWordTranslations, wordContentTables } from './dictionary-data';
 import { readAppSettings } from './settings';
 import {
@@ -67,6 +67,12 @@ export type SpellingSessionView = {
   | { state: 'completed' | 'book-changed' | 'book-deleted' | 'quota-reached'; current: null }
 );
 
+export interface SpellingRoundSnapshot {
+  view: SpellingSessionView;
+  summary: SpellingSummary | null;
+  feedback: Awaited<ReturnType<typeof submitSpellingAnswer>> | null;
+}
+
 export function createSpellingRequestId() {
   return crypto.randomUUID();
 }
@@ -87,6 +93,10 @@ function advance(session: SpellingSession, position: number, at: number, activeD
 function feedback(review: SpellingReview & { submission: NonNullable<SpellingReview['submission']> }) {
   const expected = getWordSpelling(review.wordId);
   return { review, expected, comparison: compareSpelling(expected, review.submission.answer) };
+}
+
+function summarizeSession(session: SpellingSession, reviews: readonly SpellingReview[]): SpellingSummary {
+  return { session, ...summarizeSpellingReviews(reviews), activeDurationMs: session.activeDurationMs };
 }
 
 export function createSpellingSessionService(database: WordFlowDatabase, clock = now, random = Math.random) {
@@ -184,6 +194,37 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
   const getSpellingSession = (id: string) => database.transaction('r', [database.runtimeState, ...checkpointTables], async () =>
     inspect(await requireSession(id), await context(), await readDataGeneration(database)));
 
+  function reviewsInSession(id: string) {
+    return database.spellingReviews.where('[sessionId+reviewedAt]')
+      .between([id, Dexie.minKey], [id, Dexie.maxKey], true, true);
+  }
+
+  const getSpellingRoundSnapshot = (id: string, generation: DataGeneration,
+      feedbackOperationId?: string): Promise<SpellingRoundSnapshot> =>
+    database.transaction('r', [database.runtimeState, ...checkpointTables], async () => {
+      if (await readDataGeneration(database) !== generation) throw new DataGenerationError('generation-changed');
+      const session = await requireSession(id);
+      const ctx = await context();
+      const view = await inspect(session, ctx, generation);
+      const summaryReviews = view.state === 'completed' || view.state === 'book-deleted'
+        ? await reviewsInSession(id).toArray() : null;
+      const summary = summaryReviews ? summarizeSession(session, summaryReviews) : null;
+      const snapshot = { view, summary, feedback: null };
+      if (!feedbackOperationId || view.state === 'book-changed' || view.state === 'book-deleted') return snapshot;
+      // inspect preserves completed sessions before checking the wordbook.
+      if (session.status === 'completed' &&
+          (ctx.settings.activeWordbookId !== session.wordbookId || !await database.wordbooks.get(session.wordbookId))) return snapshot;
+
+      const review = await database.spellingReviews.get(feedbackOperationId);
+      if (!review || review.id !== feedbackOperationId || !matchesSpellingSubmission(review, session)) return snapshot;
+
+      // An advancing checkpoint can skip unscored words. Review position orders scores even if the device clock changes.
+      const isLater = (row: SpellingReview) => (row.submission?.position ?? -1) > review.submission.position;
+      const hasLater = summaryReviews ? summaryReviews.some(isLater) : session.position > review.submission.position + 1 &&
+        Boolean(await reviewsInSession(id).filter(isLater).first());
+      return hasLater ? snapshot : { ...snapshot, feedback: feedback(review) };
+    });
+
   // All hints and answers are written immediately. Leaving has the same reconciliation contract as reopening.
   const resumeSpellingSession = trackAppWrite((id: string, generation: DataGeneration) =>
     runDataWrite(database, generation, checkpointTables, async () => {
@@ -269,16 +310,14 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
   const getSpellingSummary = (id: string): Promise<SpellingSummary> =>
     database.transaction('r', [database.learningSessions, database.spellingReviews], async () => {
       const session = await requireSession(id);
-      const reviews = await database.spellingReviews.where('[sessionId+reviewedAt]')
-        .between([id, Dexie.minKey], [id, Dexie.maxKey], true, true).toArray();
-      return { session, ...summarizeSpellingReviews(reviews), activeDurationMs: session.activeDurationMs };
+      return summarizeSession(session, await reviewsInSession(id).toArray());
     });
 
-  return { ...queue, startSpellingSession, getSpellingSession, getSpellingHint, submitSpellingAnswer,
+  return { ...queue, startSpellingSession, getSpellingSession, getSpellingRoundSnapshot, getSpellingHint, submitSpellingAnswer,
     resumeSpellingSession, leaveSpellingSession: resumeSpellingSession, listResumableSpellingSessions, getSpellingSummary };
 }
 
-export const { startSpellingSession, getSpellingSession, getSpellingHint, submitSpellingAnswer, resumeSpellingSession,
+export const { startSpellingSession, getSpellingSession, getSpellingRoundSnapshot, getSpellingHint, submitSpellingAnswer, resumeSpellingSession,
   leaveSpellingSession, listResumableSpellingSessions, getSpellingSummary } = createSpellingSessionService(db);
 export { getDailySpellingPlan, getSpellingCandidates, updateDailySpellingPlan } from './spelling-queue';
 export { getSpellingStatistics } from './spelling-stats';
