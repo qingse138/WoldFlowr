@@ -443,7 +443,7 @@ export function HomePage() {
       {settings && isBackupReminderDue(settings) && (
         <InlineMessage tone="info">
           {settings.lastBackupAt === null ? '尚无已确认保存的备份。' : '已超过设定的备份提醒间隔。'}
-          {' '}<Link to="/settings">前往设置备份</Link>
+          {' '}<Link to="/settings?panel=backup">前往设置备份</Link>
         </InlineMessage>
       )}
       <DictionaryStatusCard alertsOnly />

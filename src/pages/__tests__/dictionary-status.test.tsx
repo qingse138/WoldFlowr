@@ -63,6 +63,7 @@ describe('词典初始化状态与错误恢复', () => {
     });
 
     await userEvent.setup().click(screen.getByRole('button', { name: '设置' }));
+    await userEvent.setup().click(screen.getByRole('button', { name: /^离线词典/ }));
     expect(
       await screen.findByText('离线词典可用 · 版本 ecdict-05ed8d6e · 38,243 词条'),
     ).toBeTruthy();

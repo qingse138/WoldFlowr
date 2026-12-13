@@ -119,7 +119,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await cleanShot(page, '390-home-dict-error.png');
 
   await page.getByRole('button', { name: '重试' }).click();
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1 · 60 词条/)).toBeVisible();
   await page.goto('#/');
   await cleanShot(page, '390-home-empty-light.png');
@@ -129,7 +129,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await installFixtureDictRoutes(page, fixture, { abortManifest: true });
   await page.reload();
 
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
   await page.goto('#/');
   await expect(page.getByText('词典更新检查失败，不影响查词')).toBeVisible();
@@ -141,7 +141,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await cleanShot(page, '390-search-light.png');
 
   // Verify settings offline status
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await expect(page.getByText('更新检查失败（本地词典仍可正常使用）')).toBeVisible();
   await cleanShot(page, '390-settings-offline-light.png');
 
@@ -281,7 +281,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await expect(page.getByRole('button', { name: /^临时测试本/ })).toHaveCount(0);
 
   // 7. Dark mode persistence & dark screenshots
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible();
   await cleanShot(page, '390-settings-light.png');
   await page.getByRole('radio', { name: '深色' }).click();
@@ -312,7 +312,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await cleanShot(page, '390-wordbooks-dark.png');
 
   // Switch back to light for responsive light-mode screenshots
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await page.getByRole('radio', { name: '浅色' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 
@@ -393,14 +393,14 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
     }
 
     // Settings
-    await page.goto('#/settings');
+    await page.goto('#/settings?panel=all');
     await expect(page.getByRole('heading', { name: '设置' })).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: false, width: vp.width });
   }
 
   // Capture 1440 dark settings screenshot
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await page.getByRole('radio', { name: '深色' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByRole('radio', { name: '深色' })).toHaveAttribute('aria-checked', 'true');
@@ -429,7 +429,7 @@ async function pasteWords(page: Page, words: string) {
 test('导入歧义和未匹配词删除始终作用于原始单词本', async ({ page }) => {
   await installFixtureDictRoutes(page, buildRealDictFixture());
   await page.goto('');
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
   await page.goto('#/');
 
@@ -507,7 +507,7 @@ async function countIndexedDbRecords(
 test('空白笔记保存无数据库引用，旧空白记录可从详情清理', async ({ page }) => {
   await installFixtureDictRoutes(page, buildRealDictFixture());
   await page.goto('');
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
   await page.goto('#/');
   await page.goto('#/word/word%3Av1%3Aabandon');

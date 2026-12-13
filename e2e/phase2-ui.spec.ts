@@ -66,7 +66,7 @@ async function assertMobileInvariants(page: Page, options: { isSecondary: boolea
 test('首页从原指定词断点继续，评分流水绑定实际展示的单词和会话', async ({ page }) => {
   await installFixtureDictRoutes(page, buildRealDictFixture());
   await page.goto('');
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
   await page.goto('#/');
 
@@ -145,7 +145,7 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
 
   // 1. 启动、初始化词典、创建两个单词本并导入词表
   await page.goto('');
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
   await page.goto('#/');
 
@@ -167,8 +167,10 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
   await page.getByLabel('单词本名称').fill('阅读高频');
   await page.getByRole('button', { name: '创建单词本' }).click();
   await page.getByRole('button', { name: /^阅读高频/ }).click();
+  await expect(page.getByRole('heading', { name: '阅读高频' })).toBeVisible();
   await page.getByRole('button', { name: '导入单词' }).click();
   await page.getByRole('radio', { name: '批量粘贴' }).click();
+  await expect(page.getByLabel('选择目标单词本，当前为 阅读高频')).toBeVisible();
   await page.getByLabel('粘贴单词列表').fill('abandon');
   await page.getByRole('button', { name: '开始导入' }).click();
   await expect(page.getByText('其中 1 个匹配词典')).toBeVisible();
@@ -305,7 +307,7 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
   await expect(page.getByText('主动提前复习')).toBeVisible();
 
   // 7. 学习设置 + 深色模式 + 375px 窄屏无溢出检查
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await page.getByRole('radio', { name: '深色' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
@@ -345,7 +347,7 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto('#/');
   await assertMobileInvariants(page, { isSecondary: false, width: 375 });
-  await page.goto('#/settings');
+  await page.goto('#/settings?panel=all');
   await assertMobileInvariants(page, { isSecondary: false, width: 375 });
 
   expect(pageErrors).toEqual([]);

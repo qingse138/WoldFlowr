@@ -113,7 +113,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await installSpeechEngine(context);
   await context.addInitScript(() => Object.defineProperty(navigator, 'canShare', { value: () => false }));
   await setTime(page, firstDay);
-  await go(page, pages, '/settings');
+  await go(page, pages, '/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await go(page, pages);
   const empty = await readLearningData(page);
@@ -311,7 +311,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await expect(heading(stats, '未来 30 天待复习')).toBeVisible();
   expect(await readLearningData(stats)).toEqual(live);
 
-  await go(page, pages, '/settings');
+  await go(page, pages, '/settings?panel=all');
   await button(page, '完整备份').click();
   const file = await download(page);
   expectBackup(file, live);
@@ -356,7 +356,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   const deleted = await readLearningData(page);
   expectTransition(resetData, deleted, ['wordbooks', 'wordbookMembers']);
 
-  await go(page, pages, '/settings');
+  await go(page, pages, '/settings?panel=all');
   const protection = await prepareRestore(page, file);
   expectBackup(protection, deleted);
   expect(await readLearningData(page)).toEqual(deleted);
@@ -408,7 +408,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   expect(await offline.evaluate(() => navigator.onLine)).toBe(false);
   expect(await readLearningData(offline)).toEqual(end);
   await context.setOffline(false);
-  await go(offline, pages, '/settings');
+  await go(offline, pages, '/settings?panel=all');
   await expect(software(offline).getByText('可完整离线使用')).toBeVisible();
   expect(await offline.evaluate(() => navigator.onLine)).toBe(true);
   expect(await readLearningData(offline)).toEqual(end);
@@ -423,7 +423,7 @@ test('4B 同库两页：异种评分、真实失败回滚、已保存仅重读�
   test.setTimeout(150_000);
   pages.dictionary = buildRealDictFixture();
   await setTime(page, firstDay);
-  await go(page, pages, '/settings');
+  await go(page, pages, '/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await go(page, pages);
   await createBook(page);
@@ -555,7 +555,7 @@ test('4B 实际 3B 与 4A Pages 产物经同库兼容更新，保留仍在学习
   pages.dictionary = buildRealDictFixture();
   pages.release = 'deployed-3b';
   await setTime(page, firstDay);
-  await go(page, pages, '/settings');
+  await go(page, pages, '/settings?panel=all');
   await expect(software(page).getByText(/构建 9f6881d9a4617019d436e4ee092afb884428394a/)).toBeVisible();
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await go(page, pages);
@@ -578,7 +578,7 @@ test('4B 实际 3B 与 4A Pages 产物经同库兼容更新，保留仍在学习
 
   const updater = await context.newPage();
   await setTime(updater, firstDay);
-  await go(updater, pages, '/settings');
+  await go(updater, pages, '/settings?panel=all');
   for (const [release, build] of [
     ['deployed-4a', '8f23eb4d51bf62e5035c4e598bf8c051aacaeb3f'],
     ['pwa-new', 'pwa-new'],
@@ -592,7 +592,7 @@ test('4B 实际 3B 与 4A Pages 产物经同库兼容更新，保留仍在学习
     await go(updater, pages, '/statistics');
     await expect(heading(updater, '未来 30 天待复习')).toBeVisible();
     expect(await readLearningData(updater)).toEqual(oldData);
-    await go(updater, pages, '/settings');
+    await go(updater, pages, '/settings?panel=all');
   }
   await context.setOffline(true);
   expect(await page.evaluate(async src => (await fetch(src!)).ok, oldScript)).toBe(true);

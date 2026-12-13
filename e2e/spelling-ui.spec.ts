@@ -19,7 +19,7 @@ const setup = (page: Page, pages: PagesFixture) => page.goto(pages.url + '#/spel
 async function seed(page: Page, pages: PagesFixture) {
   pages.dictionary = buildRealDictFixture();
   await page.clock.setFixedTime(timeOn(day));
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.goto(pages.url + '#/');
   await createBook(page);
@@ -411,7 +411,7 @@ for (const suppressBroadcast of [false, true]) {
         if (this.name !== 'wordflow:data-restore') postMessage.call(this, message);
       };
     }, suppressBroadcast);
-    await restorer.goto(pages.url + '#/settings');
+    await restorer.goto(pages.url + '#/settings?panel=all');
     await restoreIdenticalBackup(restorer);
     if (suppressBroadcast) {
       await backgroundClick(submit(page));
@@ -591,7 +591,7 @@ test('释义缺失回退为听写，处理无语音、启动失败和播放后�
   await page.getByRole('button', { name: '开始新一轮' }).click();
   await expect(page.getByText('1 词缺少中文释义，可切换为英文听写。')).toBeVisible();
   await expect(start(page)).toBeDisabled();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await page.getByRole('radio', { name: '美音 (en-US)' }).click();
   await expect(page.getByText('本机可用的本地美音语音：1 个')).toBeVisible();
   await setup(page, pages);
@@ -842,7 +842,7 @@ test('实际整库恢复后同一会话的旧历史反馈随代次失效', async
       if (this.name !== 'wordflow:data-restore') post.call(this, data);
     };
   });
-  await restorer.goto(pages.url + '#/settings');
+  await restorer.goto(pages.url + '#/settings?panel=all');
   await restoreIdenticalBackup(restorer);
   await page.reload();
   await expect(submit(page)).toBeEnabled();

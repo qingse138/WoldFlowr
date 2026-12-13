@@ -1,5 +1,5 @@
 .page {
-  max-width: var(--content-max);
+  max-width: 1080px;
   margin: 0 auto;
   padding: 0 max(16px, var(--safe-right)) 0 max(16px, var(--safe-left));
   display: flex;
@@ -19,3 +19,7 @@
   flex-direction: column;
   gap: var(--space-3);
 }
+
+.books { display: flex; gap: 8px; overflow-x: auto; padding: 3px; }
+.books > button { flex: 0 0 auto; min-width: 170px; max-width: 90%; background: var(--surface-2); border-radius: 12px; }
+.books > button::after { display: none; }

@@ -1,19 +1,20 @@
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
-import { Card } from '../components/Card';
+import { WordDetail } from './WordDetailPage';
+import { ProgressBar } from '../components/ProgressBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
 import {
   bookImportPath,
   describeError,
   formatCount,
+  isWordId,
   formatShortDate,
   spellingStatusLabel,
   studyPath,
-  wordPath,
 } from '../components/format';
 import { Icon } from '../components/Icon';
 import { IconButton } from '../components/IconButton';
@@ -116,8 +117,8 @@ async function readListPrefix(query: WordListQuery, count: number, isCurrent: ()
 
 const FILTER_OPTIONS: ReadonlyArray<{ value: LearningWordFilter; label: string }> = [
   { value: 'all', label: '全部' },
-  { value: 'unlearned', label: '未学习' },
   { value: 'learned', label: '已学习' },
+  { value: 'unlearned', label: '未学习' },
   { value: 'due', label: '待复习' },
   { value: 'mastered', label: '已熟练' },
   { value: 'unpracticed', label: '未拼写' },
@@ -158,10 +159,24 @@ export function WordbookDetailPage() {
   return <WordbookDetail key={bookId} bookId={bookId} />;
 }
 
-function WordbookDetail({ bookId }: { bookId: string | undefined }) {
+export function WordbookDetail({ bookId, embedded = false }: { bookId: string | undefined; embedded?: boolean }) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { state } = useLocation();
+  const selectedWord = searchParams.get('word') ?? undefined;
+  const detailId = isWordId(selectedWord) ? selectedWord : null;
+  function showDetail(id: WordId) {
+    const params = new URLSearchParams(searchParams);
+    params.set('word', id);
+    setSearchParams(params, { replace: !!detailId, state: { fromList: true } });
+  }
+  function closeDetail() {
+    if (state?.fromList) { void navigate(-1); return; }
+    const params = new URLSearchParams(searchParams);
+    params.delete('word');
+    setSearchParams(params, { replace: true });
+  }
   const { view } = useDictionaryStatus();
   const { books, active, refresh, selectActive } = useWordbooks();
   const { showToast } = useToast();
@@ -271,7 +286,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     } else {
       params.set('filter', next);
     }
-    setSearchParams(params, { replace: true });
+    setSearchParams(params, { replace: true, state });
   };
 
   const applyListPage = useCallback((target: WordListQuery, nextPage: LearningWordListPage) => {
@@ -906,7 +921,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   if (loadingBook) {
     return (
       <>
-        <NavBar title="单词本" fallbackPath="/books" />
+        {!embedded && <NavBar title="单词本" fallbackPath="/books" />}
         <div className={styles.page}>
           <div className={styles.loadingWrap}>
             <Spinner size={20} />
@@ -920,7 +935,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   if (notFound || !book) {
     return (
       <>
-        <NavBar title="单词本" fallbackPath="/books" />
+        {!embedded && <NavBar title="单词本" fallbackPath="/books" />}
         <div className={styles.page}>
           <EmptyState
             icon="book"
@@ -943,57 +958,26 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
 
   return (
     <>
-      <NavBar
-        title={book.name}
-        fallbackPath="/books"
-        trailing={
-          <IconButton
-            icon="more"
-            aria-label="单词本更多操作"
-            onClick={() => setMenuOpen(true)}
-          />
-        }
-      />
-
+      <div className={detailId ? styles.split : undefined}>
+        <div className={embedded ? styles.embedded : styles.listPane}>
+        {!embedded && <NavBar title={book.name} fallbackPath="/books"
+          trailing={<IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />} />}
       <div className={styles.page}>
         {error && <InlineMessage tone="error">{error}</InlineMessage>}
-
-        {stats && (
-          <Card>
-            <div className={styles.statsGrid}>
-              <button
-                type="button"
-                className={styles.statBox}
-                onClick={() => handleSelectFilter('all')}
-              >
-                <span className={styles.statValue}>{formatCount(stats.total)}</span>
-                <span className={styles.statLabel}>全部单词</span>
-              </button>
-              <button
-                type="button"
-                className={styles.statBox}
-                onClick={() => handleSelectFilter('learned')}
-              >
-                <span className={styles.statValue}>{formatCount(stats.learned)}</span>
-                <span className={styles.statLabel}>已学习</span>
-              </button>
-              <button
-                type="button"
-                className={styles.statBox}
-                onClick={() => handleSelectFilter('unlearned')}
-              >
-                <span className={styles.statValue}>{formatCount(stats.unlearned)}</span>
-                <span className={styles.statLabel}>未学习</span>
-              </button>
-            </div>
-          </Card>
-        )}
+        {stats && <div>
+          <div className={styles.summary}>
+            <strong>{embedded ? book.name : book.id === active?.id ? '当前学习词本' : '仅浏览'}</strong>
+            <span>已学习 {formatCount(stats.learned)} / {formatCount(stats.total)} 词</span>
+            {embedded && <IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />}
+          </div>
+          <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />
+        </div>}
 
         {bookTotal > 0 && (
           <>
             <div className={styles.actionRow}>
               <Button
-                fullWidth
+                variant="secondary"
                 onClick={() => void navigate(bookImportPath(book.id))}
               >
                 导入单词
@@ -1164,7 +1148,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
                     if (selectMode) {
                       toggleItem(id);
                     } else {
-                      void navigate(wordPath(id));
+                      showDetail(id);
                     }
                   }}
                 >
@@ -1273,6 +1257,12 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             </Button>
           </div>
         )}
+      </div>
+
+        </div>
+        {detailId && <aside className={styles.detail} aria-label="词条详情" key={detailId}>
+          <WordDetail validWordId={detailId} onClose={closeDetail} />
+        </aside>}
       </div>
 
       <Sheet open={menuOpen} title={book.name} onClose={() => setMenuOpen(false)}>

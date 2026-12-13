@@ -14,6 +14,7 @@ import {
   rateRecall,
   startRecallSession,
 } from '../../services/recall-sessions';
+import { getSettings } from '../../services/settings';
 import { getWordLearningHistory } from '../../services/word-learning-history';
 import { addWordbookWords, createWordbook } from '../../services/wordbooks';
 import { renderApp, resetDb, seedDictionary } from './helpers';
@@ -56,6 +57,26 @@ describe('完整词表：筛选、排序、异步竞态、指定词学习、提�
     vi.useRealTimers();
     listInterceptor.override = null;
     cleanup();
+  });
+
+  it('从一级词表查看详情后保留搜索与筛选，浏览其他词本不切换学习词本', async () => {
+    const user = userEvent.setup();
+    await seedDictionary([{ word: 'apple', translation: '苹果' }, { word: 'zebra', translation: '斑马' }]);
+    const first = await createWordbook('学习本');
+    await addWordbookWords(first.id, ['word:v1:apple', 'word:v1:zebra']);
+    await createWordbook('另一本');
+    renderApp('/books');
+    const search = await screen.findByLabelText('搜索单词本成员');
+    await user.type(search, 'app');
+    await user.click(screen.getByRole('button', { name: '未学习' }));
+    await user.click(await screen.findByRole('button', { name: /^apple/ }));
+    const detail = within(await screen.findByRole('complementary', { name: '词条详情' }));
+    await user.click(await detail.findByRole('button', { name: '返回' }));
+    expect((screen.getByLabelText('搜索单词本成员') as HTMLInputElement).value).toBe('app');
+    expect(screen.getByRole('button', { name: '未学习' }).getAttribute('aria-pressed')).toBe('true');
+    await user.click(screen.getByRole('button', { name: /^另一本/ }));
+    expect(await screen.findByText('仅浏览')).toBeTruthy();
+    expect((await getSettings()).activeWordbookId).toBe(first.id);
   });
 
   it('支持状态筛选、五种排序与升降序，并防护切换筛选时的异步请求竞态', async () => {

@@ -174,7 +174,7 @@ export function WordDetailPage() {
   return <WordDetail key={wordId ?? 'invalid'} validWordId={wordId} />;
 }
 
-function WordDetail({ validWordId }: { validWordId: WordId | null }) {
+export function WordDetail({ validWordId, onClose }: { validWordId: WordId | null; onClose?: () => void }) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
   const location = useLocation();
@@ -414,7 +414,8 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
         if (!aliveRef.current) return;
         if (!refreshed) {
           showToast('已删除自定义词条');
-          if (location.key !== 'default') {
+          if (onClose) onClose();
+          else if (location.key !== 'default') {
             void navigate(-1);
           } else {
             void navigate('/search', { replace: true });
@@ -548,7 +549,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   if (loading) {
     return (
       <>
-        <NavBar title="词条详情" fallbackPath="/search" />
+        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
         <div className={styles.page}>
           <div className={styles.loadingWrap}>
             <Spinner size={20} />
@@ -562,7 +563,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   if (loadError) {
     return (
       <>
-        <NavBar title="词条详情" fallbackPath="/search" />
+        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
         <div className={styles.page}>
           <InlineMessage tone="error">{loadError}</InlineMessage>
           {validWordId && (
@@ -578,7 +579,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   if (!details) {
     return (
       <>
-        <NavBar title="词条详情" fallbackPath="/search" />
+        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
         <div className={styles.page}>
           <EmptyState
             icon="search"
@@ -588,7 +589,8 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
               <Button
                 variant="secondary"
                 onClick={() => {
-                  if (location.key !== 'default') {
+                  if (onClose) onClose();
+                  else if (location.key !== 'default') {
                     void navigate(-1);
                   } else {
                     void navigate('/search', { replace: true });
@@ -638,7 +640,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
 
   return (
     <>
-      <NavBar fallbackPath="/search" />
+      <NavBar onBack={onClose} fallbackPath="/search" />
 
       <div className={styles.page}>
         <Card className={styles.headerCard}>

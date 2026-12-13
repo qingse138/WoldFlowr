@@ -130,7 +130,7 @@ export function DictionaryStatusCard({ alertsOnly = false }: { alertsOnly?: bool
         {view.updateFailed && (
           <div className={styles.updateAlert}>
             <span>词典更新检查失败，不影响查词</span>
-            <Link to="/settings" className={styles.settingsLink}>
+            <Link to="/settings?panel=dictionary" className={styles.settingsLink}>
               查看设置
             </Link>
           </div>

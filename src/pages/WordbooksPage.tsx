@@ -9,7 +9,7 @@ import { bookPath, describeError, formatCount } from '../components/format';
 import { IconButton } from '../components/IconButton';
 import { InlineMessage } from '../components/InlineMessage';
 import { LargeTitle } from '../components/LargeTitle';
-import { ListGroup, ListRow } from '../components/ListGroup';
+import { ListRow } from '../components/ListGroup';
 import { Sheet } from '../components/Sheet';
 import { Tag } from '../components/Tag';
 import { TextField } from '../components/TextField';
@@ -21,6 +21,7 @@ import {
   type WordbookStats,
 } from '../services/wordbooks';
 import type { WordbookId } from '../types';
+import { WordbookDetail } from './WordbookDetailPage';
 import styles from './WordbooksPage.module.css';
 
 export function WordbooksPage() {
@@ -30,6 +31,7 @@ export function WordbooksPage() {
   const { showToast } = useToast();
 
   const [statsMap, setStatsMap] = useState<Record<WordbookId, WordbookStats>>({});
+  const [opening, setOpening] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
@@ -124,7 +126,7 @@ export function WordbooksPage() {
       )}
 
       {books.length > 0 && (
-        <ListGroup>
+        <div className={styles.books} role="group" aria-label="浏览单词本">
           {books.map((book) => {
             const stat = statsMap[book.id];
             const isCurrent = active?.id === book.id;
@@ -132,7 +134,11 @@ export function WordbooksPage() {
               <ListRow
                 key={book.id}
                 chevron
-                onClick={() => void navigate(bookPath(book.id))}
+                onClick={() => {
+                  // Remove actions belonging to the previous book before the route transition.
+                  setOpening(true);
+                  void navigate(bookPath(book.id));
+                }}
                 title={
                   <span className={styles.bookTitleRow}>
                     <span>{book.name}</span>
@@ -147,8 +153,10 @@ export function WordbooksPage() {
               />
             );
           })}
-        </ListGroup>
+        </div>
       )}
+
+      {active && !opening && <WordbookDetail key={active.id} bookId={active.id} embedded />}
 
       <Sheet
         open={createOpen}

@@ -90,7 +90,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     // 正常首页无重复的导入单词按钮。
     expect(screen.queryByRole('button', { name: '导入单词' })).toBeNull();
     expect(screen.getByRole('link', { name: '统计' })).toBeTruthy();
-    expect(screen.getByRole('link', { name: '前往设置备份' }).getAttribute('href')).toBe('/settings');
+    expect(screen.getByRole('link', { name: '前往设置备份' }).getAttribute('href')).toBe('/settings?panel=backup');
 
     const quick = screen.getByRole('navigation', { name: '主导航' });
     expect(within(quick).queryByRole('link', { name: /备份/ })).toBeNull();

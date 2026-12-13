@@ -43,6 +43,7 @@ function BookProgress({ book }: { book: Snapshot['wordbooks'][number] }) {
 }
 
 function Forecast({ forecast, readAt }: Pick<Snapshot, 'forecast' | 'readAt'>) {
+  const [week, setWeek] = useState(true);
   const { dueNow, overdue, laterToday, days } = forecast;
   return <Card className={styles.stack}>
     <h2>未来 30 天待复习</h2>
@@ -57,13 +58,58 @@ function Forecast({ forecast, readAt }: Pick<Snapshot, 'forecast' | 'readAt'>) {
         <Metrics values={[[ '已到期', dueNow.spelling ], [ '其中逾期', overdue.spelling ], [ '今天稍后', laterToday.spelling ]]} />
       </div>
     </div>
+    <div className={styles.switches}>
+      <button aria-pressed={week} onClick={() => setWeek(true)}>前 7 天</button>
+      <button aria-pressed={!week} onClick={() => setWeek(false)}>完整 30 天</button>
+    </div>
     <StatisticsTrend label="每日待复习预测" columns={[{ label: '背诵' }, { label: '拼写' }]}
-      rows={days.map(day => ({ studyDate: day.studyDate, values: [day.recall, day.spelling] }))} />
+      rows={days.slice(0, week ? 7 : 30).map(day => ({ studyDate: day.studyDate, values: [day.recall, day.spelling] }))} />
   </Card>;
 }
 
 function dailyDuration(knownMs: number, count: number, missing: number) {
   return count > 0 && count === missing ? null : knownMs;
+}
+
+type ChartDay = { studyDate: string; data?: Snapshot['history']['days'][number] };
+
+function dayValues({ data }: ChartDay) {
+  const missing = (data?.recallScoresWithoutDailyTime ?? 0) + (data?.spellingScoresWithoutDailyTime ?? 0);
+  const scores = (data?.recall.scoredCount ?? 0) + (data?.spelling.scoredCount ?? 0);
+  const duration = dailyDuration((data?.recallActiveMs ?? 0) + (data?.spelling.activeDurationMs ?? 0), scores, missing);
+  return {
+    values: [data?.recall.newWordCount ?? 0, data?.recall.reviewedWordCount ?? 0, data?.spelling.uniqueWordCount ?? 0, duration],
+    time: duration === null ? '未知' : (missing ? '已知 ' : '') + formatDuration(duration),
+  };
+}
+
+const metrics = ['新学', '复习', '拼写', '时长'];
+function ActivityChart({ days }: { days: ChartDay[] }) {
+  const [metric, setMetric] = useState(0);
+  const [date, setDate] = useState<string>();
+  const selected = days.find(day => day.studyDate === date) ?? days[days.length - 1];
+  const points = days.map(day => dayValues(day).values[metric]);
+  const peak = Math.max(1, ...points.map(value => value ?? 0));
+  const { values, time } = dayValues(selected);
+  return <section className={styles.stack} aria-label="学习趋势">
+    <div className={styles.switches}>{metrics.map((label, i) =>
+      <button key={label} onClick={() => setMetric(i)} aria-pressed={i === metric}>{label}</button>)}</div>
+    <div className={styles.chart} ref={node => {
+      if (node && !date) node.scrollLeft = node.scrollWidth;
+    }}>
+      {days.map((day, i) => {
+        const value = points[i];
+        const label = metric === 3 ? dayValues(day).time : `${value} 词`;
+        return <button key={day.studyDate} aria-pressed={selected === day}
+          aria-label={`${day.studyDate} ${metrics[metric]} ${label}`} onClick={() => setDate(day.studyDate)}>
+          <span>{metric === 3 ? label : value}</span>
+          <i style={{ height: value ? 90 * value / peak : 2 }} />
+          {day.studyDate.slice(5).replace('-', '/')}
+        </button>;
+      })}
+    </div>
+    <p aria-live="polite" className={styles.day}>{selected.studyDate}　新学 {values[0]} 词 · 复习 {values[1]} 词 · 拼写 {values[2]} 词 · 时长 {time}</p>
+  </section>;
 }
 
 function DailyHistory({ history }: Pick<Snapshot, 'history'>) {
@@ -80,6 +126,7 @@ function DailyHistory({ history }: Pick<Snapshot, 'history'>) {
   return <>
     <Card className={styles.stack}>
       <h2>每日学习趋势</h2>
+      <ActivityChart days={shown} />
       <div className={styles.pagination}>
         <Button variant="secondary" compact disabled={start === from} onClick={() => setOffset(value => value + visibleDays)}>更早日期</Button>
         <p className={styles.muted}>{start} 至 {end}</p>
@@ -127,10 +174,22 @@ function SpellingRatings({ ratings }: { ratings: Record<SpellingRating, number> 
   return <Metrics values={spellingRatings.map(rating => [spellingRatingLabels[rating], ratings[rating]])} />;
 }
 
+function dayValuesForRange({ recall, spelling, time }: Snapshot['history']) {
+  const missing = time.recallScoresWithoutDailyTime + time.spellingScoresWithoutDailyTime;
+  const duration = dailyDuration(time.recallMs + time.spellingMs, recall.scoredCount + spelling.scoredCount, missing);
+  return duration === null ? '未知' : (missing ? '已知 ' : '') + formatDuration(duration);
+}
+
 export function StatisticsContent({ data }: { data: Snapshot }) {
   const { current, forecast, history, lifetime, readAt, streak, studyDate, wordbooks } = data;
   const { recall, spelling, time } = history;
   return <>
+    <section className={styles.overview} aria-label="区间摘要">
+      <p className={styles.muted}>{history.from} — {history.through} · 连续学习 {streak.current} 天</p>
+      <Metrics values={[[ '新学', `${recall.newWordCount} 词` ], [ '复习', `${recall.reviewedWordCount} 词` ],
+        [ '拼写', `${spelling.uniqueWordCount} 词` ], [ '有效时长', dayValuesForRange(history) ]]} />
+    </section>
+    <DailyHistory key={`${history.range}:${history.through}`} history={history} />
     <Card className={styles.stack}>
       <h2>学习数据总览</h2>
       <p className={styles.muted}>当前学习日 {studyDate}。当前成员按单词去重，累计历史保留已移出的单词和已删除词本的评分。</p>
@@ -182,7 +241,7 @@ export function StatisticsContent({ data }: { data: Snapshot }) {
       <p className={styles.muted}>所选范围内缺少按日时长的评分：背诵 {formatCount(time.recallScoresWithoutDailyTime)} 次，拼写 {formatCount(time.spellingScoresWithoutDailyTime)} 次。</p>
       <p className={styles.muted}>历史会话中已保存但无法按日分配的时长：背诵 {formatDuration(lifetime.unallocatedRecallMs)}，拼写 {formatDuration(lifetime.unallocatedSpellingMs)}。背诵跨日会话与旧版拼写仅有会话累计时长时计入这里。</p>
     </Card>
-    <DailyHistory key={`${history.range}:${history.through}`} history={history} />
+
     <Card className={styles.stack}>
       <h2>各词本学习进度</h2>
       {wordbooks.length === 0 && <p className={styles.muted}>暂无单词本。</p>}

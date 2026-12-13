@@ -1,4 +1,7 @@
 .page {
+  max-width: 900px;
+  margin: auto;
+  padding: calc(var(--safe-top) + 18px) max(16px, var(--safe-right)) 20px max(16px, var(--safe-left));
   display: grid;
   gap: var(--space-4);
   min-width: 0;
@@ -15,7 +18,7 @@
 }
 
 .header h1 {
-  font-size: var(--text-title);
+  font-size: var(--text-large-title);
 }
 
 .stack {
@@ -67,8 +70,7 @@
 
 .metrics div {
   padding: var(--space-2);
-  background: var(--surface-2);
-  border-radius: var(--radius-control);
+  border-bottom: 1px solid var(--separator);
 }
 
 .metrics dt {
@@ -135,3 +137,34 @@
 .book h3 {
   overflow-wrap: anywhere;
 }
+
+.page > .stack, .columns > .stack {
+  border: none;
+  border-radius: 0;
+  padding: 12px 0;
+  background: transparent;
+}
+.overview .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 8px; }
+.overview .metrics div { padding: 8px 0; }
+.overview dd { font-size: clamp(16px, 2.5vw, 22px); }
+.switches, .chart { display: flex; min-width: 0; overflow: auto; }
+.switches { background: var(--surface-2); border-radius: 12px; padding: 3px; }
+.switches button { flex: 1; min-height: 44px; font-size: 15px; border-radius: 10px; color: var(--text-2); }
+.switches [aria-pressed=true] { background: var(--segment-active); color: var(--primary); font-weight: 700; border: 1px solid var(--separator); }
+.chart button {
+  flex: 1 0 44px;
+  min-height: 154px;
+  padding: 8px 0;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  color: var(--text-2);
+  border-radius: 10px;
+}
+.chart i { width: 42%; background: var(--primary); opacity: .48; border-radius: 4px 4px 0 0; }
+.chart button[aria-pressed=true] { background: var(--primary-tint); color: var(--primary); }
+.chart button[aria-pressed=true] i { opacity: 1; }
+.day { font-size: 14px; line-height: 1.8; }

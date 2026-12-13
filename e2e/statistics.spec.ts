@@ -85,7 +85,7 @@ test('统计入口、空数据、范围切换、深色显示与读取失败重�
   });
   await page.clock.setFixedTime(fixedTime);
   await page.emulateMedia({ colorScheme: 'dark' });
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await nav(page).getByRole('link', { name: '学习' }).click();
   const baseline = await readLearningData(page);
@@ -115,12 +115,12 @@ test('统计入口、空数据、范围切换、深色显示与读取失败重�
 test('跨页评分、全量恢复、离线重开均刷新对应快照并保留全表隔离', async ({ page, context, pages, consolidationHarness }) => {
   pages.dictionary = buildRealDictFixture();
   await page.clock.setFixedTime(fixedTime);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await nav(page).getByRole('link', { name: '学习' }).click();
   await createBook(page);
 
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await dataPanel(page).getByRole('button', { name: '完整备份', exact: true }).click();
   const initial = await downloadBackup(page);
   const baseline = await readLearningData(page);
@@ -170,7 +170,7 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   expect(scored.stores.consolidationRatings).toHaveLength(1);
   expect(await readLearningData(stats)).toEqual(scored);
 
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await restoreStatisticsBackup(page, initial);
   await expect(counts(stats)).toHaveText(['0', '0', '0']);
   await expect(consolidation).toHaveText(['0', '0', '0', '0秒', '0', '0', '0', '0']);
@@ -192,7 +192,7 @@ for (const fault of ['abort', 'unknown'] as const) {
     pages.dictionary = buildRealDictFixture();
     await installStatisticsReadControl(page);
     await page.clock.setFixedTime(fixedTime);
-    await page.goto(pages.url + '#/settings');
+    await page.goto(pages.url + '#/settings?panel=all');
     await expect(software(page).getByText('可完整离线使用')).toBeVisible();
     await seedOrClearRecall(page, true);
     const baseline = await readLearningData(page);
@@ -218,7 +218,7 @@ test('P2-1 已有统计后中止、故障期间离页、迟到错误及重新进
   pages.dictionary = buildRealDictFixture();
   await installStatisticsReadControl(page);
   await page.clock.setFixedTime(fixedTime);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await seedOrClearRecall(page, true);
   const baseline = await readLearningData(page);
@@ -240,6 +240,7 @@ test('P2-1 已有统计后中止、故障期间离页、迟到错误及重新进
   const held = await waitForStatisticsRead(page, recovered.id, { range: '7d', outcome: 'abort' });
   await expectLoading(page, '7d');
   await page.getByRole('button', { name: '设置' }).click();
+  await page.getByRole('button', { name: '展开全部设置' }).click();
   await expect(page.getByRole('heading', { name: '设置' })).toBeVisible();
   await releaseStatisticsRead(page, held.id);
   await expect(page.getByRole('alert')).toHaveCount(0);
@@ -254,7 +255,7 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
   pages.dictionary = buildRealDictFixture();
   await installStatisticsReadControl(page);
   await page.clock.setFixedTime(fixedTime);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await nav(page).getByRole('link', { name: '统计' }).click();
   await expect(counts(page)).toHaveText(['0', '0', '0']);
@@ -302,6 +303,7 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
 
   for (let i = 0; i < 3; i++) {
     await page.getByRole('button', { name: '设置' }).click();
+    await page.getByRole('button', { name: '展开全部设置' }).click();
     await expect(overview(page)).toHaveCount(0);
     const count = (await readStatisticsTrace(page)).length;
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
@@ -323,7 +325,7 @@ for (const broadcast of [true, false]) {
       };
     });
     await page.clock.setFixedTime(fixedTime);
-    await page.goto(pages.url + '#/settings');
+    await page.goto(pages.url + '#/settings?panel=all');
     await expect(software(page).getByText('可完整离线使用')).toBeVisible();
     await seedOrClearRecall(page, true);
     await dataPanel(page).getByRole('button', { name: '完整备份', exact: true }).click();
@@ -366,7 +368,7 @@ test('大词本和大量历史仍可读取，查询前后 13 张用户表与代�
   const memberCount = browserName === 'webkit' ? 1_000 : 6_000;
   pages.dictionary = buildRealDictFixture();
   await page.clock.setFixedTime(fixedTime);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.evaluate(async memberCount => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -422,7 +424,7 @@ test('P2-3 同规模混合流水在 5 秒内呈现，今日巩固跨批完整', 
   test.setTimeout(240_000);
   pages.dictionary = buildRealDictFixture();
   await page.clock.setFixedTime(fixedTime);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   const preparation = performance.now();
   await page.evaluate(async () => {
