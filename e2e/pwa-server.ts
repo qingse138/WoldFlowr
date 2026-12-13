@@ -11,11 +11,21 @@ import type { E2EDictFixture } from './dict-fixture';
 const build = promisify(execFile);
 const basePath = '/WoldFlowr/';
 export type Release = 'pwa-old' | 'pwa-new' | 'pwa-latest' | 'pwa-branded' | 'legacy-8ef536f' | 'deployed-c68e674' |
-  'deployed-2fc2a99' | 'deployed-d790364';
+  'deployed-2fc2a99' | 'deployed-d790364' | 'deployed-3b' | 'deployed-4a';
 export const legacyDist = process.env.WORDFLOW_8EF536F_DIST;
 export const deployedDist = process.env.WORDFLOW_C68E674_DIST;
 export const deployedBackupDist = process.env.WORDFLOW_2FC2A99_DIST;
 export const deployedConsolidationDist = process.env.WORDFLOW_D790364_DIST;
+export const deployedSpellingUiDist = process.env.WORDFLOW_3B_DIST;
+export const deployedStatisticsDist = process.env.WORDFLOW_4A_DIST;
+const deployedArtifacts: Partial<Record<Release, string>> = {
+  'legacy-8ef536f': legacyDist,
+  'deployed-c68e674': deployedDist,
+  'deployed-2fc2a99': deployedBackupDist,
+  'deployed-d790364': deployedConsolidationDist,
+  'deployed-3b': deployedSpellingUiDist,
+  'deployed-4a': deployedStatisticsDist,
+};
 const contentTypes: Record<string, string> = {
   '.css': 'text/css',
   '.html': 'text/html; charset=utf-8',
@@ -114,9 +124,7 @@ export const test = baseTest.extend<{ pages: PagesFixture }, { builds: string; c
       const current = fixture.staleIndex && relative === 'index.html' ? 'pwa-old' : fixture.release;
       const brandedAsset = relative === 'sw.js' || relative === 'manifest.webmanifest';
       const releaseDir = current === 'pwa-branded' && !brandedAsset ? 'pwa-new' : current;
-      const artifact = current === 'deployed-c68e674' ? deployedDist : current === 'legacy-8ef536f' ? legacyDist
-        : current === 'deployed-2fc2a99' ? deployedBackupDist
-        : current === 'deployed-d790364' ? deployedConsolidationDist : null;
+      const artifact = deployedArtifacts[current];
       const directory = artifact ? resolve(artifact) : resolve(builds, releaseDir);
       try {
         let body: Buffer | string;

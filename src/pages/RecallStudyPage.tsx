@@ -1063,6 +1063,7 @@ export function RecallStudyPage() {
         )}
 
         <StudyCard
+          key={current.operationId}
           wordText={wordText}
           accent={settings?.pronunciation ?? 'en-GB'}
           details={readyDetails}
