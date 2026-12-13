@@ -219,7 +219,7 @@ test('真实 IndexedDB：确认过期后以新保护备份重试，恢复期间�
   }
   await expect(page.getByText('已恢复备份，学习数据已重新加载。')).toBeVisible();
   await expect(observer).toHaveURL(pages.url + '#/');
-  await expect(observer.getByRole('button', { name: '继续学习', exact: true })).toBeVisible();
+  await expect(observer.getByRole('button', { name: '继续背词', exact: true })).toBeVisible();
   expect(await readLearningData(page)).toEqual({ ...before, generation: 1 });
   await confirmUpdate(page);
   await expect(software(page).getByText(/构建 pwa-new/)).toBeVisible();
@@ -753,7 +753,7 @@ test('部署版 c68e674 双页升级等待，保留仍在学习的旧页及排�
   await page.getByRole('button', { name: /^等待升级期间的词本/ }).click({ timeout: 15_000 });
   await importTestWords(page);
   await page.goto(pages.url + '#/');
-  await page.getByRole('button', { name: '继续学习', exact: true }).click();
+  await page.getByRole('button', { name: '继续背词', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '显示释义' }).click();
   await page.getByRole('button', { name: /^熟练/ }).click();

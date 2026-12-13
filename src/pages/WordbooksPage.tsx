@@ -1,3 +1,4 @@
+import { PageTools } from '../components/PageTools';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
@@ -97,13 +98,14 @@ export function WordbooksPage() {
     <div className={styles.page}>
       <LargeTitle
         title="单词本"
-        trailing={
+        trailing={<>
+          <PageTools />
           <IconButton
             icon="plus"
             aria-label="新建单词本"
             onClick={() => setCreateOpen(true)}
           />
-        }
+        </>}
       />
 
       {Boolean(error) && (

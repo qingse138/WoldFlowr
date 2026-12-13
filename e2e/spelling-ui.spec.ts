@@ -1,3 +1,4 @@
+import { expandSpellingOptions } from './pwa-ui';
 import { readFile } from 'node:fs/promises';
 import { expect, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { buildRealDictFixture } from './dict-fixture';
@@ -35,6 +36,7 @@ async function setGoal(page: Page, target: number) {
 }
 
 async function chooseManual(page: Page, word: RegExp) {
+  await expandSpellingOptions(page);
   await page.getByLabel('选词范围').selectOption('manual');
   await page.getByRole('checkbox', { name: word }).check();
   await expect(page.getByText('已选 1 词', { exact: true })).toBeVisible();
@@ -74,7 +76,7 @@ test('日计划、逐字符反馈、提示刷新与退出、离线续练及全�
   });
   const baseline = await readLearningData(page);
   await page.goto(pages.url + '#/');
-  await page.getByRole('button', { name: /^单词拼写/ }).click();
+  await page.getByRole('link', { name: '拼写', exact: true }).click();
   await expect(page.getByText('当前词本：手机测试词本')).toBeVisible();
   await expect(start(page)).toBeDisabled();
   await setGoal(page, 2);
@@ -165,6 +167,7 @@ test('两种题型与五种选词范围可组合，数量上限和完整词表�
 
   for (const prompt of ['translation', 'dictation']) {
     for (const selection of ['daily', 'randomLearned', 'unpracticed', 'incorrect', 'manual']) {
+      await expandSpellingOptions(page);
       await page.getByLabel('出题方式').selectOption(prompt);
       await page.getByLabel('练习数量上限').fill('1');
       if (selection === 'manual') await chooseManual(page, /^ability/);
@@ -228,7 +231,7 @@ test('三次 Good 达到熟练，确认下一题与总结后新一轮沿用训�
   }
   await page.getByRole('button', { name: '返回拼写' }).click();
   expect(await page.evaluate(() => history.length)).toBe(entryLength);
-  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await page.getByRole('link', { name: '学习', exact: true }).click();
   await expect(page).toHaveURL(pages.url + '#/');
   await page.goto(baseline.bookUrl);
   await expect(page.getByText('拼写熟练', { exact: true })).toBeVisible();
@@ -417,9 +420,9 @@ for (const suppressBroadcast of [false, true]) {
       await page.getByRole('button', { name: '重新打开首页' }).click();
     }
     await expect(page).toHaveURL(pages.url + '#/');
-    await expect(page.getByRole('button', { name: /^单词拼写/ })).toBeEnabled();
+    await expect(page.getByRole('link', { name: '拼写', exact: true })).toBeEnabled();
     expect(await readLearningData(page)).toEqual({ ...before, generation: before.generation! + 1 });
-    await page.getByRole('button', { name: /^单词拼写/ }).click();
+    await page.getByRole('link', { name: '拼写', exact: true }).click();
     await continueRound(page).click();
     await expect(answer(page)).toHaveValue('');
     await score(page, 'abandon', 'Good');
@@ -593,6 +596,7 @@ test('释义缺失回退为听写，处理无语音、启动失败和播放后�
   await expect(page.getByText('本机可用的本地美音语音：1 个')).toBeVisible();
   await setup(page, pages);
   await chooseManual(page, /^abandon/);
+  await expandSpellingOptions(page);
   await page.getByLabel('出题方式').selectOption('dictation');
   await start(page).click();
   await playback.click();
@@ -925,6 +929,7 @@ test('听写无终止回调时超时解锁，迟到回调与离页计时不干�
   await seed(page, pages);
   await setup(page, pages);
   await chooseManual(page, /^abandon/);
+  await expandSpellingOptions(page);
   await page.getByLabel('出题方式').selectOption('dictation');
   await start(page).click();
   await page.clock.install({ time: timeOn(day) });
@@ -972,7 +977,7 @@ test('听写无终止回调时超时解锁，迟到回调与离页计时不干�
   expect(await readLearningData(page)).toEqual(original);
 
   await page.goto(pages.url + '#/');
-  await page.getByRole('button', { name: '开始学习' }).click();
+  await page.getByRole('button', { name: '开始背词' }).click();
   const recall = page.getByRole('button', { name: '英音朗读 abandon' });
   await expect(recall).toBeEnabled();
   const recallBeforeAudio = await readLearningData(page);
@@ -1004,6 +1009,7 @@ test('听写无终止回调时超时解锁，迟到回调与离页计时不干�
 test('数量上限的无效原生输入不能提交，修正及真正留空正常创建', async ({ page, pages }) => {
   await seed(page, pages);
   await setup(page, pages);
+  await expandSpellingOptions(page);
   await page.getByLabel('选词范围').selectOption('unpracticed');
   await expect(start(page)).toBeEnabled();
   const limit = page.getByLabel('练习数量上限');
@@ -1034,6 +1040,7 @@ test('数量上限的无效原生输入不能提交，修正及真正留空正�
   await start(page).click();
   await expect(page.getByText('1 / 1 题', { exact: true })).toBeVisible();
   await exit(page);
+  await expandSpellingOptions(page);
   await page.getByLabel('选词范围').selectOption('unpracticed');
   await expect(limit).toHaveValue('');
   await expect(error).toHaveCount(0);

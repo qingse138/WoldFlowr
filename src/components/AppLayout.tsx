@@ -5,11 +5,12 @@ import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { TabBar } from './TabBar';
 import styles from './AppLayout.module.css';
 
-const TOP_LEVEL_PATHS = new Set(['/', '/books', '/spelling', '/statistics', '/settings']);
+const TOP_LEVEL_PATHS = new Set(['/', '/books', '/spelling', '/statistics']);
 
 export function AppLayout() {
   const location = useLocation();
   const isTopLevel = TOP_LEVEL_PATHS.has(location.pathname);
+  const focused = /^\/(study(?:\/[^/]+)?|(?:spelling|consolidation)\/[^/]+)\/?$/.test(location.pathname);
   const updates = useAppUpdates();
   const { view: dictionary } = useDictionaryStatus();
   const notice = !updates.online && !dictionary.checking && !dictionary.localReady
@@ -26,8 +27,8 @@ export function AppLayout() {
 
   return (
     <div className={styles.shell}>
-      <TabBar visibleOnMobile={isTopLevel} />
-      <main className={[styles.main, isTopLevel ? styles.withTabBar : ''].filter(Boolean).join(' ')}>
+      {!focused && <TabBar visibleOnMobile={isTopLevel} />}
+      <main className={[focused ? styles.focus : styles.main, isTopLevel ? styles.withTabBar : ''].filter(Boolean).join(' ')}>
         {notice && <p className={styles.notice} role="status">{notice}</p>}
         <Outlet />
       </main>

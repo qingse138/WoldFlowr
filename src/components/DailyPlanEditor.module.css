@@ -1,0 +1,7 @@
+.editor { display: grid; gap: 16px; }
+.editor p { color: var(--text-2); font-size: 14px; }
+.editor [role=alert] { color: var(--warning); }
+.fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.fields button { padding: 10px 2px; border-radius: 12px; font-size: 14px; overflow-wrap: anywhere; }
+.fields strong { display: block; font-size: 16px; }
+.fields [aria-pressed=true] { background: var(--primary-tint); color: var(--primary); }

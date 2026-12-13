@@ -1,5 +1,5 @@
 :root {
-  --bg: #f2f6f6;
+  --bg: #ffffff;
   --surface: #ffffff;
   --surface-2: #f7faf9;
   --segment-active: #ffffff;
@@ -8,7 +8,7 @@
   --text: #10201e;
   --text-2: #5b6b69;
   --text-3: #627270;
-  --separator: rgba(16, 48, 44, 0.1);
+  --separator: rgba(16, 48, 44, 0.16);
   --border-subtle: rgba(16, 48, 44, 0.08);
   --card-border: 1px solid rgba(16, 48, 44, 0.05);
 
@@ -26,12 +26,12 @@
   --warning: #c2410c;
   --warning-tint: #fff1e6;
 
-  --shadow: 0 1px 2px rgba(16, 40, 38, 0.04), 0 6px 20px rgba(16, 40, 38, 0.06);
+  --shadow: none;
   --shadow-sheet: 0 -4px 28px rgba(16, 40, 38, 0.16);
   --overlay: rgba(16, 32, 30, 0.42);
 
-  --radius-card: 20px;
-  --radius-hero: 24px;
+  --radius-card: 14px;
+  --radius-hero: 16px;
   --radius-control: 12px;
   --radius-pill: 999px;
 
@@ -45,15 +45,15 @@
 
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
   --text-word: 34px;
-  --text-large-title: 32px;
+  --text-large-title: 26px;
   --text-title: 22px;
   --text-headline: 17px;
   --text-body: 16px;
   --text-subhead: 15px;
   --text-footnote: 13px;
-  --text-caption: 12px;
+  --text-caption: 13px;
 
-  --tabbar-h: 50px;
+  --tabbar-h: 60px;
   --navbar-h: 44px;
   --sidebar-w: 220px;
   --content-max: 720px;

@@ -1,3 +1,4 @@
+import { expandSpellingOptions } from './pwa-ui';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -166,7 +167,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   expect(rows(planned, 'dailyPlans')).toEqual([{ studyDate: firstDay, newWordTarget: 2, reviewTarget: 1, spellingTarget: 2 }]);
 
   await go(page, pages);
-  await button(page, '开始学习').click();
+  await button(page, '开始背词').click();
   await expect(heading(page, 'abandon')).toBeVisible();
   const recallUrl = page.url();
   const ready = await readLearningData(page);
@@ -227,7 +228,9 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await expect(page.getByText(/已完成 2 \/ 1 词/)).toBeVisible();
   await go(page, pages);
   await setRecallGoal(page, '新词', 1);
-  await expect(button(page, '修改今日新词计划')).toContainText('2 / 1');
+  await button(page, '调整计划').click();
+  await expect(page.getByRole('dialog').getByText('2 / 1')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
   const reduced = await readLearningData(page);
   expectTransition(spelled, reduced, ['dailyPlans']);
   expect(rows(reduced, 'dailyPlans')).toEqual([{ studyDate: firstDay, newWordTarget: 1, reviewTarget: 1, spellingTarget: 1 }]);
@@ -240,7 +243,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await setRecallGoal(page, '复习', 1);
   const duePlan = await readLearningData(page);
   expectTransition(reduced, duePlan, ['dailyPlans']);
-  await button(page, '开始学习').click();
+  await button(page, '开始背词').click();
   const dueHeading = page.getByRole('heading', { level: 1, name: /^(abandon|ability)$/ });
   await expect(dueHeading).toBeVisible();
   const dueWord = await dueHeading.innerText();
@@ -283,7 +286,9 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   expect(rows(consolidated, 'consolidationSessions')[0].repeating).toEqual([id(dueWord)]);
 
   await go(page, pages, '/spelling');
+  await expandSpellingOptions(page);
   await page.getByLabel('出题方式').selectOption('dictation');
+  await expandSpellingOptions(page);
   await page.getByLabel('选词范围').selectOption('incorrect');
   await spellStart(page).click();
   await expect(heading(page, '听发音拼写')).toBeVisible();
@@ -428,13 +433,14 @@ test('4B 同库两页：异种评分、真实失败回滚、已保存仅重读�
   await page.getByLabel('单词本名称').fill('跨页对照词本');
   await button(page, '创建单词本').click();
   await go(page, pages);
-  await button(page, '开始学习').click();
+  await button(page, '开始背词').click();
   await button(page, '显示释义').click();
   const recallUrl = page.url();
   const session = rows(await readLearningData(page), 'learningSessions').find(row => row.mode === 'recall')!;
   const peer = await context.newPage();
   await setTime(peer, firstDay);
   await go(peer, pages, '/spelling');
+  await expandSpellingOptions(peer);
   await peer.getByLabel('选词范围').selectOption('manual');
   await peer.getByRole('checkbox', { name: /^abandon\b/ }).check();
   await spellStart(peer).click();

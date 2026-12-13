@@ -21,15 +21,15 @@ describe('应用导航与底部标签栏', () => {
     cleanup();
   });
 
-  it('底部导航包含首页、单词本、拼写、统计和设置', async () => {
+  it('底部导航包含学习、拼写、单词本和统计', async () => {
     renderApp('/');
 
     const nav = await screen.findByRole('navigation', { name: '主导航' });
     const links = within(nav).getAllByRole('link');
-    expect(links.map((el) => el.textContent?.trim())).toEqual(['首页', '单词本', '拼写', '统计', '设置']);
+    expect(links.map((el) => el.textContent?.trim())).toEqual(['学习', '拼写', '单词本', '统计']);
 
-    expect(await screen.findByRole('button', { name: /^学习统计/ })).toBeTruthy();
-    expect(screen.queryByText(/开始学习/)).toBeNull();
+    expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy();
+    expect(screen.queryByText(/开始背词/)).toBeNull();
   });
 
   it('支持通过底部导航切换页面以及从首页进入查词', async () => {
@@ -44,10 +44,10 @@ describe('应用导航与底部标签栏', () => {
     await user.click(within(nav).getByRole('link', { name: '统计' }));
     expect(await screen.findByRole('heading', { name: '学习统计' })).toBeTruthy();
 
-    await user.click(within(nav).getByRole('link', { name: '设置' }));
+    await user.click(screen.getByRole('button', { name: '设置' }));
     expect(await screen.findByRole('heading', { name: '设置' })).toBeTruthy();
 
-    await user.click(within(nav).getByRole('link', { name: '首页' }));
+    await user.click(within(nav).getByRole('link', { name: '学习' }));
     const searchBtn = await screen.findByRole('button', { name: /查单词/ });
     await user.click(searchBtn);
     expect(await screen.findByRole('button', { name: '返回' })).toBeTruthy();

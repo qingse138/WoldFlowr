@@ -1,9 +1,11 @@
+import { PageTools } from '../components/PageTools';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { InlineMessage } from '../components/InlineMessage';
-import { NavBar } from '../components/NavBar';
+import { DailyPlanEditor } from '../components/DailyPlanEditor';
+import { LargeTitle } from '../components/LargeTitle';
 import { ProgressBar } from '../components/ProgressBar';
 import { TextField } from '../components/TextField';
 import { WordbookPicker } from '../components/WordbookPicker';
@@ -20,7 +22,7 @@ import { DataGenerationError } from '../services/data-generation';
 import { listLearningWords } from '../services/learning-word-list';
 import {
   createSpellingRequestId, getSpellingCandidates, listResumableSpellingSessions, resumeSpellingSession,
-  SpellingError, startSpellingSession, updateDailySpellingPlan, type SpellingCandidates,
+  SpellingError, startSpellingSession, type SpellingCandidates,
 } from '../services/spelling-sessions';
 import { getWordbook } from '../services/wordbooks';
 import type { WordbookId, WordId } from '../types';
@@ -53,7 +55,8 @@ export function SpellingPage() {
   const [manual, setManual] = useState(initialWords);
   const [limit, setLimit] = useState(training?.request.limit ?? undefined);
   const [validLimit, setValidLimit] = useState(true);
-  const [goalEdit, setGoalEdit] = useState<{ snapshot: SpellingCandidates; text: string } | null>(null);
+  const [goalEdit, setGoalEdit] = useState(false);
+  const [expanded, setExpanded] = useState(Boolean(initialWords));
   const [data, setData] = useState<{
     options: SpellingTrainingOptions;
     candidates: SpellingCandidates;
@@ -128,7 +131,6 @@ export function SpellingPage() {
         setRetry(null);
       } else if (error instanceof SpellingError && error.code !== 'settings-changed') {
         setRetry(null);
-        if (error.code === 'study-date-changed') setGoalEdit(null);
         void refresh();
       } else {
         setRetry(() => action);
@@ -162,11 +164,9 @@ export function SpellingPage() {
 
   return (
     <>
-      <NavBar title="单词拼写" onBack={() => {
-        if (entry?.from === 'home' || entry?.from === 'wordbook') void navigate(-1);
-        else void navigate('/', { replace: true });
-      }} />
       <div className={practice.page}>
+        <LargeTitle title="单词拼写" trailing={<PageTools />} />
+        {entry?.from === 'wordbook' && <Button variant="plain" aria-label="返回" onClick={() => void navigate(-1)}>返回词表</Button>}
         {readError && <InlineMessage tone="error">
           {readAfterSave ? `操作已保存，拼写计划读取失败。 ${readError}` : readError}
         </InlineMessage>}
@@ -178,41 +178,29 @@ export function SpellingPage() {
           <Button variant="plain" disabled={busy} onClick={() => { setRetry(null); setActionError(null); void refresh(); }}>取消重试</Button>
         </div>}
         {!data && loading && <p role="status" className={practice.loadingWrap}>正在读取拼写计划和断点…</p>}
-        {data && <Card className={styles.stack}>
-          <h2 className={styles.heading}>每日拼写进度</h2>
+        {data && <section className={styles.stack}>
           <div className={styles.session}>
             <p>{data.bookName ? `当前词本：${data.bookName}` : <>请在<Link to="/books">单词本</Link>创建或选择词本。</>}</p>
             <Button variant="secondary" compact disabled={disabled || !ready} onClick={() => setPickerOpen(true)}>切换词本</Button>
           </div>
-          {plan && <p>{plan.studyDate} · 已完成 {plan.completed} / {plan.spellingTarget} 词</p>}
+          <div className={styles.session}>
+            {plan && <p>今日已完成 {plan.completed} / {plan.spellingTarget} 词</p>}
+          <Button variant="plain" disabled={disabled || !ready} aria-label="编辑每日拼写目标"
+            onClick={() => setGoalEdit(true)}>调整计划</Button>
+          </div>
           {plan && plan.spellingTarget > 0 && <ProgressBar value={plan.completed} max={plan.spellingTarget} label="每日拼写进度" />}
-          {goalEdit ? <form className={styles.actions} onSubmit={event => {
-            event.preventDefault();
-            const target = Number(goalEdit.text);
-            const { generation, plan } = goalEdit.snapshot;
-            if (disabled || !goalEdit.text || !Number.isSafeInteger(target) || target < 0) return;
-            void run(async () => {
-              await updateDailySpellingPlan(target, plan.studyDate, generation);
-              if (alive.current) { setGoalEdit(null); setReadAfterSave(true); void refresh(); }
-            });
-          }}>
-            <TextField label="每日拼写目标" type="number" min={0} step={1} required disabled={disabled}
-              value={goalEdit.text} onChange={event => setGoalEdit({ ...goalEdit, text: event.target.value })} />
-            <Button type="submit" disabled={disabled}>保存目标</Button>
-            <Button variant="plain" disabled={disabled} onClick={() => setGoalEdit(null)}>取消</Button>
-          </form> : <Button variant="secondary" disabled={disabled || !ready} onClick={() => setGoalEdit({
-            snapshot: data.candidates, text: String(data.candidates.plan.spellingTarget),
-          })}>编辑每日拼写目标</Button>}
-        </Card>}
+        </section>}
+        {goalEdit && <DailyPlanEditor initial="spellingTarget" onClose={() => setGoalEdit(false)}
+          onSaved={() => { setGoalEdit(false); setReadAfterSave(true); void refresh(); }} />}
 
         {data && data.sessions.length > 0 && <Card className={styles.stack}>
-          <h2 className={styles.heading}>拼写断点</h2>
+          <h2 className={styles.heading}>未完成的练习</h2>
           {data.sessions.map((session, i) => {
             const request = session.spelling?.request;
             return <div className={styles.session} key={session.id}>
               <span>{session.studyDate} · {promptLabels[request?.prompt ?? (session.spellingMode === 'dictation' ? 'dictation' : 'translation')]}
-                {request && ` · ${selectionLabels[request.selection]}`} · 进度 {session.position} / {session.queue.length}</span>
-              <Button variant="secondary" compact disabled={disabled || !ready} aria-label={`继续拼写 第 ${i + 1} 轮`} onClick={() => {
+                {request ? ` · ${selectionLabels[request.selection]}` : ' · 原轮次未记录范围'} · 进度 {session.position} / {session.queue.length}</span>
+              <Button variant={i ? "secondary" : "primary"} fullWidth disabled={disabled || !ready} aria-label={`继续拼写 第 ${i + 1} 轮`} onClick={() => {
                 const snapshot = data.candidates;
                 void run(async () => {
                   const view = await resumeSpellingSession(session.id, snapshot.generation);
@@ -223,8 +211,16 @@ export function SpellingPage() {
           })}
         </Card>}
 
-        {data?.bookName && <Card className={styles.stack}>
-          <h2 className={styles.heading}>开始拼写</h2>
+        {data?.bookName && <section className={styles.stack}>
+          <div className={styles.session}>
+            <h2 className={styles.heading}>新练习</h2>
+            <Button variant="plain" compact aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              {expanded ? '收起选项' : '调整选项'}
+            </Button>
+          </div>
+          {!expanded && <p>{promptLabels[prompt]} · {selectionLabels[selection]} · {validLimit
+            ? limit ? `最多 ${limit} 词` : '不限数量' : '请修正数量上限'}</p>}
+          <div hidden={!expanded}>
           <label className={styles.field}>出题方式
             <select disabled={disabled} value={prompt} onChange={event => setPrompt(event.target.value as SpellingPrompt)}>
               {spellingPrompts.map(value => <option key={value} value={value}>{promptLabels[value]}</option>)}
@@ -235,7 +231,9 @@ export function SpellingPage() {
               {spellingSelections.map(value => <option key={value} value={value}>{selectionLabels[value]}</option>)}
             </select>
           </label>
+          </div>
           <form className={styles.stack} noValidate onSubmit={start}>
+            <div hidden={!expanded}>
             <TextField label="练习数量上限" name="spellingLimit" type="number" min={1} step={1}
               max={Number.MAX_SAFE_INTEGER} placeholder="不限" defaultValue={limit ?? ''}
               error={validLimit ? undefined : '请输入正整数，或留空使用全部可用候选。'}
@@ -244,22 +242,27 @@ export function SpellingPage() {
                 setValidLimit(value !== null);
                 if (value !== null) setLimit(value);
               }} />
+            </div>
             {!ready && !readError && <p role="status">正在读取可练习单词…</p>}
             {ready && <div aria-live="polite">
-              <p>可练习 {mismatched ? 0 : data.candidates.wordIds.length} 词</p>
-              {!mismatched && data.candidates.unavailableWordIds.length > 0 &&
-                <p>{data.candidates.unavailableWordIds.length} 词缺少中文释义，可切换为英文听写。</p>}
-              {selection === 'daily' && plan?.remaining === 0 && <p>今日拼写额度已用完或目标为 0，可调整目标或选择其他范围。</p>}
-              {!mismatched && !data.candidates.wordIds.length && <p>所选范围当前没有可练习的单词。</p>}
+              {mismatched ? null : selection === 'daily' && plan?.remaining === 0
+                ? <p>{plan.spellingTarget ? '今日拼写额度已用完' : '未设每日目标'}，可调整计划或更换选词范围。</p>
+                : <>
+                  {data.candidates.wordIds.length > 0 && <p>可练习 {data.candidates.wordIds.length} 词</p>}
+                  {data.candidates.unavailableWordIds.length > 0 &&
+                    <p>{data.candidates.unavailableWordIds.length} 词缺少中文释义，可切换为英文听写。</p>}
+                  {!data.candidates.wordIds.length && !data.candidates.unavailableWordIds.length &&
+                    <p>{selection === 'manual' && !ids.length ? '请在选项中指定单词。' : '范围内暂无可练习的词，请调整选项或导入单词。'}</p>}
+                </>}
             </div>}
-            <Button type="submit" disabled={disabled || !ready || !validLimit || mismatched || !data.candidates.wordIds.length}>开始练习</Button>
+            <Button type="submit" variant={data.sessions.length ? "secondary" : "primary"} disabled={disabled || !ready || !validLimit || mismatched || !data.candidates.wordIds.length}>开始练习</Button>
           </form>
-          {selection === 'manual' && bookId && <>
+          {expanded && selection === 'manual' && bookId && <>
             {mismatched && <InlineMessage tone="warning">所选单词来自另一个词本。请切回原词本，或在当前词本重新选择。</InlineMessage>}
             <ManualWordPicker key={bookId} bookId={bookId} ids={ids} disabled={disabled}
               onChange={ids => setManual({ bookId, ids })} />
           </>}
-        </Card>}
+        </section>}
       </div>
       <WordbookPicker open={pickerOpen && !expired} title="切换当前单词本" selectedId={bookId} allowCreate={false}
         emptyHint="请先在单词本页面创建词本。" onClose={() => setPickerOpen(false)} onSelect={async book => {

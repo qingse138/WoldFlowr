@@ -119,7 +119,9 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await cleanShot(page, '390-home-dict-error.png');
 
   await page.getByRole('button', { name: '重试' }).click();
+  await page.goto('#/settings');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1 · 60 词条/)).toBeVisible();
+  await page.goto('#/');
   await cleanShot(page, '390-home-empty-light.png');
 
   // 2. Offline behavior when dictionary already exists locally
@@ -127,7 +129,9 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await installFixtureDictRoutes(page, fixture, { abortManifest: true });
   await page.reload();
 
+  await page.goto('#/settings');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
+  await page.goto('#/');
   await expect(page.getByText('词典更新检查失败，不影响查词')).toBeVisible();
 
   await page.getByRole('button', { name: /查单词/ }).click();
@@ -425,7 +429,9 @@ async function pasteWords(page: Page, words: string) {
 test('导入歧义和未匹配词删除始终作用于原始单词本', async ({ page }) => {
   await installFixtureDictRoutes(page, buildRealDictFixture());
   await page.goto('');
+  await page.goto('#/settings');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
+  await page.goto('#/');
 
   const originalBook = await createBook(page, '原始目标本');
   const otherBook = await createBook(page, '其他单词本');
@@ -501,7 +507,9 @@ async function countIndexedDbRecords(
 test('空白笔记保存无数据库引用，旧空白记录可从详情清理', async ({ page }) => {
   await installFixtureDictRoutes(page, buildRealDictFixture());
   await page.goto('');
+  await page.goto('#/settings');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
+  await page.goto('#/');
   await page.goto('#/word/word%3Av1%3Aabandon');
   const note = page.getByRole('region', { name: '我的笔记' });
   await note.getByRole('button', { name: '添加笔记' }).click();

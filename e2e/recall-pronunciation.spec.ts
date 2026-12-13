@@ -30,7 +30,7 @@ test('背诵 P3：题目推进、同词重现和离页均隔离迟到的发音�
   await page.goto(pages.url + '#/');
   await createBook(page);
   await page.goto(pages.url + '#/');
-  await page.getByRole('button', { name: '开始学习' }).click();
+  await page.getByRole('button', { name: '开始背词' }).click();
 
   const first = voice(page, 'abandon');
   const second = voice(page, 'ability', '美');
@@ -88,7 +88,7 @@ test('背诵 P3：题目推进、同词重现和离页均隔离迟到的发音�
 
   const beforeLeave = await readLearningData(page);
   await page.getByRole('button', { name: '返回首页' }).click();
-  await page.getByRole('button', { name: '继续学习' }).click();
+  await page.getByRole('button', { name: '继续背词' }).click();
   await page.getByRole('button', { name: '继续巩固' }).click();
   await first.click();
   await deliver(page, 5, 'synthesis-failed');

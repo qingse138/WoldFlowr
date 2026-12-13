@@ -66,7 +66,9 @@ async function assertMobileInvariants(page: Page, options: { isSecondary: boolea
 test('首页从原指定词断点继续，评分流水绑定实际展示的单词和会话', async ({ page }) => {
   await installFixtureDictRoutes(page, buildRealDictFixture());
   await page.goto('');
+  await page.goto('#/settings');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
+  await page.goto('#/');
 
   await page.getByRole('button', { name: '新建单词本' }).click();
   await page.getByLabel('单词本名称').fill('指定学习验证');
@@ -143,7 +145,9 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
 
   // 1. 启动、初始化词典、创建两个单词本并导入词表
   await page.goto('');
+  await page.goto('#/settings');
   await expect(page.getByText(/离线词典可用 · 版本 e2e-fixture-1/)).toBeVisible();
+  await page.goto('#/');
 
   await page.getByRole('button', { name: '新建单词本' }).click();
   await page.getByLabel('单词本名称').fill('考研核心');
@@ -178,20 +182,24 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
   const newPlanDialog = page.getByRole('dialog', { name: '修改今日新词目标' });
   await newPlanDialog.getByLabel('今日新词目标').fill('2');
   await newPlanDialog.getByRole('button', { name: '保存计划' }).click();
+  await page.getByRole('button', { name: '调整计划' }).click();
   await expect(page.getByText('0 / 2')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
 
   await page.getByRole('button', { name: '修改今日复习计划' }).click();
   const revPlanDialog = page.getByRole('dialog', { name: '修改今日复习目标' });
   await revPlanDialog.getByLabel('今日复习目标').fill('0');
   await revPlanDialog.getByRole('button', { name: '保存计划' }).click();
+  await page.getByRole('button', { name: '调整计划' }).click();
   await expect(page.getByText('0 / 0')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
 
   await page.evaluate(() => window.scrollTo(0, 0));
   await assertMobileInvariants(page, { isSecondary: false, width: 390 });
   await cleanShot('390-home-learning-light.png');
 
   // 3. 开始真实背诵：展开释义、查看真实 FSRS 间隔、Again 重现、刷新与退出断点恢复
-  await page.getByRole('button', { name: '开始学习' }).click();
+  await page.getByRole('button', { name: '开始背词' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'abandon' })).toBeVisible();
   await expect(page.getByRole('button', { name: '显示释义' })).toBeVisible();
 
@@ -210,10 +218,10 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
   await page.reload();
   await expect(page.getByRole('heading', { level: 1, name: 'ability' })).toBeVisible();
 
-  // 中途返回首页 -> 首页显示「继续学习」，未误标完成
+  // 中途返回首页 -> 首页显示「继续背词」，未误标完成
   await page.getByRole('button', { name: '返回首页' }).click();
-  await expect(page.getByRole('button', { name: '继续学习' })).toBeVisible();
-  await page.getByRole('button', { name: '继续学习' }).click();
+  await expect(page.getByRole('button', { name: '继续背词' })).toBeVisible();
+  await page.getByRole('button', { name: '继续背词' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'ability' })).toBeVisible();
 
   // ability 评 Easy（未来到期） -> 队列仅剩之前评 Again 的 abandon，等待巩固（或立即展示 abandon）
@@ -245,10 +253,14 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
   // 4. 零额度到期巩固：今日新词 2/2、复习 0/0，推进 15 分钟使 abandon 的 10 分钟学习步长到期
   await page.clock.fastForward(15 * 60 * 1000);
   await page.getByRole('button', { name: '返回首页' }).click();
+  await page.getByRole('button', { name: '调整计划' }).click();
   await expect(page.getByText('2 / 2')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
+  await page.getByRole('button', { name: '调整计划' }).click();
   await expect(page.getByText('0 / 0')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
   await expect(page.getByText(/到期巩固 1/)).toBeVisible();
-  await expect(page.getByRole('button', { name: '开始学习' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '开始背词' })).toBeEnabled();
 
   // 5. 单词详情学习历史 + FSRS 折叠参数
   await page.goto('#/word/word%3Av1%3Aability');

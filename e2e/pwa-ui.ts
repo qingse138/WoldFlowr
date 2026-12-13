@@ -32,7 +32,7 @@ export async function importTestWords(page: Page) {
 }
 
 export async function rateFirstWord(page: Page) {
-  await page.getByRole('button', { name: '开始学习' }).click();
+  await page.getByRole('button', { name: /^开始(学习|背词)$/ }).click();
   await expect(page.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '显示释义' }).click();
   await page.getByRole('button', { name: /^熟练/ }).click();
@@ -122,4 +122,10 @@ export function releaseStore(page: Page) {
     if (typeof release !== 'function') throw new Error('Missing IndexedDB test lock');
     await release();
   });
+}
+
+export async function expandSpellingOptions(page: Page) {
+  const toggle = page.getByRole('button', { name: /调整选项|收起选项/ });
+  await expect(toggle).toBeVisible();
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
 }

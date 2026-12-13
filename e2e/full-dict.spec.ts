@@ -16,7 +16,9 @@ test('真实全量 38,243 词 ECDICT 导入与模糊查词验证（Edge）', asy
   }
 
   // Wait up to 120s for full 38,243 dictionary import
+  await page.goto('#/settings');
   await expect(readyTitle).toBeVisible({ timeout: 120_000 });
+  await page.goto('#/');
 
   await page.getByRole('button', { name: /查单词/ }).click();
   await page.getByLabel('查词输入框').fill('dictinoary');

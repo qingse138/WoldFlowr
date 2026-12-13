@@ -1,3 +1,4 @@
+import { DictionaryStatusCard } from '../components/DictionaryStatusCard';
 import { useRef, useState } from 'react';
 import { AppUpdateCard } from '../components/AppUpdateCard';
 import { Button } from '../components/Button';
@@ -339,6 +340,7 @@ export function SettingsPage() {
 
       <section className={styles.section} aria-label="离线词典">
         <h2 className={styles.sectionTitle}>离线词典</h2>
+        {view.localReady && <DictionaryStatusCard />}
         <Card className={styles.cardBody}>
           <div className={styles.infoList}>
             <div className={styles.infoItem}>

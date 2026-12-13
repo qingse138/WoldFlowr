@@ -7,7 +7,7 @@ import { ProgressBar } from './ProgressBar';
 import { Spinner } from './Spinner';
 import styles from './DictionaryStatusCard.module.css';
 
-export function DictionaryStatusCard() {
+export function DictionaryStatusCard({ alertsOnly = false }: { alertsOnly?: boolean }) {
   const { progress, view, retry } = useDictionaryStatus();
 
   if (view.checking) {
@@ -105,6 +105,7 @@ export function DictionaryStatusCard() {
   }
 
   if (view.localReady && view.activeVersion) {
+    if (alertsOnly && !view.updatingNewVersion && !view.updateFailed && !view.cleanupError) return null;
     const versionText = `离线词典可用 · 版本 ${shortVersion(view.activeVersion)}${
       view.knownTotalEntries !== null ? ` · ${formatCount(view.knownTotalEntries)} 词条` : ''
     }`;
