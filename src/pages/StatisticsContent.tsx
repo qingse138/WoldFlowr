@@ -46,7 +46,7 @@ function Forecast({ forecast, readAt }: Pick<Snapshot, 'forecast' | 'readAt'>) {
   const [week, setWeek] = useState(true);
   const { dueNow, overdue, laterToday, days } = forecast;
   return <Card className={styles.stack}>
-    <h2>未来 30 天待复习</h2>
+    <h2 id="stats-forecast" tabIndex={-1}>未来 30 天待复习</h2>
     <p className={styles.muted}>以 {formatDateTime(readAt)} 的当前成员卡片计算。已到期包含逾期，逾期指到期学习日早于今天。今天稍后和未来 30 个学习日按当前排程预测，实际学习会改变结果。</p>
     <div className={styles.columns}>
       <div className={styles.stack}>
@@ -132,6 +132,16 @@ function DailyHistory({ history }: Pick<Snapshot, 'history'>) {
         <p className={styles.muted}>{start} 至 {end}</p>
         <Button variant="secondary" compact disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - visibleDays))}>较新日期</Button>
       </div>
+      <nav className={styles.shortcuts} aria-label="跳转到详细统计">
+        {[
+          ['range', '区间明细'], ['consolidation', '巩固记录'], ['summary', '累计历史'],
+          ['books', '词本进度'], ['forecast', '复习预测'],
+        ].map(([id, label]) => <button key={id} onClick={() => {
+          const target = document.getElementById('stats-' + id);
+          target?.focus({ preventScroll: true });
+          target?.scrollIntoView({ block: 'start' });
+        }}>{label}</button>)}
+      </nav>
       <p className={styles.muted}>按每天去重词数展示。复习包含提前复习。</p>
       <StatisticsTrend label="每日学习数量" columns={[{ label: '背诵新学' }, { label: '背诵复习' }, { label: '拼写' }]}
         rows={shown.map(({ studyDate, data }) => ({ studyDate,
@@ -144,7 +154,7 @@ function DailyHistory({ history }: Pick<Snapshot, 'history'>) {
         ], partial: [(data?.recallScoresWithoutDailyTime ?? 0) > 0, (data?.spellingScoresWithoutDailyTime ?? 0) > 0] }))} />
     </Card>
     <Card className={styles.stack}>
-      <h2>今日巩固统计</h2>
+      <h2 id="stats-consolidation" tabIndex={-1}>今日巩固统计</h2>
       <p className={styles.muted}>{start} 至 {end}。轮次按当天已有评分的轮次计数，跨日续练可出现在多个学习日。</p>
       <div className={styles.tableScroll} role="region" aria-label="今日巩固每日统计数据表" tabIndex={0}>
         <table className={styles.trend} aria-label="今日巩固每日统计">
@@ -191,7 +201,7 @@ export function StatisticsContent({ data }: { data: Snapshot }) {
     </section>
     <DailyHistory key={`${history.range}:${history.through}`} history={history} />
     <Card className={styles.stack}>
-      <h2>学习数据总览</h2>
+      <h2 id="stats-summary" tabIndex={-1}>学习数据总览</h2>
       <p className={styles.muted}>当前学习日 {studyDate}。当前成员按单词去重，累计历史保留已移出的单词和已删除词本的评分。</p>
       <Metrics values={[[ '当前成员', current.total ], [ '连续学习', `${streak.current} 天` ], [ '最长连续', `${streak.longest} 天` ]]}/>
       <p className={styles.muted}>每天至少一次背诵或拼写有效评分计为一个学习日。</p>
@@ -216,7 +226,7 @@ export function StatisticsContent({ data }: { data: Snapshot }) {
       </Card>
     </div>
     <Card className={styles.stack}>
-      <h2>所选范围</h2>
+      <h2 id="stats-range" tabIndex={-1}>所选范围</h2>
       <p className={styles.muted}>{history.from} 至 {history.through}</p>
       {recall.scoredCount === 0 && spelling.scoredCount === 0 && history.days.every(day => day.consolidation.scoredCount === 0) &&
         <p role="status">所选范围暂无学习记录</p>}
@@ -243,7 +253,7 @@ export function StatisticsContent({ data }: { data: Snapshot }) {
     </Card>
 
     <Card className={styles.stack}>
-      <h2>各词本学习进度</h2>
+      <h2 id="stats-books" tabIndex={-1}>各词本学习进度</h2>
       {wordbooks.length === 0 && <p className={styles.muted}>暂无单词本。</p>}
       {wordbooks.map(book => <BookProgress key={book.id} book={book} />)}
     </Card>

@@ -168,3 +168,7 @@
 .chart button[aria-pressed=true] { background: var(--primary-tint); color: var(--primary); }
 .chart button[aria-pressed=true] i { opacity: 1; }
 .day { font-size: 14px; line-height: 1.8; }
+
+.shortcuts { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; }
+.shortcuts button { min-height: 44px; font-size: 14px; color: var(--primary); }
+.stack h2 { scroll-margin-top: calc(var(--safe-top) + 20px); }

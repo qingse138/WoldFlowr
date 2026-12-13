@@ -253,6 +253,10 @@ export function HomePage() {
   const progress = homeData?.progress ?? null;
   const plan = homeData?.plan ?? null;
   const available = homeData?.available ?? null;
+  // The daily queue also labels same-day repeat cards as new. They need no new quota.
+  const fresh = available && plan && progress
+    ? Math.min(available.new, plan.remaining.new, progress.unlearned) : null;
+  const repeats = available && fresh !== null ? available.new - fresh : 0;
   const continuation = homeData?.continuation ?? null;
   const action = homeData?.action ?? 'none';
 
@@ -338,8 +342,8 @@ export function HomePage() {
           </div>
           <button className={styles.number} disabled={!homeReady} aria-label="修改今日新词计划"
             onClick={() => setEditing('newWordTarget')}>
-            <strong>{available ? formatCount(available.new) : '…'}</strong>
-            {plan?.remaining.new === 0 && available?.new ? <span>到期巩固 {available.new}</span> : '个新词可学'}
+            <strong>{fresh !== null ? formatCount(fresh) : '…'}</strong>个新词可学
+            {repeats > 0 && <span>到期巩固 {repeats}</span>}
           </button>
           <button className={styles.review} disabled={!homeReady} aria-label="修改今日复习计划"
             onClick={() => setEditing('reviewTarget')}>

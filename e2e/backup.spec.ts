@@ -397,7 +397,7 @@ test('先前 8ef536f 软件产物的用户数据升级后可完整备份', async
   await page.goto(pages.url + '#/');
   await createBook(page);
   await page.goto(pages.url + '#/');
-  await rateFirstWord(page);
+  await rateFirstWord(page, true);
   const studyUrl = page.url();
   await page.goto(pages.url + '#/settings?panel=all');
   const before = await readLearningData(page);
@@ -693,7 +693,7 @@ test('部署版 c68e674 双页升级等待，保留仍在学习的旧页及排�
   await page.goto(pages.url + '#/');
   await createBook(page);
   await page.goto(pages.url + '#/');
-  await rateFirstWord(page);
+  await rateFirstWord(page, true);
   const before = await readLearningData(page);
   expect(before).toMatchObject({ version: 10, generation: null });
   const [book] = before.stores.wordbooks as BackupTables['wordbooks'];
@@ -753,7 +753,7 @@ test('部署版 c68e674 双页升级等待，保留仍在学习的旧页及排�
   await page.getByRole('button', { name: /^等待升级期间的词本/ }).click({ timeout: 15_000 });
   await importTestWords(page);
   await page.goto(pages.url + '#/');
-  await page.getByRole('button', { name: '继续背词', exact: true }).click();
+  await page.getByRole('button', { name: '继续学习', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '显示释义' }).click();
   await page.getByRole('button', { name: /^熟练/ }).click();
@@ -856,7 +856,7 @@ test('正式 2G 构建的退出、迁移、旧文件恢复与旧页面隔离', a
   await page.goto(pages.url + '#/');
   await createBook(page);
   await page.goto(pages.url + '#/');
-  await rateFirstWord(page);
+  await rateFirstWord(page, true);
   const studyUrl = page.url();
   await page.goto(pages.url + '#/settings?panel=all');
   const v2File = await exportFile(page);
@@ -967,7 +967,7 @@ for (const source of [
     await page.goto(pages.url + '#/');
     await createBook(page);
     await page.goto(pages.url + '#/');
-    await rateFirstWord(page);
+    await rateFirstWord(page, true);
     await seedAdditionalBackupRows(page);
 
     const old = await context.newPage();

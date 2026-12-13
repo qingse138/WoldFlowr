@@ -29,3 +29,8 @@
     left: calc(var(--sidebar-w) + (100% - var(--sidebar-w)) / 2);
   }
 }
+
+body:has(main[data-focus-mode]) .container {
+  bottom: calc(var(--safe-bottom) + 100px);
+  left: 50%;
+}

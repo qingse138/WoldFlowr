@@ -17,7 +17,8 @@
 .bookSwitcher { font-size: 23px; font-weight: 700; min-width: 0; min-height: 44px; }
 .bookSwitcher span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .today > p { color: var(--text-2); font-size: 14px; line-height: 1.8; }
-.number { display: flex; align-items: baseline; gap: 14px; font-weight: 600; font-size: 18px; margin-top: 22px; }
+.number span { font-size: 14px; color: var(--text-2); }
+.number { display: flex; flex-wrap: wrap; align-items: baseline; gap: 14px; font-weight: 600; font-size: 18px; margin-top: 22px; }
 .number strong { font-size: clamp(52px, 16vw, 76px); line-height: 1.18; letter-spacing: -.045em; }
 .review { font-size: 16px; min-height: 44px; }
 .start { margin: 28px 0 6px; }

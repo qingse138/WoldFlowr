@@ -9,7 +9,7 @@
 
 .summary { display: flex; align-items: center; gap: 10px; min-height: 44px; margin-bottom: 6px; }
 .summary strong { overflow-wrap: anywhere; }
-.summary span { margin-left: auto; color: var(--text-2); font-size: 14px; }
+.summary > span { margin-left: auto; color: var(--text-2); font-size: 14px; }
 .embedded, .listPane { min-width: 0; }
 .embedded .page { padding: 0; max-width: none; }
 .detail {
@@ -325,3 +325,6 @@
   padding: var(--space-8) 0;
   color: var(--text-2);
 }
+.bookProgress { flex: 1; }
+.embedded .summary { margin: -12px 0 -6px; }
+.currentBook { max-width: 50%; }

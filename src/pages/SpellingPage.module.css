@@ -93,3 +93,26 @@ fieldset.stack {
 .missing { background: var(--warning-tint); color: var(--warning); }
 .extra { background: var(--danger-tint); color: var(--danger); }
 .extra .character { text-decoration: line-through; }
+
+.round { max-width: 620px; }
+.round .question {
+  background: transparent;
+  border: none;
+  padding: clamp(0px, 6dvh, 52px) 0 max(24px, var(--safe-bottom));
+  gap: 24px;
+}
+.question h2 { color: var(--text-2); font-size: 15px; }
+.question > div > p { font-size: 22px; line-height: 1.55; }
+.question input { min-height: 56px; font-size: 22px; scroll-margin-block: 90px 160px; }
+.question form { gap: 20px; }
+.question .actions button { flex: 1; }
+@media (max-height: 540px) {
+  .round .question { padding-top: 0; gap: 10px; }
+  .question form { gap: 8px; }
+}
+
+@media (pointer: coarse) {
+  .question:focus-within { padding-bottom: 46dvh; }
+}
+.sessionMeta { display: flex; justify-content: space-between; width: 100%; font-size: 14px; color: var(--text-2); }
+.field + .field { margin-top: 12px; }

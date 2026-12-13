@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { updateSettings } from '../../services/settings';
 import { db } from '../../db/instance';
 import { getDailyRecallPlan, updateDailyRecallPlan } from '../../services/daily-recall-plan';
 import type { HomeLearningData } from '../../services/home-learning';
@@ -225,6 +226,32 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect(screen.getByText(/今日目标已满，仍有已学词到期可继续巩固/)).toBeTruthy();
     const startBtn = screen.getByRole('button', { name: '开始背词' }) as HTMLButtonElement;
     expect(startBtn.disabled).toBe(false);
+  });
+
+  it('跨本到期预测只统计仍有成员关系的背诵词，同一单词在多个词本只算一次', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 8, 10, 0));
+    await seedDictionary([{ word: 'abandon' }, { word: 'book' }]);
+    const source = await createWordbook('学习词本');
+    await addWordbookWords(source.id, ['word:v1:abandon']);
+    const session = await startRecallSession(source.id);
+    if (session?.state !== 'ready') throw new Error('expected ready session');
+    await rateRecall({ sessionId: session.session.id, operationId: session.current.operationId, rating: 'Good' });
+    const shared = await createWordbook('同词');
+    await addWordbookWords(shared.id, ['word:v1:abandon']);
+    const current = await createWordbook('另一词本');
+    await addWordbookWords(current.id, ['word:v1:book']);
+    await setActiveWordbook(current.id);
+    renderApp('/');
+    expect(await screen.findByText('本词本 · 已到期 0 词 · 今天稍后预计到期 0 词')).toBeTruthy();
+    await updateSettings({ reviewAcrossWordbooks: true });
+    act(() => setVisibility('visible'));
+    expect(await screen.findByText('跨本复习 · 已到期 0 词 · 今天稍后预计到期 1 词')).toBeTruthy();
+    vi.setSystemTime(new Date(2026, 11, 8, 10, 15));
+    act(() => setVisibility('visible'));
+    expect(await screen.findByText('跨本复习 · 已到期 1 词 · 今天稍后预计到期 0 词')).toBeTruthy();
+    expect(screen.getByText('到期巩固 1')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '修改今日新词计划' }).querySelector('strong')?.textContent).toBe('1');
   });
 
   it('前台每 30 秒刷新到期任务，后台不轮询，回到前台立即切换学习日并保留草稿确认', async () => {

@@ -31,8 +31,8 @@ export async function importTestWords(page: Page) {
   await expect(page.getByText('其中 2 个匹配词典')).toBeVisible();
 }
 
-export async function rateFirstWord(page: Page) {
-  await page.getByRole('button', { name: /^开始(学习|背词)$/ }).click();
+export async function rateFirstWord(page: Page, legacy = false) {
+  await page.getByRole('button', { name: legacy ? '开始学习' : '开始背词', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '显示释义' }).click();
   await page.getByRole('button', { name: /^熟练/ }).click();

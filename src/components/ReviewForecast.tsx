@@ -26,9 +26,11 @@ export function ReviewForecast({ home }: { home: HomeLearningData }) {
         // Read only the sorted window after outstanding cards, stopping at tomorrow.
         for (let offset = due; active; offset += 500) {
           const page = await listLearningWords(book.id, { filter: 'learned', sort: 'dueAt', offset, limit: 500 });
-          const today = page.items.filter(row => !row.isDue && row.nextReviewAt !== null &&
+          const today = page.items.filter(row => row.nextReviewAt !== null &&
             studyDateAt(new Date(row.nextReviewAt), settings.dayBoundaryMinutes) === home.plan.studyDate);
-          later += today.length;
+          const newlyDue = today.filter(row => row.isDue).length;
+          due += newlyDue;
+          later += today.length - newlyDue;
           if (offset + page.items.length >= page.total || today.length < page.items.length || !page.items.length) break;
         }
       }

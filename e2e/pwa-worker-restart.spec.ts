@@ -195,7 +195,7 @@ for (const tamper of [false, true]) {
       await page.goto(pages.url + '#/');
       await createBook(page);
       await page.goto(pages.url + '#/');
-      await rateFirstWord(page);
+      await rateFirstWord(page, true);
       await page.goto(pages.url + '#/settings?panel=about');
     }
     const before = await readLearningData(page);

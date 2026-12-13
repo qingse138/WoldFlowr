@@ -1,3 +1,4 @@
+import { bookImportPath } from '../components/format';
 import { PageTools } from '../components/PageTools';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
@@ -110,6 +111,8 @@ export function SpellingPage() {
   const bookId = data?.candidates.wordbookId ?? null;
   const ids = manual?.bookId === bookId ? manual.ids : noWords;
   const mismatched = selection === 'manual' && manual !== null && manual.bookId !== bookId;
+  const previous = data?.sessions.find(session => session.spelling?.request)?.spelling?.request;
+  const [limitRevision, setLimitRevision] = useState(0);
   const plan = data?.candidates.plan;
   const disabled = busy || retry !== null || expired;
   const ready = data?.options === options && !loading && !readError;
@@ -198,8 +201,11 @@ export function SpellingPage() {
           {data.sessions.map((session, i) => {
             const request = session.spelling?.request;
             return <div className={styles.session} key={session.id}>
-              <span>{session.studyDate} · {promptLabels[request?.prompt ?? (session.spellingMode === 'dictation' ? 'dictation' : 'translation')]}
-                {request ? ` · ${selectionLabels[request.selection]}` : ' · 原轮次未记录范围'} · 进度 {session.position} / {session.queue.length}</span>
+              <div className={styles.sessionMeta}>
+                <time>{session.studyDate}</time><span>进度 {session.position} / {session.queue.length}</span>
+              </div>
+              <span>{promptLabels[request?.prompt ?? (session.spellingMode === 'dictation' ? 'dictation' : 'translation')]}
+                {request ? ` · ${selectionLabels[request.selection]}` : ' · 原轮次未记录范围'}</span>
               <Button variant={i ? "secondary" : "primary"} fullWidth disabled={disabled || !ready} aria-label={`继续拼写 第 ${i + 1} 轮`} onClick={() => {
                 const snapshot = data.candidates;
                 void run(async () => {
@@ -219,8 +225,16 @@ export function SpellingPage() {
             </Button>
           </div>
           {!expanded && <p>{promptLabels[prompt]} · {selectionLabels[selection]} · {validLimit
-            ? limit ? `最多 ${limit} 词` : '不限数量' : '请修正数量上限'}</p>}
+            ? limit ? `最多 ${limit} 词` : selection === 'daily' ? '按今日计划' : '不限数量' : '请修正数量上限'}</p>}
           <div hidden={!expanded}>
+          {previous && bookId && <Button variant="plain" compact disabled={disabled || !ready} onClick={() => {
+            setPrompt(previous.prompt);
+            setSelection(previous.selection);
+            setLimit(previous.limit ?? undefined);
+            setValidLimit(true);
+            setLimitRevision(value => value + 1);
+            if (previous.selection === 'manual') setManual({ bookId, ids: previous.wordIds });
+          }}>沿用最近未完成轮次的选项</Button>}
           <label className={styles.field}>出题方式
             <select disabled={disabled} value={prompt} onChange={event => setPrompt(event.target.value as SpellingPrompt)}>
               {spellingPrompts.map(value => <option key={value} value={value}>{promptLabels[value]}</option>)}
@@ -234,7 +248,7 @@ export function SpellingPage() {
           </div>
           <form className={styles.stack} noValidate onSubmit={start}>
             <div hidden={!expanded}>
-            <TextField label="练习数量上限" name="spellingLimit" type="number" min={1} step={1}
+            <TextField key={limitRevision} label="练习数量上限" name="spellingLimit" type="number" min={1} step={1}
               max={Number.MAX_SAFE_INTEGER} placeholder="不限" defaultValue={limit ?? ''}
               error={validLimit ? undefined : '请输入正整数，或留空使用全部可用候选。'}
               disabled={disabled} onInput={event => {
@@ -252,7 +266,9 @@ export function SpellingPage() {
                   {data.candidates.unavailableWordIds.length > 0 &&
                     <p>{data.candidates.unavailableWordIds.length} 词缺少中文释义，可切换为英文听写。</p>}
                   {!data.candidates.wordIds.length && !data.candidates.unavailableWordIds.length &&
-                    <p>{selection === 'manual' && !ids.length ? '请在选项中指定单词。' : '范围内暂无可练习的词，请调整选项或导入单词。'}</p>}
+                    <p>{selection === 'manual' && !ids.length ? '请在选项中指定单词。' : <>
+                      范围内暂无可练习的词，请调整选项{bookId && <>或<Link to={bookImportPath(bookId)}>导入单词</Link></>}。
+                    </>}</p>}
                 </>}
             </div>}
             <Button type="submit" variant={data.sessions.length ? "secondary" : "primary"} disabled={disabled || !ready || !validLimit || mismatched || !data.candidates.wordIds.length}>开始练习</Button>

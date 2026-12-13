@@ -51,7 +51,8 @@ function ConsolidationRound({ id }: { id: string }) {
   const [view, setView] = useState<ConsolidationView | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
   const [writeError, setWriteError] = useState<WriteError | null>(null);
-  const [busy, setBusy] = useState(false);
+  // The initial checkpoint read starts in an effect. Keep the exit control stable until it settles.
+  const [busy, setBusy] = useState(true);
   const locked = useRef(false);
   const refreshQueued = useRef(false);
   const savedAwaitingRead = useRef(false);
@@ -127,7 +128,7 @@ function ConsolidationRound({ id }: { id: string }) {
       <NavBar title="今日巩固" showBack={false} trailing={
         <Button variant="plain" compact disabled={busy} onClick={exit}>退出练习</Button>
       } />
-      <div className={styles.page}>
+      <div className={view?.state === 'ready' ? `${styles.page} ${styles.focusPage} ${styles.consolidation}` : styles.page}>
         {writeError?.kind === 'checkpoint' && <InlineMessage tone="error">{writeError.message}</InlineMessage>}
         {writeError?.kind === 'stale-operation' && (
           <InlineMessage tone="error">
@@ -181,7 +182,7 @@ function ConsolidationRound({ id }: { id: string }) {
         {(view?.state === 'completed' || view?.state === 'book-deleted') && (
           <ConsolidationSummary view={view} busy={busy} refresh={refresh} onStartNewRound={() => setWriteError(null)} />
         )}
-        <p className={styles.remainingRow}>{consolidationNotice}</p>
+        {view?.state !== 'ready' && <p className={styles.remainingRow}>{consolidationNotice}</p>}
       </div>
     </>
   );

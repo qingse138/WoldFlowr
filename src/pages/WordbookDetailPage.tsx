@@ -169,7 +169,7 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   function showDetail(id: WordId) {
     const params = new URLSearchParams(searchParams);
     params.set('word', id);
-    setSearchParams(params, { replace: !!detailId, state: { fromList: true } });
+    setSearchParams(params, { replace: !!detailId, state: { fromList: !detailId || state?.fromList } });
   }
   function closeDetail() {
     if (state?.fromList) { void navigate(-1); return; }
@@ -964,14 +964,25 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
           trailing={<IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />} />}
       <div className={styles.page}>
         {error && <InlineMessage tone="error">{error}</InlineMessage>}
-        {stats && <div>
+        <div>
           <div className={styles.summary}>
-            <strong>{embedded ? book.name : book.id === active?.id ? '当前学习词本' : '仅浏览'}</strong>
-            <span>已学习 {formatCount(stats.learned)} / {formatCount(stats.total)} 词</span>
-            {embedded && <IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />}
+            {embedded ? (
+              <>
+                {books.length > 1 && <strong className={styles.currentBook}>{book.name}</strong>}
+                {stats && <div className={styles.bookProgress}>
+                  <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />
+                </div>}
+                <IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />
+              </>
+            ) : (
+              <>
+                <strong>{isCurrentActive ? '当前学习词本' : '仅浏览'}</strong>
+                {stats && <span>已学习 {formatCount(stats.learned)} / {formatCount(stats.total)} 词</span>}
+              </>
+            )}
           </div>
-          <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />
-        </div>}
+          {!embedded && stats && <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />}
+        </div>
 
         {bookTotal > 0 && (
           <>
