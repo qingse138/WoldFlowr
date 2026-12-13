@@ -21,7 +21,7 @@ export interface WordbooksContextValue {
   active: Wordbook | null;
   loading: boolean;
   error: unknown;
-  refresh: () => Promise<void>;
+  refresh: () => Promise<boolean>;
   selectActive: (id: WordbookId) => Promise<Wordbook>;
 }
 
@@ -49,11 +49,13 @@ export function WordbooksProvider({ children }: { children: ReactNode }) {
         setError(null);
         setLoading(false);
       }
+      return true;
     } catch (err: unknown) {
       if (aliveRef.current && seq === seqRef.current) {
         setError(err);
         setLoading(false);
       }
+      return false;
     }
   }, []);
 

@@ -1,6 +1,6 @@
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -17,6 +17,7 @@ import { Spinner } from '../components/Spinner';
 import { TextArea, TextField } from '../components/TextField';
 import { useToast } from '../components/Toast';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { DataGenerationError, getDataGeneration, type DataGeneration } from '../services/data-generation';
 import {
   DictionaryError,
   getWordDetails,
@@ -26,7 +27,19 @@ import {
   type WordLookupResult,
 } from '../services/dictionary';
 import { addWordbookWords } from '../services/wordbooks';
+import type { WordId } from '../types';
 import styles from './CustomWordEditorPage.module.css';
+
+type SaveResult =
+  | { kind: 'saved'; wordId: WordId; message: string }
+  | { kind: 'reload'; message: string };
+
+async function checkResultGeneration(generation: DataGeneration) {
+  const current = await getDataGeneration().catch(() => {
+    throw new DataGenerationError('generation-unavailable');
+  });
+  if (current !== generation) throw new DataGenerationError('generation-changed');
+}
 
 export function CustomWordEditorPage() {
   const { wordId: rawWordId } = useParams();
@@ -55,12 +68,13 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
   const [conflict, setConflict] = useState<WordLookupResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [saveResult, setSaveResult] = useState<SaveResult | null>(null);
   const [editConflict, setEditConflict] = useState(false);
   const [reload, setReload] = useState(0);
   const savingRef = useRef(false);
   const aliveRef = useRef(true);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
@@ -111,6 +125,16 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
     };
   }, [isEditMode, validWordId, reload]);
 
+  function showSaveError(err: unknown) {
+    if (!aliveRef.current) return;
+    if (err instanceof DataGenerationError) {
+      setSaveResult({ kind: 'reload', message: err.message });
+      return;
+    }
+    setEditConflict(err instanceof DictionaryError && err.code === 'CUSTOM_WORD_CHANGED');
+    setError(describeError(err));
+  }
+
   const commitSave = trackAppWrite(async (spelling: string, ownsLock = false) => {
     if (!ownsLock) {
       if (saving || savingRef.current) return;
@@ -118,30 +142,57 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
     }
     setSaving(true);
     setError(null);
+    const target = !isEditMode && addToActive ? active : null;
     try {
       const saved = await saveCustomWord(
         { word: spelling, phonetic, partOfSpeech, translation, definition },
         isEditMode ? editTarget?.custom : undefined, generation,
       );
 
-      if (!isEditMode && addToActive && active) {
-        await addWordbookWords(active.id, [saved.id], generation);
-        await refresh();
+      let message = null;
+      if (target) {
+        try {
+          await addWordbookWords(target.id, [saved.id], generation);
+        } catch (err: unknown) {
+          if (err instanceof DataGenerationError) throw err;
+          message = `词条已保存。加入「${target.name}」失败。${describeError(err)}`;
+        }
+        if (!message && aliveRef.current && !(await refresh())) {
+          message = `词条已保存并加入「${target.name}」。词本列表刷新失败，请在重新打开页面后核对。`;
+        }
       }
 
       if (!aliveRef.current) return;
+      await checkResultGeneration(generation);
+      if (!aliveRef.current) return;
+      if (message) {
+        setSaveResult({ kind: 'saved', wordId: saved.id, message });
+        return;
+      }
       showToast(isEditMode ? '已保存修改' : '已创建自定义词条');
       void navigate(wordPath(saved.id), { replace: true });
     } catch (err: unknown) {
-      if (aliveRef.current) {
-        setEditConflict(err instanceof DictionaryError && err.code === 'CUSTOM_WORD_CHANGED');
-        setError(describeError(err));
-      }
+      showSaveError(err);
     } finally {
       savingRef.current = false;
       if (aliveRef.current) setSaving(false);
     }
   });
+
+  async function openSavedWord(wordId: WordId) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await checkResultGeneration(generation);
+      if (aliveRef.current) void navigate(wordPath(wordId), { replace: true });
+    } catch (err: unknown) {
+      showSaveError(err);
+    } finally {
+      savingRef.current = false;
+      if (aliveRef.current) setSaving(false);
+    }
+  }
 
   const handleSubmit = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
@@ -182,6 +233,24 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
 
     await commitSave(trimmed, true);
   });
+
+  if (saveResult) {
+    return (
+      <>
+        <NavBar title={isEditMode ? '编辑自定义词条' : '新建自定义词条'} fallbackPath="/search" />
+        <div className={styles.page}>
+          <InlineMessage tone={saveResult.kind === 'saved' ? 'warning' : 'error'}>{saveResult.message}</InlineMessage>
+          <div className={styles.conflictActions}>
+            {saveResult.kind === 'saved' ? (
+              <Button busy={saving} onClick={() => void openSavedWord(saveResult.wordId)}>查看已保存词条</Button>
+            ) : (
+              <Button onClick={() => window.location.reload()}>重新打开页面</Button>
+            )}
+          </div>
+        </div>
+      </>
+    );
+  }
 
   if (loading) {
     return (
