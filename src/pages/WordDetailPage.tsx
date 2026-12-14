@@ -1084,7 +1084,9 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
         </Card>
 
         <div className={styles.bottomActions}>
-          {active ? (
+          {onClose ? (
+            <Button variant="secondary" fullWidth onClick={() => setPickerOpen(true)}>加入其他单词本…</Button>
+          ) : active ? (
             <>
               <Button fullWidth busy={addingActive} onClick={() => void handleAddActive()}>
                 加入「{active.name}」

@@ -253,9 +253,11 @@ export function HomePage() {
   const progress = homeData?.progress ?? null;
   const plan = homeData?.plan ?? null;
   const available = homeData?.available ?? null;
-  // The daily queue also labels same-day repeat cards as new. They need no new quota.
-  const fresh = available && plan && progress
-    ? Math.min(available.new, plan.remaining.new, progress.unlearned) : null;
+  // Reset words can retain today's credit. Only split the new queue when all
+  // unlearned members must fit, or the queue cannot contain any repeats.
+  const ambiguous = available && plan && progress && progress.unlearned > plan.remaining.new &&
+    available.new > plan.remaining.new;
+  const fresh = available && progress ? (ambiguous ? available.new : Math.min(available.new, progress.unlearned)) : null;
   const repeats = available && fresh !== null ? available.new - fresh : 0;
   const continuation = homeData?.continuation ?? null;
   const action = homeData?.action ?? 'none';
@@ -274,7 +276,7 @@ export function HomePage() {
     ((plan.remaining.new === 0 && available.new > 0) ||
       (plan.remaining.review === 0 && available.review > 0))
   ) {
-    statusBanner = '今日目标已满，仍有已学词到期可继续巩固';
+    statusBanner = ambiguous ? '今日目标已满，仍有可学习的任务' : '今日目标已满，仍有已学词到期可继续巩固';
   }
 
   let ctaLabel = !homeData && !homeError ? '正在读取任务…' : '暂无任务';
@@ -342,7 +344,7 @@ export function HomePage() {
           </div>
           <button className={styles.number} disabled={!homeReady} aria-label="修改今日新词计划"
             onClick={() => setEditing('newWordTarget')}>
-            <strong>{fresh !== null ? formatCount(fresh) : '…'}</strong>个新词可学
+            <strong>{fresh !== null ? formatCount(fresh) : '…'}</strong>{ambiguous ? '个新词任务可学' : '个新词可学'}
             {repeats > 0 && <span>到期巩固 {repeats}</span>}
           </button>
           <button className={styles.review} disabled={!homeReady} aria-label="修改今日复习计划"

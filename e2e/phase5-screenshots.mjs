@@ -65,6 +65,9 @@ try {
   expect(await rate.boundingBox()).toEqual(beforeScroll);
   await click('词表');
   const list = page.getByRole('complementary', { name: '本轮词表' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await visible(page.getByRole('dialog', { name: '本轮词表' }));
+  await page.setViewportSize({ width: 1440, height: 900 });
   await expect(list).toContainText('purpose');
   await expect(list).not.toContainText('perspective');
   await capture('round-list');

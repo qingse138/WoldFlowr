@@ -2,7 +2,7 @@ import { PageTools } from '../components/PageTools';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router';
+import { useNavigate, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
 import { bookPath, describeError, formatCount } from '../components/format';
@@ -28,6 +28,9 @@ export function WordbooksPage() {
   const generation = useDataGeneration();
   const navigate = useNavigate();
   const { books, active, loading, error, refresh } = useWordbooks();
+  const [params] = useSearchParams();
+  const sourceId = params.get('book');
+  const browsingId = sourceId || active?.id;
   const { showToast } = useToast();
 
   const [statsMap, setStatsMap] = useState<Record<WordbookId, WordbookStats>>({});
@@ -156,7 +159,10 @@ export function WordbooksPage() {
         </div>
       )}
 
-      {active && !opening && <WordbookDetail key={active.id} bookId={active.id} embedded />}
+      {params.has('word') && !sourceId && (
+        <InlineMessage tone="warning">此链接缺少来源词本，请从词表重新选择单词。</InlineMessage>
+      )}
+      {browsingId && !opening && <WordbookDetail key={browsingId} bookId={browsingId} embedded />}
 
       <Sheet
         open={createOpen}

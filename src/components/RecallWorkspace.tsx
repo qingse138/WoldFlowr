@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
+import { ResponsivePanel } from './ResponsivePanel';
 import { Button } from './Button';
 import { getWordSpelling } from '../lib/word-identity';
 import type { WordId } from '../types';
@@ -13,21 +14,10 @@ export function RecallWorkspace({ answered, current, children, onExit, total }: 
 }) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLElement>(null);
   const prior = [...new Set(answered)].reverse();
   function close() {
     setOpen(false);
-    trigger.current?.focus();
   }
-  useEffect(() => {
-    if (!open) return;
-    panel.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
   return <div className={styles.workspace}>
     <div className={styles.lesson}>
       <header className={styles.lessonHeader}>
@@ -39,15 +29,15 @@ export function RecallWorkspace({ answered, current, children, onExit, total }: 
       {children}
     </div>
     {open && <>
-      <div className={styles.scrim} onClick={close} />
-      <aside className={styles.roundList} aria-label="本轮词表" tabIndex={-1} ref={panel}>
+      <div data-panel-scrim="" className={styles.scrim} onClick={close} />
+      <ResponsivePanel className={styles.roundList} label="本轮词表" trigger={trigger} onClose={close}>
         <div className={styles.progressTop}><h2>本轮词表</h2>
           <Button variant="plain" compact onClick={close}>关闭</Button>
         </div>
         <h3>当前</h3><strong>{getWordSpelling(current)}</strong>
         <h3>已答过的词 · {prior.length}</h3>
         <ul>{prior.map(id => <li key={id}>{getWordSpelling(id)}</li>)}</ul>
-      </aside>
+      </ResponsivePanel>
     </>}
   </div>;
 }

@@ -239,7 +239,10 @@ export function SettingsPage() {
   const show = (id: string) => panel === id || panel === 'all';
   const select = (id: string) => {
     if (id === 'plan') { setEditing(true); return; }
-    setParams({ panel: id }, { replace: !!panel });
+    setParams({ panel: id }, {
+      replace: !!panel,
+      state: { fromSettingsIndex: !panel || location.state?.fromSettingsIndex === true },
+    });
     window.scrollTo(0, 0);
   };
   const diagnostics = useRef<HTMLDivElement>(null);
@@ -251,7 +254,7 @@ export function SettingsPage() {
   }
   return <>
     <NavBar title="设置" onBack={panel ? () => {
-      if (location.key !== 'default') void navigate(-1);
+      if (location.state?.fromSettingsIndex === true) void navigate(-1);
       else setParams({}, { replace: true });
     } : undefined} />
     <div className={styles.page}>

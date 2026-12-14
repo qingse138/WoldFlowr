@@ -3,13 +3,27 @@ import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { now } from '../lib/clock';
 import { createFsrsAdapter } from '../lib/fsrs';
-import { hasLearnedRecall, isRecallDue, recallDayProgress, recallSource, recallStatus } from '../lib/recall-policy';
-import type { RecallTask, Wordbook, WordbookId } from '../types';
+import { dailyRecallScope, hasLearnedRecall, isRecallDue, recallDayProgress, recallSource, recallStatus } from '../lib/recall-policy';
+import { studyDateAt } from '../lib/study-day';
+import type { LearningScope, RecallCard, RecallTask, StudyDate, Wordbook, WordbookId, WordId } from '../types';
+import { readDataGeneration, type DataGeneration } from './data-generation';
+import { scanStatisticsRows } from './statistics-batches';
 import { readRecallDay, type DailyRecallPlan } from './daily-recall-plan';
 import { findActiveDailyRecall, inspectRecallCheckpoint, recallSessionTables } from './recall-checkpoint';
 import { RecallError, selectRecallQueue } from './recall-queue';
 import { readAppSettings } from './settings';
-import { readWordbookRecallCards } from './wordbook-data';
+import { orderedWordbookMembers, readWordbookRecallCards } from './wordbook-data';
+
+interface HomeReviewForecast {
+  generation: DataGeneration;
+  wordbookId: WordbookId | null;
+  scope: LearningScope;
+  readAt: number;
+  studyDate: StudyDate;
+  dayBoundaryMinutes: number;
+  dueNow: number;
+  laterToday: number;
+}
 
 export interface HomeLearningData {
   wordbook: Wordbook | null;
@@ -35,6 +49,44 @@ export interface ResumableRecallSession {
 }
 
 export function createHomeLearningService(database: WordFlowDatabase, clock = now) {
+  async function getHomeReviewForecast(): Promise<HomeReviewForecast> {
+    const tables = [database.runtimeState, database.settings, database.wordbooks,
+      database.wordbookMembers, database.recallCards];
+    return database.transaction('r', tables, async () => {
+      const [generation, settings] = await Promise.all([readDataGeneration(database), readAppSettings(database)]);
+      // Sample once after the read transaction has acquired its snapshot.
+      const at = clock();
+      const { dayBoundaryMinutes, activeWordbookId } = settings;
+      const scope = dailyRecallScope(settings);
+      const books = new Set(await database.wordbooks.toCollection().primaryKeys());
+      const wordbookId = activeWordbookId && books.has(activeWordbookId) ? activeWordbookId : null;
+      const result = { generation, wordbookId, scope, readAt: +at, studyDate: studyDateAt(at, dayBoundaryMinutes),
+        dayBoundaryMinutes, dueNow: 0, laterToday: 0 };
+      if (!wordbookId) return result;
+
+      const members = new Set<WordId>();
+      if (scope === 'wordbook') {
+        const keys = await orderedWordbookMembers(database, wordbookId).primaryKeys();
+        for (const [, id] of keys) members.add(id);
+      } else {
+        await scanStatisticsRows(database.wordbookMembers, row => [row.wordbookId, row.wordId], row => {
+          if (books.has(row.wordbookId)) members.add(row.wordId);
+        });
+      }
+      if (!members.size) return result;
+      function count(card: RecallCard | undefined) {
+        if (!hasLearnedRecall(card) || !members.has(card.wordId)) return;
+        if (isRecallDue(card, result.readAt)) result.dueNow++;
+        else if (studyDateAt(new Date(card.fsrs.dueAt), dayBoundaryMinutes) === result.studyDate) result.laterToday++;
+      }
+      // Avoid scanning a large library for a small book. For dense sets, batch
+      // by unique primary key, never by the non-unique due timestamp.
+      if (members.size <= 64) (await database.recallCards.bulkGet([...members])).forEach(count);
+      else await scanStatisticsRows(database.recallCards, row => row.wordId, count);
+      return result;
+    });
+  }
+
   async function getHomeLearningData(): Promise<HomeLearningData> {
     const initial = await readAppSettings(database);
     const adapter = await createFsrsAdapter(initial.desiredRetention);
@@ -132,7 +184,7 @@ export function createHomeLearningService(database: WordFlowDatabase, clock = no
     });
   }
 
-  return { getHomeLearningData, listResumableRecallSessions };
+  return { getHomeLearningData, getHomeReviewForecast, listResumableRecallSessions };
 }
 
-export const { getHomeLearningData, listResumableRecallSessions } = createHomeLearningService(db);
+export const { getHomeLearningData, getHomeReviewForecast, listResumableRecallSessions } = createHomeLearningService(db);

@@ -3,6 +3,9 @@ import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
+import { ResponsivePanel } from '../components/ResponsivePanel';
+import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { getDataGeneration } from '../services/data-generation';
 import { WordDetail } from './WordDetailPage';
 import { ProgressBar } from '../components/ProgressBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -154,6 +157,38 @@ function recallStatusTag(status: LearningWordListItem['recallStatus']) {
   }
 }
 
+function MemberDetail({ bookId, wordId, onClose }: { bookId: string; wordId: WordId; onClose: () => void }) {
+  const generation = useDataGeneration();
+  const { refresh } = useWordbooks();
+  const [status, setStatus] = useState<'loading' | 'valid' | 'invalid' | 'error'>('loading');
+  const revision = useRef(0);
+  useEffect(() => () => { revision.current++; }, []);
+  const verify = useCallback(async () => {
+    const id = ++revision.current;
+    void refresh();
+    try {
+      // This existing read-only preview checks the exact (book, word) key, even
+      // for unlearned words. Only consume missing, never retain a reset intent.
+      const { missing } = await previewRecallReset(bookId, [wordId]);
+      const matches = !missing.length && await getDataGeneration() === generation;
+      if (revision.current === id) setStatus(matches ? 'valid' : 'invalid');
+    } catch (error) {
+      if (revision.current === id) setStatus(error instanceof WordbookError && error.code === 'wordbook-not-found'
+        ? 'invalid' : 'error');
+    }
+  }, [bookId, wordId, generation, refresh]);
+  useStudyRefresh(verify);
+  if (status === 'valid') return <WordDetail validWordId={wordId} onClose={onClose} />;
+  return <>
+    <NavBar title="词条详情" onBack={onClose} />
+    <div className={styles.page}>
+      {status === 'loading' ? <p role="status">正在核对词本成员…</p> :
+        status === 'invalid' ? <p role="alert">来源词本或成员已失效，请返回词表重新选择。</p> :
+          <><p role="alert">无法核对词本成员。</p><Button onClick={() => void verify()}>重新读取</Button></>}
+    </div>
+  </>;
+}
+
 export function WordbookDetailPage() {
   const { bookId } = useParams();
   return <WordbookDetail key={bookId} bookId={bookId} />;
@@ -164,10 +199,14 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { state } = useLocation();
-  const selectedWord = searchParams.get('word') ?? undefined;
+  const detailTrigger = useRef<HTMLButtonElement>(null);
+  const source = searchParams.get('book');
+  const selectedWord = (embedded ? source === bookId : !source || source === bookId)
+    ? searchParams.get('word') ?? undefined : undefined;
   const detailId = isWordId(selectedWord) ? selectedWord : null;
   function showDetail(id: WordId) {
     const params = new URLSearchParams(searchParams);
+    if (embedded && bookId) params.set('book', bookId);
     params.set('word', id);
     setSearchParams(params, { replace: !!detailId, state: { fromList: !detailId || state?.fromList } });
   }
@@ -968,7 +1007,9 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
           <div className={styles.summary}>
             {embedded ? (
               <>
-                {books.length > 1 && <strong className={styles.currentBook}>{book.name}</strong>}
+                {(books.length > 1 || !isCurrentActive) && <strong className={styles.currentBook}>
+                  {isCurrentActive ? book.name : '仅浏览 · ' + book.name}
+                </strong>}
                 {stats && <div className={styles.bookProgress}>
                   <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />
                 </div>}
@@ -1155,10 +1196,11 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
                   aria-checked={selectMode ? checked : undefined}
                   disabled={selectMode && (!listReady || batchBusy || resetBusy)}
                   className={styles.memberRow}
-                  onClick={() => {
+                  onClick={event => {
                     if (selectMode) {
                       toggleItem(id);
                     } else {
+                      detailTrigger.current = event.currentTarget;
                       showDetail(id);
                     }
                   }}
@@ -1271,9 +1313,10 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
       </div>
 
         </div>
-        {detailId && <aside className={styles.detail} aria-label="词条详情" key={detailId}>
-          <WordDetail validWordId={detailId} onClose={closeDetail} />
-        </aside>}
+        {detailId && <ResponsivePanel className={styles.detail} label="词条详情" key={detailId}
+          trigger={detailTrigger} onClose={closeDetail}>
+          <MemberDetail bookId={book.id} wordId={detailId} onClose={closeDetail} />
+        </ResponsivePanel>}
       </div>
 
       <Sheet open={menuOpen} title={book.name} onClose={() => setMenuOpen(false)}>
