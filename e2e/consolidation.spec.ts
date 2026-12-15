@@ -11,7 +11,7 @@ function rate(page: Page, input: ScoreConsolidation, generation: number) {
 
 test('真实 IndexedDB 离线巩固、跨页评分与关闭后续练', async ({ page, pages, context, consolidationHarness }) => {
   pages.dictionary = buildRealDictFixture();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.goto(pages.url + '#/');
   await createBook(page);
@@ -20,7 +20,7 @@ test('真实 IndexedDB 离线巩固、跨页评分与关闭后续练', async ({ 
   await page.getByRole('button', { name: '显示释义' }).click();
   await page.getByRole('button', { name: /^熟练/ }).click();
   await expect.poll(async () => (await readLearningData(page)).stores.recallReviews.length).toBe(2);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await page.addScriptTag({ content: consolidationHarness });
   await context.setOffline(true);
 
@@ -34,7 +34,7 @@ test('真实 IndexedDB 离线巩固、跨页评分与关闭后续练', async ({ 
     return { input: { wordbookId, studyDate }, generation, requestId: crypto.randomUUID() };
   });
   const peer = await context.newPage();
-  await peer.goto(pages.url + '#/settings');
+  await peer.goto(pages.url + '#/settings?panel=about');
   await expect(software(peer).getByText(/构建 pwa-old/)).toBeVisible();
   await peer.addScriptTag({ content: consolidationHarness });
   const [opened, replay] = await Promise.all([page, peer].map(tab => tab.evaluate(({ input, generation, requestId }) =>
@@ -55,7 +55,7 @@ test('真实 IndexedDB 离线巩固、跨页评分与关闭后续练', async ({ 
   await page.close();
 
   const offline = await context.newPage();
-  await offline.goto(pages.url + '#/settings');
+  await offline.goto(pages.url + '#/settings?panel=about');
   await expect(software(offline).getByText(/构建 pwa-old/)).toBeVisible();
   expect(await offline.evaluate(() => navigator.onLine)).toBe(false);
   await offline.addScriptTag({ content: consolidationHarness });

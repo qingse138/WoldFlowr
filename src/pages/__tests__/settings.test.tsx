@@ -63,7 +63,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
       error = onError;
       return () => {};
     };
-    renderApp('/settings');
+    renderApp('/settings?panel=backup');
     const panel = within(await screen.findByRole('region', { name: '数据备份与恢复' }));
     expect(panel.getByText('正在读取上次备份时间…')).toBeTruthy();
     expect(panel.queryByText('尚无已确认保存的备份。')).toBeNull();
@@ -80,7 +80,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     const user = userEvent.setup();
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
 
-    renderApp('/settings');
+    renderApp('/settings?panel=all');
 
     // Switch theme to dark
     const darkRadio = await screen.findByRole('radio', { name: '深色' });
@@ -119,7 +119,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     const user = userEvent.setup();
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
 
-    renderApp('/settings');
+    renderApp('/settings?panel=rules');
 
     const retentionSelect = (await screen.findByLabelText('FSRS 期望记忆保持率')) as HTMLSelectElement;
     await vi.waitFor(() => expect(retentionSelect.disabled).toBe(false));
@@ -153,7 +153,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
 
   it('显示词典版本、ECDICT 授权信息，并支持点击检查更新', async () => {
     const user = userEvent.setup();
-    renderApp('/settings');
+    renderApp('/settings?panel=dictionary');
 
     expect(await screen.findByText('ecdict-05ed8d6e5d377d5e')).toBeTruthy();
     expect(screen.getByText('38,243 条')).toBeTruthy();
@@ -168,7 +168,7 @@ describe('设置页：主题、发音持久化、无 localStorage 写入与词�
     const origSynth = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
     delete (window as { speechSynthesis?: unknown }).speechSynthesis;
     try {
-      renderApp('/settings');
+      renderApp('/settings?panel=sound');
       expect(await screen.findByText('当前浏览器不支持语音朗读')).toBeTruthy();
       const previewBtn = screen.getByRole('button', { name: '试听' }) as HTMLButtonElement;
       expect(previewBtn.disabled).toBe(true);

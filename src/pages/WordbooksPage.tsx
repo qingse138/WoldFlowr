@@ -1,14 +1,15 @@
+import { PageTools } from '../components/PageTools';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router';
+import { useNavigate, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
 import { bookPath, describeError, formatCount } from '../components/format';
 import { IconButton } from '../components/IconButton';
 import { InlineMessage } from '../components/InlineMessage';
 import { LargeTitle } from '../components/LargeTitle';
-import { ListGroup, ListRow } from '../components/ListGroup';
+import { ListRow } from '../components/ListGroup';
 import { Sheet } from '../components/Sheet';
 import { Tag } from '../components/Tag';
 import { TextField } from '../components/TextField';
@@ -20,15 +21,20 @@ import {
   type WordbookStats,
 } from '../services/wordbooks';
 import type { WordbookId } from '../types';
+import { WordbookDetail } from './WordbookDetailPage';
 import styles from './WordbooksPage.module.css';
 
 export function WordbooksPage() {
   const generation = useDataGeneration();
   const navigate = useNavigate();
   const { books, active, loading, error, refresh } = useWordbooks();
+  const [params] = useSearchParams();
+  const sourceId = params.get('book');
+  const browsingId = sourceId || active?.id;
   const { showToast } = useToast();
 
   const [statsMap, setStatsMap] = useState<Record<WordbookId, WordbookStats>>({});
+  const [opening, setOpening] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
@@ -97,13 +103,14 @@ export function WordbooksPage() {
     <div className={styles.page}>
       <LargeTitle
         title="单词本"
-        trailing={
+        trailing={<>
+          <PageTools />
           <IconButton
             icon="plus"
             aria-label="新建单词本"
             onClick={() => setCreateOpen(true)}
           />
-        }
+        </>}
       />
 
       {Boolean(error) && (
@@ -122,7 +129,7 @@ export function WordbooksPage() {
       )}
 
       {books.length > 0 && (
-        <ListGroup>
+        <div className={styles.books} role="group" aria-label="浏览单词本">
           {books.map((book) => {
             const stat = statsMap[book.id];
             const isCurrent = active?.id === book.id;
@@ -130,7 +137,11 @@ export function WordbooksPage() {
               <ListRow
                 key={book.id}
                 chevron
-                onClick={() => void navigate(bookPath(book.id))}
+                onClick={() => {
+                  // Remove actions belonging to the previous book before the route transition.
+                  setOpening(true);
+                  void navigate(bookPath(book.id));
+                }}
                 title={
                   <span className={styles.bookTitleRow}>
                     <span>{book.name}</span>
@@ -145,8 +156,13 @@ export function WordbooksPage() {
               />
             );
           })}
-        </ListGroup>
+        </div>
       )}
+
+      {params.has('word') && !sourceId && (
+        <InlineMessage tone="warning">此链接缺少来源词本，请从词表重新选择单词。</InlineMessage>
+      )}
+      {browsingId && !opening && <WordbookDetail key={browsingId} bookId={browsingId} embedded />}
 
       <Sheet
         open={createOpen}

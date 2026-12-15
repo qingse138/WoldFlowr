@@ -1,6 +1,6 @@
 import { NavLink, useLocation } from 'react-router';
 import { Icon, type IconName } from './Icon';
-import { spellingFromHome, spellingPath, type SpellingSetupLocation } from './spelling-ui';
+import { spellingFromHome, spellingPath } from './spelling-ui';
 import styles from './TabBar.module.css';
 
 interface TabItem {
@@ -11,19 +11,15 @@ interface TabItem {
 }
 
 const TABS: readonly TabItem[] = [
-  { to: '/', label: '首页', icon: 'home', end: true },
-  { to: '/books', label: '单词本', icon: 'book' },
+  { to: '/', label: '学习', icon: 'home', end: true },
   { to: spellingPath, label: '拼写', icon: 'edit' },
+  { to: '/books', label: '单词本', icon: 'book' },
   { to: '/statistics', label: '统计', icon: 'clock' },
-  { to: '/settings', label: '设置', icon: 'gear' },
 ];
 
 export function TabBar({ visibleOnMobile }: { visibleOnMobile: boolean }) {
-  const { pathname, state } = useLocation();
-  const inSpellingRound = pathname.startsWith(`${spellingPath}/`);
-  const spellingState: SpellingSetupLocation | undefined = inSpellingRound
-    ? { entry: (state as SpellingSetupLocation | null)?.entry }
-    : pathname === '/' ? spellingFromHome : undefined;
+  const { pathname } = useLocation();
+  const spellingState = pathname === '/' ? spellingFromHome : undefined;
   return (
     <nav
       aria-label="主导航"
@@ -41,7 +37,6 @@ export function TabBar({ visibleOnMobile }: { visibleOnMobile: boolean }) {
             key={tab.to}
             to={tab.to}
             state={tab.to === spellingPath ? spellingState : undefined}
-            replace={tab.to === spellingPath && inSpellingRound}
             onClick={event => { if (tab.to === spellingPath && pathname === spellingPath) event.preventDefault(); }}
             end={tab.end}
             className={({ isActive }) =>

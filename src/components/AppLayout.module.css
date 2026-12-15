@@ -39,3 +39,6 @@
     padding-bottom: 40px;
   }
 }
+
+.focus { min-height: 100dvh; }
+.focus .notice { padding-block: 6px; }

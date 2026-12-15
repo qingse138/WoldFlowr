@@ -25,12 +25,12 @@ async function deliver(page: Page, index: number, error?: SpeechSynthesisErrorCo
 test('背诵 P3：题目推进、同词重现和离页均隔离迟到的发音回调', async ({ page, context, pages }) => {
   pages.dictionary = buildRealDictFixture();
   await installSpeechEngine(context);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.goto(pages.url + '#/');
   await createBook(page);
   await page.goto(pages.url + '#/');
-  await page.getByRole('button', { name: '开始学习' }).click();
+  await page.getByRole('button', { name: '开始背词' }).click();
 
   const first = voice(page, 'abandon');
   const second = voice(page, 'ability', '美');
@@ -59,7 +59,7 @@ test('背诵 P3：题目推进、同词重现和离页均隔离迟到的发音�
 
   // Changing retention invalidates this operation while the displayed word stays abandon.
   const settings = await context.newPage();
-  await settings.goto(pages.url + '#/settings');
+  await settings.goto(pages.url + '#/settings?panel=all');
   await settings.getByLabel('FSRS 期望记忆保持率').selectOption('0.88');
   await expect(settings.getByText('期望记忆保持率已设为 88%')).toBeVisible();
   await settings.close();
@@ -88,7 +88,7 @@ test('背诵 P3：题目推进、同词重现和离页均隔离迟到的发音�
 
   const beforeLeave = await readLearningData(page);
   await page.getByRole('button', { name: '返回首页' }).click();
-  await page.getByRole('button', { name: '继续学习' }).click();
+  await page.getByRole('button', { name: '继续背词' }).click();
   await page.getByRole('button', { name: '继续巩固' }).click();
   await first.click();
   await deliver(page, 5, 'synthesis-failed');

@@ -1,19 +1,23 @@
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
-import { Card } from '../components/Card';
+import { ResponsivePanel } from '../components/ResponsivePanel';
+import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { getDataGeneration } from '../services/data-generation';
+import { WordDetail } from './WordDetailPage';
+import { ProgressBar } from '../components/ProgressBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
 import {
   bookImportPath,
   describeError,
   formatCount,
+  isWordId,
   formatShortDate,
   spellingStatusLabel,
   studyPath,
-  wordPath,
 } from '../components/format';
 import { Icon } from '../components/Icon';
 import { IconButton } from '../components/IconButton';
@@ -116,8 +120,8 @@ async function readListPrefix(query: WordListQuery, count: number, isCurrent: ()
 
 const FILTER_OPTIONS: ReadonlyArray<{ value: LearningWordFilter; label: string }> = [
   { value: 'all', label: '全部' },
-  { value: 'unlearned', label: '未学习' },
   { value: 'learned', label: '已学习' },
+  { value: 'unlearned', label: '未学习' },
   { value: 'due', label: '待复习' },
   { value: 'mastered', label: '已熟练' },
   { value: 'unpracticed', label: '未拼写' },
@@ -153,15 +157,65 @@ function recallStatusTag(status: LearningWordListItem['recallStatus']) {
   }
 }
 
+function MemberDetail({ bookId, wordId, onClose }: { bookId: string; wordId: WordId; onClose: () => void }) {
+  const generation = useDataGeneration();
+  const { refresh } = useWordbooks();
+  const [status, setStatus] = useState<'loading' | 'valid' | 'invalid' | 'error'>('loading');
+  const revision = useRef(0);
+  useEffect(() => () => { revision.current++; }, []);
+  const verify = useCallback(async () => {
+    const id = ++revision.current;
+    void refresh();
+    try {
+      // This existing read-only preview checks the exact (book, word) key, even
+      // for unlearned words. Only consume missing, never retain a reset intent.
+      const { missing } = await previewRecallReset(bookId, [wordId]);
+      const matches = !missing.length && await getDataGeneration() === generation;
+      if (revision.current === id) setStatus(matches ? 'valid' : 'invalid');
+    } catch (error) {
+      if (revision.current === id) setStatus(error instanceof WordbookError && error.code === 'wordbook-not-found'
+        ? 'invalid' : 'error');
+    }
+  }, [bookId, wordId, generation, refresh]);
+  useStudyRefresh(verify);
+  if (status === 'valid') return <WordDetail validWordId={wordId} onClose={onClose} />;
+  return <>
+    <NavBar title="词条详情" onBack={onClose} />
+    <div className={styles.page}>
+      {status === 'loading' ? <p role="status">正在核对词本成员…</p> :
+        status === 'invalid' ? <p role="alert">来源词本或成员已失效，请返回词表重新选择。</p> :
+          <><p role="alert">无法核对词本成员。</p><Button onClick={() => void verify()}>重新读取</Button></>}
+    </div>
+  </>;
+}
+
 export function WordbookDetailPage() {
   const { bookId } = useParams();
   return <WordbookDetail key={bookId} bookId={bookId} />;
 }
 
-function WordbookDetail({ bookId }: { bookId: string | undefined }) {
+export function WordbookDetail({ bookId, embedded = false }: { bookId: string | undefined; embedded?: boolean }) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { state } = useLocation();
+  const detailTrigger = useRef<HTMLButtonElement>(null);
+  const source = searchParams.get('book');
+  const selectedWord = (embedded ? source === bookId : !source || source === bookId)
+    ? searchParams.get('word') ?? undefined : undefined;
+  const detailId = isWordId(selectedWord) ? selectedWord : null;
+  function showDetail(id: WordId) {
+    const params = new URLSearchParams(searchParams);
+    if (embedded && bookId) params.set('book', bookId);
+    params.set('word', id);
+    setSearchParams(params, { replace: !!detailId, state: { fromList: !detailId || state?.fromList } });
+  }
+  function closeDetail() {
+    if (state?.fromList) { void navigate(-1); return; }
+    const params = new URLSearchParams(searchParams);
+    params.delete('word');
+    setSearchParams(params, { replace: true });
+  }
   const { view } = useDictionaryStatus();
   const { books, active, refresh, selectActive } = useWordbooks();
   const { showToast } = useToast();
@@ -271,7 +325,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
     } else {
       params.set('filter', next);
     }
-    setSearchParams(params, { replace: true });
+    setSearchParams(params, { replace: true, state });
   };
 
   const applyListPage = useCallback((target: WordListQuery, nextPage: LearningWordListPage) => {
@@ -906,7 +960,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   if (loadingBook) {
     return (
       <>
-        <NavBar title="单词本" fallbackPath="/books" />
+        {!embedded && <NavBar title="单词本" fallbackPath="/books" />}
         <div className={styles.page}>
           <div className={styles.loadingWrap}>
             <Spinner size={20} />
@@ -920,7 +974,7 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
   if (notFound || !book) {
     return (
       <>
-        <NavBar title="单词本" fallbackPath="/books" />
+        {!embedded && <NavBar title="单词本" fallbackPath="/books" />}
         <div className={styles.page}>
           <EmptyState
             icon="book"
@@ -943,57 +997,39 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
 
   return (
     <>
-      <NavBar
-        title={book.name}
-        fallbackPath="/books"
-        trailing={
-          <IconButton
-            icon="more"
-            aria-label="单词本更多操作"
-            onClick={() => setMenuOpen(true)}
-          />
-        }
-      />
-
+      <div className={detailId ? styles.split : undefined}>
+        <div className={embedded ? styles.embedded : styles.listPane}>
+        {!embedded && <NavBar title={book.name} fallbackPath="/books"
+          trailing={<IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />} />}
       <div className={styles.page}>
         {error && <InlineMessage tone="error">{error}</InlineMessage>}
-
-        {stats && (
-          <Card>
-            <div className={styles.statsGrid}>
-              <button
-                type="button"
-                className={styles.statBox}
-                onClick={() => handleSelectFilter('all')}
-              >
-                <span className={styles.statValue}>{formatCount(stats.total)}</span>
-                <span className={styles.statLabel}>全部单词</span>
-              </button>
-              <button
-                type="button"
-                className={styles.statBox}
-                onClick={() => handleSelectFilter('learned')}
-              >
-                <span className={styles.statValue}>{formatCount(stats.learned)}</span>
-                <span className={styles.statLabel}>已学习</span>
-              </button>
-              <button
-                type="button"
-                className={styles.statBox}
-                onClick={() => handleSelectFilter('unlearned')}
-              >
-                <span className={styles.statValue}>{formatCount(stats.unlearned)}</span>
-                <span className={styles.statLabel}>未学习</span>
-              </button>
-            </div>
-          </Card>
-        )}
+        <div>
+          <div className={styles.summary}>
+            {embedded ? (
+              <>
+                {(books.length > 1 || !isCurrentActive) && <strong className={styles.currentBook}>
+                  {isCurrentActive ? book.name : '仅浏览 · ' + book.name}
+                </strong>}
+                {stats && <div className={styles.bookProgress}>
+                  <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />
+                </div>}
+                <IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />
+              </>
+            ) : (
+              <>
+                <strong>{isCurrentActive ? '当前学习词本' : '仅浏览'}</strong>
+                {stats && <span>已学习 {formatCount(stats.learned)} / {formatCount(stats.total)} 词</span>}
+              </>
+            )}
+          </div>
+          {!embedded && stats && <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />}
+        </div>
 
         {bookTotal > 0 && (
           <>
             <div className={styles.actionRow}>
               <Button
-                fullWidth
+                variant="secondary"
                 onClick={() => void navigate(bookImportPath(book.id))}
               >
                 导入单词
@@ -1160,11 +1196,12 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
                   aria-checked={selectMode ? checked : undefined}
                   disabled={selectMode && (!listReady || batchBusy || resetBusy)}
                   className={styles.memberRow}
-                  onClick={() => {
+                  onClick={event => {
                     if (selectMode) {
                       toggleItem(id);
                     } else {
-                      void navigate(wordPath(id));
+                      detailTrigger.current = event.currentTarget;
+                      showDetail(id);
                     }
                   }}
                 >
@@ -1273,6 +1310,13 @@ function WordbookDetail({ bookId }: { bookId: string | undefined }) {
             </Button>
           </div>
         )}
+      </div>
+
+        </div>
+        {detailId && <ResponsivePanel className={styles.detail} label="词条详情" key={detailId}
+          trigger={detailTrigger} onClose={closeDetail}>
+          <MemberDetail bookId={book.id} wordId={detailId} onClose={closeDetail} />
+        </ResponsivePanel>}
       </div>
 
       <Sheet open={menuOpen} title={book.name} onClose={() => setMenuOpen(false)}>

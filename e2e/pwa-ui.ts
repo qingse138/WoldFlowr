@@ -31,8 +31,8 @@ export async function importTestWords(page: Page) {
   await expect(page.getByText('其中 2 个匹配词典')).toBeVisible();
 }
 
-export async function rateFirstWord(page: Page) {
-  await page.getByRole('button', { name: '开始学习' }).click();
+export async function rateFirstWord(page: Page, legacy = false) {
+  await page.getByRole('button', { name: legacy ? '开始学习' : '开始背词', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '显示释义' }).click();
   await page.getByRole('button', { name: /^熟练/ }).click();
@@ -88,7 +88,7 @@ export async function readLearningData(page: Page, legacy = false) {
   }), { names: userTableNames, legacy });
 }
 
-export function lockStore(page: Page, name: 'wordbooks' | 'wordbookMembers' | 'learningSessions' | 'consolidationSessions') {
+export function lockStore(page: Page, name: 'wordNotes' | 'wordbooks' | 'wordbookMembers' | 'learningSessions' | 'consolidationSessions') {
   return page.evaluate((storeName) => new Promise<void>((resolve, reject) => {
     const open = indexedDB.open('WordFlow');
     open.onerror = () => reject(open.error);
@@ -122,4 +122,10 @@ export function releaseStore(page: Page) {
     if (typeof release !== 'function') throw new Error('Missing IndexedDB test lock');
     await release();
   });
+}
+
+export async function expandSpellingOptions(page: Page) {
+  const toggle = page.getByRole('button', { name: /调整选项|收起选项/ });
+  await expect(toggle).toBeVisible();
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
 }

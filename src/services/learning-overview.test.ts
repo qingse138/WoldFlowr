@@ -46,6 +46,35 @@ describe('learning overview, summaries and word history', () => {
     return sessions.rateRecall({ sessionId: view.session.id, operationId: view.current.operationId, rating, activeDurationMs });
   }
 
+  it('binds the forecast to one clock sample, generation, live scope and local day boundary', async () => {
+    let ticks = 0;
+    const { getHomeReviewForecast } = createHomeLearningService(database, () => {
+      ticks++;
+      return at;
+    });
+    const other = await books.createWordbook('Other');
+    await appendWordbookMembers(database, bookId, [fresh, due, future]);
+    await appendWordbookMembers(database, other.id, [due, foreign]);
+    await appendWordbookMembers(database, 'deleted', [orphan]);
+    await Promise.all([seedLearned(due, +at), seedLearned(future, +at + 59_999),
+      seedLearned(foreign, +at + 60_000), seedLearned(orphan, +at - 1)]);
+    await createDailyRecallPlanService(database, clock).updateDailyRecallPlan({ reviewTarget: 0 });
+    const snapshot = { generation: 0, wordbookId: bookId, scope: 'wordbook', readAt: +at,
+      studyDate: '2026-12-07', dayBoundaryMinutes: 240, dueNow: 1, laterToday: 1 };
+    expect(await getHomeReviewForecast()).toEqual(snapshot);
+    expect(ticks).toBe(1);
+    const settings = createSettingsService(database);
+    await settings.updateSettings({ reviewAcrossWordbooks: true });
+    expect(await getHomeReviewForecast()).toEqual({ ...snapshot, scope: 'allWordbooks' });
+    await settings.updateSettings({ dayBoundaryMinutes: 300 });
+    await database.runtimeState.put({ id: 'generation', value: 2 });
+    expect(await getHomeReviewForecast()).toEqual({ ...snapshot, scope: 'allWordbooks',
+      dayBoundaryMinutes: 300, generation: 2, laterToday: 2 });
+    expect(ticks).toBe(3);
+    await database.wordbooks.clear();
+    expect(await getHomeReviewForecast()).toMatchObject({ wordbookId: null, dueNow: 0, laterToday: 0 });
+  });
+
   it('reports current-book progress independently from eligible work and cross-book availability', async () => {
     const { getHomeLearningData } = createHomeLearningService(database, clock);
     const other = await books.createWordbook('Other');

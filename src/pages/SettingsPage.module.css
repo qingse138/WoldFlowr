@@ -169,3 +169,27 @@
 .switchTrackOn .switchThumb {
   transform: translateX(24px);
 }
+
+.group { margin: 22px 0; }
+.group h2 { color: var(--text-2); font-size: 14px; padding-bottom: 6px; }
+.group button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--separator);
+  color: var(--text-2);
+  font-size: 14px;
+}
+.group strong { font-size: 16px; font-weight: 500; color: var(--text); flex-shrink: 0; }
+.group span { margin-left: auto; overflow-wrap: anywhere; text-align: right; }
+.group [aria-current] strong { color: var(--primary); font-weight: 700; }
+.categories { display: none; }
+.details { display: grid; gap: 24px; align-content: start; min-width: 0; padding-top: 18px; }
+@media (min-width: 960px) {
+  .page { max-width: 1100px; display: grid; grid-template-columns: minmax(280px, 36%) minmax(0, 1fr); gap: 36px; }
+  .categories { display: block; }
+  .index { grid-column: 1 / -1; width: min(100%, 680px); justify-self: center; }
+}

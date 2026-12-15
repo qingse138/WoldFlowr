@@ -1,4 +1,5 @@
-import { useRef, useState } from 'react';
+import { DictionaryStatusCard } from '../components/DictionaryStatusCard';
+import { useRef, useState, useCallback } from 'react';
 import { AppUpdateCard } from '../components/AppUpdateCard';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -8,7 +9,14 @@ import {
   formatCount,
 } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
-import { LargeTitle } from '../components/LargeTitle';
+import { useSearchParams, useLocation, useNavigate } from 'react-router';
+import { NavBar } from '../components/NavBar';
+import { DailyPlanEditor } from '../components/DailyPlanEditor';
+import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { useAppUpdates } from '../hooks/useAppUpdates';
+import { appRelease } from '../pwa/release';
+import { getDailyRecallPlan } from '../services/daily-recall-plan';
+import { getDailySpellingPlan } from '../services/spelling-sessions';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { useToast } from '../components/Toast';
@@ -48,6 +56,23 @@ export function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
 
+  const updates = useAppUpdates();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const [editing, setEditing] = useState(false);
+  const [summary, setSummary] = useState('读取中…');
+  const revision = useRef(0);
+  const refreshPlan = useCallback(() => {
+    const id = ++revision.current;
+    void Promise.all([getDailyRecallPlan(), getDailySpellingPlan()]).then(([recall, spell]) => {
+      if (id !== revision.current) return;
+      setSummary(recall.studyDate === spell.studyDate
+        ? `新词 ${recall.targets.newWordTarget} · 复习上限 ${recall.targets.reviewTarget} · 拼写 ${spell.spellingTarget}`
+        : '重新查看今日计划');
+    }, () => { if (id === revision.current) setSummary('读取失败，点击重试'); });
+  }, []);
+  useStudyRefresh(refreshPlan);
   const currentTheme = settings?.theme ?? 'system';
   const currentAccent: Accent = settings?.pronunciation ?? 'en-GB';
   const currentRetention = settings?.desiredRetention ?? 0.9;
@@ -195,17 +220,65 @@ export function SettingsPage() {
     updateStatusText = '另一标签页已更新词典';
   }
 
-  return (
+  const groups = [
+    { name: '学习', items: [
+      ['plan', '每日计划', summary],
+      ['rules', '学习规则', `保持率 ${Math.round(currentRetention * 100)}% · ${formatBoundaryTime(currentBoundaryMinutes)}`],
+      ['sound', '发音', accentLabel],
+      ['appearance', '外观', THEME_OPTIONS.find(item => item.value === currentTheme)?.label],
+    ] },
+    { name: '数据', items: [
+      ['backup', '备份与恢复', settingsError ? '读取失败' : !settings ? '读取中…' : settings.lastBackupAt ? '已确认备份' : '尚未确认备份'],
+      ['dictionary', '离线词典', localStatusText],
+    ] },
+    { name: '软件', items: [['about', '关于 WordFlow', updates.pending ? '有新版本' : appRelease.version]] },
+  ] as const;
+  const requested = params.get('panel');
+  const panel = requested === 'all' || groups.some(group => group.items.some(([id]) => id !== 'plan' && id === requested))
+    ? requested : null;
+  const show = (id: string) => panel === id || panel === 'all';
+  const select = (id: string) => {
+    if (id === 'plan') { setEditing(true); return; }
+    setParams({ panel: id }, {
+      replace: !!panel,
+      state: { fromSettingsIndex: !panel || location.state?.fromSettingsIndex === true },
+    });
+    window.scrollTo(0, 0);
+  };
+  const diagnostics = useRef<HTMLDivElement>(null);
+  async function copyInfo() {
+    try {
+      await navigator.clipboard.writeText(diagnostics.current?.innerText ?? '');
+      showToast('已复制页面信息');
+    } catch { showToast('无法自动复制，请长按文字手动复制。'); }
+  }
+  return <>
+    <NavBar title="设置" onBack={panel ? () => {
+      if (location.state?.fromSettingsIndex === true) void navigate(-1);
+      else setParams({}, { replace: true });
+    } : undefined} />
     <div className={styles.page}>
-      <LargeTitle title="设置" />
-      <AppUpdateCard />
-      <DataBackupSettings />
+      <div className={panel ? styles.categories : styles.index}>
+        {groups.map(group => <section key={group.name} className={styles.group}>
+          <h2>{group.name}</h2>
+          {group.items.map(([id, label, value]) => <button key={id} onClick={() => select(id)}
+            aria-current={panel === id ? 'page' : undefined}>
+            <strong>{label}</strong><span>{value}</span> 〉
+          </button>)}
+        </section>)}
+        <Button variant="plain" onClick={() => select('all')}>展开全部设置</Button>
+      </div>
+      {editing && <DailyPlanEditor initial="newWordTarget" onClose={() => setEditing(false)}
+        onSaved={() => { setEditing(false); refreshPlan(); }} />}
+      <div className={styles.details} ref={diagnostics}>
+      {show('about') && <AppUpdateCard />}
+      {show('backup') && <DataBackupSettings />}
 
       {Boolean(settingsError) && (
         <InlineMessage tone="error">{describeError(settingsError)}</InlineMessage>
       )}
 
-      <section className={styles.section} aria-label="外观设置">
+      {show('appearance') && <section className={styles.section} aria-label="外观设置">
         <h2 className={styles.sectionTitle}>外观</h2>
         <Card className={styles.cardBody}>
           <SegmentedControl
@@ -216,9 +289,9 @@ export function SettingsPage() {
             onChange={(value) => void handleThemeChange(value)}
           />
         </Card>
-      </section>
+      </section>}
 
-      <section className={styles.section} aria-label="发音设置">
+      {show('sound') && <section className={styles.section} aria-label="发音设置">
         <h2 className={styles.sectionTitle}>发音</h2>
         <Card className={styles.cardBody}>
           <SegmentedControl
@@ -251,9 +324,9 @@ export function SettingsPage() {
 
           {speech.error && <InlineMessage tone="warning">{speech.error}</InlineMessage>}
         </Card>
-      </section>
+      </section>}
 
-      <section className={styles.section} aria-label="学习设置">
+      {show('rules') && <section className={styles.section} aria-label="学习设置">
         <h2 className={styles.sectionTitle}>学习</h2>
         <Card className={styles.cardBody}>
           <div className={styles.settingBlock}>
@@ -335,10 +408,11 @@ export function SettingsPage() {
             </p>
           </div>
         </Card>
-      </section>
+      </section>}
 
-      <section className={styles.section} aria-label="离线词典">
+      {show('dictionary') && <section className={styles.section} aria-label="离线词典">
         <h2 className={styles.sectionTitle}>离线词典</h2>
+        {view.localReady && <DictionaryStatusCard />}
         <Card className={styles.cardBody}>
           <div className={styles.infoList}>
             <div className={styles.infoItem}>
@@ -413,9 +487,9 @@ export function SettingsPage() {
             </Button>
           </div>
         </Card>
-      </section>
+      </section>}
 
-      <section className={styles.section} aria-label="关于词典">
+      {show('dictionary') && <section className={styles.section} aria-label="关于词典">
         <h2 className={styles.sectionTitle}>关于词典</h2>
         <Card className={styles.cardBody}>
           <p className={styles.subtext}>
@@ -452,7 +526,10 @@ export function SettingsPage() {
             </a>
           </div>
         </Card>
-      </section>
+      </section>}
+      {(panel === 'about' || panel === 'dictionary' || panel === 'backup') &&
+        <Button variant="plain" onClick={() => void copyInfo()}>复制页面信息</Button>}
+      </div>
     </div>
-  );
+  </>;
 }

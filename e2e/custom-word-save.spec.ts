@@ -136,7 +136,7 @@ async function editor(page: Page, pages: PagesFixture, spelling = word, join = t
 async function setup(page: Page, pages: PagesFixture) {
   pages.dictionary = buildRealDictFixture();
   await installWriteControl(page);
-  await go(page, pages, 'settings');
+  await go(page, pages, 'settings?panel=about');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await newBook(page, pages, target);
   await newBook(page, pages, fallback);
@@ -304,7 +304,7 @@ test('保存过程中另页切本，加入目标仍绑定原词本', async ({ pa
 test('离页后的迟到成员提交继续阻止软件更新，结果不会导航回旧词条', async ({ page, pages }) => {
   const { original } = await setup(page, pages);
   pages.release = 'pwa-new';
-  await go(page, pages, 'settings');
+  await go(page, pages, 'settings?panel=about');
   await checkUpdate(page).click();
   await expect(applyUpdate(page)).toBeEnabled();
   await editor(page, pages);
@@ -312,11 +312,11 @@ test('离页后的迟到成员提交继续阻止软件更新，结果不会导�
   await arm(page, 'wordbookMembers', 'hold-commit');
   await create(page).click();
   await waitHeld(page);
-  await go(page, pages, 'settings');
+  await go(page, pages, 'settings?panel=about');
   await expect(applyUpdate(page)).toBeDisabled();
   await release(page);
   await expect(applyUpdate(page)).toBeEnabled();
-  await expect(page).toHaveURL(`${pages.url}#/settings`);
+  await expect(page).toHaveURL(`${pages.url}#/settings?panel=about`);
   await expect(page.getByText('已创建自定义词条', { exact: true })).toHaveCount(0);
   expectSnapshot(await readLearningData(page), withCustom(before, word, translation, original));
 });
@@ -334,7 +334,7 @@ async function openRestorePage(page: Page, pages: PagesFixture, broadcast: boole
       share: { value: async ({ files }: { files: File[] }) => { window.sharedTestBackup = await files[0].text(); } },
     });
   }, !broadcast);
-  await go(page, pages, 'settings');
+  await go(page, pages, 'settings?panel=backup');
   await button(page, '完整备份').click();
   await button(page, '保存备份文件').click();
   await expect(button(page, '我已保存完整备份')).toBeVisible();

@@ -27,5 +27,14 @@ it('renders actual zeroes in gaps and unknown historical time separately, includ
   const first = within(counts).getByRole('row', { name: /^2028-01-01 / });
   expect(within(first).getAllByRole('cell').map(cell => cell.textContent)).toEqual(['1', '0', '0']);
   expect((earlier as HTMLButtonElement).disabled).toBe(true);
+  const trend = within(screen.getByRole('region', { name: '学习趋势' }));
+  await user.click(trend.getByRole('button', { name: '2028-01-01 新学 1 词' }));
+  expect(trend.getByText(/新学 1 词 · 复习 0 词 · 拼写 0 词 · 时长 未知/)).toBeTruthy();
+  await user.click(trend.getByRole('button', { name: '时长' }));
+  expect(trend.getByRole('button', { name: '2028-01-01 时长 未知' }).getAttribute('aria-pressed')).toBe('true');
+  const forecast = within(screen.getByRole('table', { name: '每日待复习预测' }));
+  expect(forecast.getAllByRole('row')).toHaveLength(8);
+  await user.click(screen.getByRole('button', { name: '完整 30 天' }));
+  expect(forecast.getAllByRole('row')).toHaveLength(31);
   expect(screen.getAllByText('暂无数据', { exact: true })).toHaveLength(2);
 });

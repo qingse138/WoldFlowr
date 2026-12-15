@@ -8,7 +8,7 @@ import { applyUpdate, checkUpdate, createBook, rateFirstWord, readLearningData, 
 
 async function openShell(page: Page, pages: PagesFixture) {
   pages.dictionary = buildRealDictFixture();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText('可完整离线使用', { exact: true })).toBeVisible();
 }
 
@@ -129,7 +129,7 @@ for (const loss of ['整套缓存', 'FSRS 分块']) {
       // Even the first request on this page must work without a build hint.
       ServiceWorker.prototype.postMessage = () => undefined;
     });
-    await fallback.goto(pages.url + '#/settings');
+    await fallback.goto(pages.url + '#/settings?panel=about');
     await expect(software(fallback).getByText(/WordFlow .*构建 pwa-old/)).toBeVisible();
     expect(await readManifest(fallback)).toBe('WordFlow');
     // CDP gives Chromium a real worker stop and running-state assertion.
@@ -141,7 +141,7 @@ for (const loss of ['整套缓存', 'FSRS 分块']) {
       build: 'pwa-new', ready: true, targetReady: true,
     });
     const current = await context.newPage();
-    await current.goto(pages.url + '#/settings');
+    await current.goto(pages.url + '#/settings?panel=about');
     await expect(software(current).getByText(/WordFlow .*构建 pwa-new/)).toBeVisible();
     expect(await readManifest(current)).toBe('WordFlow B');
     expect(await readManifest(fallback)).toBe('WordFlow');
@@ -159,7 +159,7 @@ test('审查复验：从未启用的 B 在 C 自然激活后回收，保留学�
   await page.goto(pages.url + '#/');
   await rateFirstWord(page);
   const before = await readLearningData(page);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   const [a] = await shellCaches(page, pages);
   const b = await installWaiting(page, pages, 'pwa-new');
   const c = await installWaiting(page, pages, 'pwa-latest');
@@ -195,8 +195,8 @@ for (const tamper of [false, true]) {
       await page.goto(pages.url + '#/');
       await createBook(page);
       await page.goto(pages.url + '#/');
-      await rateFirstWord(page);
-      await page.goto(pages.url + '#/settings');
+      await rateFirstWord(page, true);
+      await page.goto(pages.url + '#/settings?panel=about');
     }
     const before = await readLearningData(page);
     const next = await installWaiting(page, pages, 'pwa-new');
@@ -212,9 +212,9 @@ for (const tamper of [false, true]) {
     });
     const reopened = await context.newPage();
     if (tamper) {
-      await expect(reopened.goto(pages.url + '#/settings')).rejects.toThrow();
+      await expect(reopened.goto(pages.url + '#/settings?panel=about')).rejects.toThrow();
     } else {
-      expect((await reopened.goto(pages.url + '#/settings'))?.status()).toBe(200);
+      expect((await reopened.goto(pages.url + '#/settings?panel=about'))?.status()).toBe(200);
       await expect(software(reopened).getByText(new RegExp(`构建 ${legacyBuild}`))).toBeVisible();
       expect(await readManifest(reopened)).toBe('WordFlow');
     }

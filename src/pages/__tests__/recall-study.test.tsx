@@ -340,7 +340,7 @@ describe('背单词页面：展开释义、真实间隔预览、Again 暂停继�
 
     // 用户点击返回首页中途退出 -> 不得将任务标记完成
     await user.click(screen.getByRole('button', { name: '返回首页' }));
-    expect(await screen.findByRole('button', { name: '继续学习' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: '继续背词' })).toBeTruthy();
     expect((await getRecallSession(sessionId)).state).toBe('ready');
 
     // 模拟刷新/重新打开原会话路径 -> 直接从 second 断点恢复

@@ -12,13 +12,13 @@ function score(page: Page, input: SubmitSpelling, generation: number) {
 
 test('真实 IndexedDB 离线拼写、关闭后找回提示、双页重试及事务回滚', async ({ pages, page, context, spellingHarness }) => {
   pages.dictionary = buildRealDictFixture();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.goto(pages.url + '#/');
   await createBook(page);
   await page.goto(pages.url + '#/');
   await rateFirstWord(page);
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await page.addScriptTag({ content: spellingHarness });
   await page.evaluate(async () => {
     const service = window.wordFlowSpellingTest;
@@ -38,7 +38,7 @@ test('真实 IndexedDB 离线拼写、关闭后找回提示、双页重试及事
 
   const reopen = async () => {
     const newPage = await context.newPage();
-    await newPage.goto(pages.url + '#/settings');
+    await newPage.goto(pages.url + '#/settings?panel=about');
     await expect(software(newPage).getByText(/构建 pwa-old/)).toBeVisible();
     expect(await newPage.evaluate(() => navigator.onLine)).toBe(false);
     await newPage.addScriptTag({ content: spellingHarness });

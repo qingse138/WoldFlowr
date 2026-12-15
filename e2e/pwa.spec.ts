@@ -9,7 +9,7 @@ test('仓库子路径、真实词典与离线重启后继续写入', async ({ pa
   if (browserName === 'webkit') pages.dictionary = buildRealDictFixture();
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible({ timeout: 60_000 });
   expect(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL)).toBe(pages.url + 'sw.js');
   expect(await page.evaluate(async () => (await navigator.serviceWorker.ready).scope)).toBe(pages.url);
@@ -72,7 +72,7 @@ test('仓库子路径、真实词典与离线重启后继续写入', async ({ pa
   expect(stores.recallReviews).toMatchObject([{ wordId: 'word:v1:abandon', rating: 'Easy' }]);
   expect(stores.wordbookMembers).toHaveLength(2);
   expect(stores.learningSessions).toHaveLength(1);
-  await reopened.goto(pages.url + '#/settings');
+  await reopened.goto(pages.url + '#/settings?panel=all');
   await expect(software(reopened).getByText('可完整离线使用')).toBeVisible();
 });
 
@@ -85,7 +85,7 @@ test('应用已缓存但词典未完成时提示联网并续传', async ({ pages
   await context.setOffline(true);
   await page.reload();
   await expect(page.getByText(/请联网完成首次初始化/)).toBeVisible();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toHaveCount(0);
   await expect(page.getByRole('button', { name: '重试导入' })).toBeEnabled();
   pages.requests.length = 0;
@@ -100,7 +100,7 @@ test('应用已缓存但词典未完成时提示联网并续传', async ({ pages
 test('候选更新可推迟，确认后只刷新确认页并保留真实学习数据', async ({ pages, page, context }) => {
   pages.dictionary = buildRealDictFixture();
   await page.clock.setFixedTime(new Date('2026-12-09T12:00:00'));
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.goto(pages.url + '#/');
   await createBook(page);
@@ -122,7 +122,7 @@ test('候选更新可推迟，确认后只刷新确认页并保留真实学习�
     expect(before.stores[table].length, table).toBeGreaterThan(0);
   }
   const settings = await context.newPage();
-  await settings.goto(pages.url + '#/settings');
+  await settings.goto(pages.url + '#/settings?panel=all');
   await expect(software(settings).getByText('可完整离线使用')).toBeVisible();
   const oldScript = await settings.locator('script[type=module]').getAttribute('src');
   pages.release = 'pwa-new';
@@ -163,7 +163,7 @@ test('候选更新可推迟，确认后只刷新确认页并保留真实学习�
 
 test('词典导入时更新受保护，错误分片不会切换有效版本', async ({ pages, page }) => {
   pages.dictionary = buildRealDictFixture();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   const dictionary = page.getByRole('region', { name: '离线词典' });
   let releaseShard!: (body: Buffer) => void;
@@ -195,7 +195,7 @@ test('词典导入时更新受保护，错误分片不会切换有效版本', as
 
 test('新版资源校验失败或等待时缓存丢失，可保留旧页并重试', async ({ pages, page, context }) => {
   pages.dictionary = buildRealDictFixture();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   pages.staleIndex = true;
   pages.release = 'pwa-new';
@@ -225,7 +225,7 @@ test('新版资源校验失败或等待时缓存丢失，可保留旧页并重�
 
 test('375px 和 390px 的浅色与深色更新界面', async ({ pages, page }) => {
   pages.dictionary = buildRealDictFixture();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   pages.release = 'pwa-new';
   await checkUpdate(page).click();

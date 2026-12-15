@@ -1,6 +1,6 @@
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -168,13 +168,22 @@ function renderMeaningLine(line: string, index: number, className: string) {
   );
 }
 
+// WebKit does not focus buttons on pointer activation. Give the dialog a
+// reliable return target for both pointer and keyboard entry.
+function openDialog(open: () => void) {
+  return (event: MouseEvent<HTMLButtonElement>) => {
+    event.currentTarget.focus({ preventScroll: true });
+    open();
+  };
+}
+
 export function WordDetailPage() {
   const { wordId: rawWordId } = useParams();
   const wordId = isWordId(rawWordId) ? rawWordId : null;
   return <WordDetail key={wordId ?? 'invalid'} validWordId={wordId} />;
 }
 
-function WordDetail({ validWordId }: { validWordId: WordId | null }) {
+export function WordDetail({ validWordId, onClose }: { validWordId: WordId | null; onClose?: () => void }) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
   const location = useLocation();
@@ -414,7 +423,8 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
         if (!aliveRef.current) return;
         if (!refreshed) {
           showToast('已删除自定义词条');
-          if (location.key !== 'default') {
+          if (onClose) onClose();
+          else if (location.key !== 'default') {
             void navigate(-1);
           } else {
             void navigate('/search', { replace: true });
@@ -548,7 +558,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   if (loading) {
     return (
       <>
-        <NavBar title="词条详情" fallbackPath="/search" />
+        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
         <div className={styles.page}>
           <div className={styles.loadingWrap}>
             <Spinner size={20} />
@@ -562,7 +572,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   if (loadError) {
     return (
       <>
-        <NavBar title="词条详情" fallbackPath="/search" />
+        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
         <div className={styles.page}>
           <InlineMessage tone="error">{loadError}</InlineMessage>
           {validWordId && (
@@ -578,7 +588,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
   if (!details) {
     return (
       <>
-        <NavBar title="词条详情" fallbackPath="/search" />
+        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
         <div className={styles.page}>
           <EmptyState
             icon="search"
@@ -588,7 +598,8 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
               <Button
                 variant="secondary"
                 onClick={() => {
-                  if (location.key !== 'default') {
+                  if (onClose) onClose();
+                  else if (location.key !== 'default') {
                     void navigate(-1);
                   } else {
                     void navigate('/search', { replace: true });
@@ -638,7 +649,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
 
   return (
     <>
-      <NavBar fallbackPath="/search" />
+      <NavBar onBack={onClose} fallbackPath="/search" />
 
       <div className={styles.page}>
         <Card className={styles.headerCard}>
@@ -736,7 +747,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
               <Button
                 variant="dangerTint"
                 compact
-                onClick={() => setDeleteCustomOpen(true)}
+                onClick={openDialog(() => setDeleteCustomOpen(true))}
               >
                 删除自定义词条
               </Button>
@@ -871,7 +882,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
                   variant="dangerTint"
                   compact
                   disabled={savingNote || deletingNote}
-                  onClick={() => setNoteToDelete(note)}
+                  onClick={openDialog(() => setNoteToDelete(note))}
                 >
                   删除笔记
                 </Button>
@@ -887,7 +898,7 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
                   variant="dangerTint"
                   compact
                   disabled={savingNote || deletingNote}
-                  onClick={() => setNoteToDelete(note)}
+                  onClick={openDialog(() => setNoteToDelete(note))}
                 >
                   清理空白笔记
                 </Button>
@@ -1082,7 +1093,9 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
         </Card>
 
         <div className={styles.bottomActions}>
-          {active ? (
+          {onClose ? (
+            <Button variant="secondary" fullWidth onClick={openDialog(() => setPickerOpen(true))}>加入其他单词本…</Button>
+          ) : active ? (
             <>
               <Button fullWidth busy={addingActive} onClick={() => void handleAddActive()}>
                 加入「{active.name}」
@@ -1090,13 +1103,13 @@ function WordDetail({ validWordId }: { validWordId: WordId | null }) {
               <Button
                 variant="secondary"
                 fullWidth
-                onClick={() => setPickerOpen(true)}
+                onClick={openDialog(() => setPickerOpen(true))}
               >
                 加入其他单词本…
               </Button>
             </>
           ) : (
-            <Button fullWidth onClick={() => setPickerOpen(true)}>
+            <Button fullWidth onClick={openDialog(() => setPickerOpen(true))}>
               加入单词本…
             </Button>
           )}

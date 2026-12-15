@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { InlineMessage } from '../components/InlineMessage';
@@ -42,11 +42,27 @@ export function SpellingQuestionCard({ question, disabled, onHint, onSubmit }: {
   onHint: (kind: SpellingHintKind) => void;
   onSubmit: (answer: string, activeDurationMs: number) => void;
 }) {
+  const form = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const adjust = () => {
+      const element = form.current;
+      const input = element?.querySelector('input');
+      if (!viewport || !element || !input || document.activeElement !== input) return;
+      const top = input.getBoundingClientRect().top;
+      const bottom = element.getBoundingClientRect().bottom;
+      const space = viewport.offsetTop + viewport.height - 12;
+      if (bottom > space) window.scrollBy(0, Math.min(bottom - space, Math.max(0, top - viewport.offsetTop - 12)));
+      else if (top < viewport.offsetTop) input.scrollIntoView({ block: 'center' });
+    };
+    viewport?.addEventListener('resize', adjust);
+    return () => viewport?.removeEventListener('resize', adjust);
+  }, []);
   const [answer, setAnswer] = useState('');
   const timer = usePresentationTimer({ operationId: question.operationId, paused: disabled });
   const { prompt, hintsUsed } = question;
 
-  return <Card className={styles.stack}>
+  return <Card className={`${styles.stack} ${styles.question}`}>
     {prompt.kind === 'translation'
       ? <div className={styles.stack}><h2 className={styles.heading}>根据中文释义拼写</h2><p>{prompt.translation}</p></div>
       : <div className={styles.stack}>
@@ -54,12 +70,12 @@ export function SpellingQuestionCard({ question, disabled, onHint, onSubmit }: {
         {prompt.fallback && <InlineMessage tone="info">此词的中文释义当前不可用，已切换为听写。</InlineMessage>}
         <PronunciationButton pronunciation={prompt.pronunciation} disabled={disabled} />
       </div>}
-    <form className={styles.stack} onSubmit={event => {
+    <form ref={form} className={styles.stack} onSubmit={event => {
       event.preventDefault();
       if (!disabled) onSubmit(answer, timer.snapshotAndPause());
     }}>
       <TextField label="拼写答案" value={answer} onChange={event => setAnswer(event.target.value)}
-        disabled={disabled} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} lang="en" />
+        enterKeyHint="done" disabled={disabled} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} lang="en" />
       <Button type="submit" disabled={disabled}>提交答案</Button>
     </form>
     <section className={styles.stack} aria-label="拼写提示">

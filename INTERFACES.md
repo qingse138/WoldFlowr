@@ -446,12 +446,24 @@ interface ResumableRecallSession {
 getDailyRecallPlan(): Promise<DailyRecallPlan>
 updateDailyRecallPlan(patch: Partial<DailyRecallPlan['targets']>, expectedStudyDate?: StudyDate, generation?: DataGeneration): Promise<DailyRecallPlan>
 getHomeLearningData(): Promise<HomeLearningData>
+getHomeReviewForecast(): Promise<{
+  generation: DataGeneration
+  wordbookId: WordbookId | null
+  scope: 'wordbook' | 'allWordbooks'
+  readAt: number
+  studyDate: StudyDate
+  dayBoundaryMinutes: number
+  dueNow: number
+  laterToday: number
+}>
 listResumableRecallSessions(): Promise<ResumableRecallSession[]>
 ```
 
 - 以设备本地学习日为单位，计划对所有词本共用。已有当日计划优先，其次使用已配置的默认目标。初始新词 20、复习 100。每次可更新一项或两项，值为非负安全整数。拼写目标保留当日已有值或设置值，均缺省时以 0 填充现有记录结构。
 - `completed.new` 和 `completed.review` 取普通队列在实际评分学习日内、按 `WordId` 和任务去重的流水。`completed.earlyReview` 另计所有提前复习的去重词数。调低目标时实际完成量保留，`remaining` 最小为 0。单词状态重置后历史评分仍参与原学习日的计划完成统计。
 - 编辑界面将草稿绑定打开时的 `studyDate`。学习日变化时返回 `DailyRecallPlanError('study-date-changed')`，应重新读取并要求再次确认。前台刷新先发现换日时同样需要确认。无效输入返回 `invalid-input`。读写均使用当前的日界线。
+- `getHomeReviewForecast` 在一个只读事务内读取 runtimeState3、settings、wordbooks、wordbookMembers、recallCards。取得快照后仅采样一次时钟，返回毫秒时间戳及按当时日界线计算的学习日。无有效当前本时返回空 ID 和两个零。单本取该本成员，跨本取现存词本成员并按 WordId 去重。只计 firstLearnedAt 非空的背诵卡，dueAt ≤ readAt 计入 dueNow，之后同一学习日计入 laterToday。无计划上限，不计拼写、历史流水或已移出全部词本的卡。
+- 预测独立于首页学习队列，失败不阻塞学习。核对快照词本、学习日及持久代次后展示，generation 只用于识别只读结果。恢复后原写意图仍绑定原代次，不能以预测代次重试。密集卡片按唯一主键在原事务内分批，最坏时间随词本、成员与卡片总量线性增长。
 - 首页返回 `wordbook`、`progress { total, learned, unlearned, mastered, due, percent }`、`plan` 和 `available { new, review }`。`progress` 统计当前本，`percent` 为 0–100，空本为 0。`available` 是当前时刻、范围及额度下新建普通队列的实际候选数，包含可继续巩固或重新学习的已计数词。`plan.remaining` 可为 0，此时仍应根据 `action` 启用学习入口，并使用 `available` 显示可学数量。尚未选中有效词本时返回 `wordbook: null`，进度与可学数量均为 0。
 - `action` 取 `continue`、`start` 或 `none`。`continuation` 为当前本与范围的有效普通断点，包含 `sessionId`、`state` 和按任务去重的 `pending`。选继续时按 ID 打开会话，用户明确继续巩固时调用 `resumeRecallSession`。首页读取会预判断点是否仍有可用任务，实际推进和写入交给会话服务。保持率并发修改时可收到 `RecallError('settings-changed')` 并重读。
 - `listResumableRecallSessions` 在只读事务中查询仍存在有效待办的活跃 `selected`（指定词学习）与 `earlyReview`（主动提前复习）背诵断点，排除已完成、成员/到期状态失效及起始单词本已删除的会话；属于非当前单词本的活跃断点以 `state: 'book-changed'` 标记，按当前词本优先及 `updatedAt` 倒序返回，供首页使用原 `sessionId` 恢复。

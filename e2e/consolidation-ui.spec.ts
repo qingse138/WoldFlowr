@@ -28,7 +28,7 @@ async function assertNoHorizontalOverflow(page: Page) {
 
 async function seedOneConsolidationWord(page: Page, url: string) {
   await page.clock.setFixedTime(new Date('2026-12-10T13:00:00'));
-  await page.goto(url + '#/settings');
+  await page.goto(url + '#/settings?panel=about');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.goto(url + '#/');
   await createBook(page);
@@ -253,7 +253,7 @@ test('巩固新建、反复进出断点、总结及直达链接均可返回首�
 
   const direct = await context.newPage();
   await direct.clock.setFixedTime(new Date('2026-12-10T13:00:00'));
-  await direct.goto(pages.url + '#/settings');
+  await direct.goto(pages.url + '#/settings?panel=about');
   await direct.goto(roundUrl);
   await expect(direct.getByRole('heading', { name: '巩固练习总结' })).toBeVisible();
   await direct.getByRole('button', { name: '开始新一轮' }).click();
@@ -278,7 +278,7 @@ test('首页巩固完整流程、快速连点、离线重开和背诵拼写数�
   await context.addInitScript(() => { Math.random = () => 0; });
   await page.clock.setFixedTime(new Date('2026-12-10T13:00:00'));
   await page.emulateMedia({ colorScheme: 'dark' });
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.goto(new URL('#/', page.url()).href);
   await createBook(page);
@@ -389,7 +389,7 @@ test('首页巩固完整流程、快速连点、离线重开和背诵拼写数�
 test('跨学习日保留原断点，切换词本后暂停，候选为零仍可续练', async ({ page, context, pages }) => {
   pages.dictionary = buildRealDictFixture();
   await page.clock.setFixedTime(new Date('2026-12-10T13:00:00'));
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await page.goto(new URL('#/', page.url()).href);
   await createBook(page);

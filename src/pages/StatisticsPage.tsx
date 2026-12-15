@@ -1,3 +1,4 @@
+import { PageTools } from '../components/PageTools';
 import { useCallback, useEffect, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -41,7 +42,7 @@ function StatisticsRead({ range, onRangeChange }: { range: StatisticsRange; onRa
 
   const current = result?.revision === revision ? result : null;
   return <div className={styles.page}>
-    <header className={styles.header}><h1>学习统计</h1></header>
+    <header className={styles.header}><h1>学习统计</h1><PageTools /></header>
     <div className={styles.filters}>
       <label>时间范围
         <select value={range} onChange={event => onRangeChange(event.currentTarget.value)}>

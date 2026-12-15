@@ -1,4 +1,5 @@
-import { useEffect, useId, type ReactNode } from 'react';
+import { useId, useRef, type ReactNode, type RefObject } from 'react';
+import { useModalLayer } from '../hooks/useModalLayer';
 import { IconButton } from './IconButton';
 import styles from './Sheet.module.css';
 
@@ -6,29 +7,19 @@ export function Sheet({
   open,
   title,
   onClose,
+  initialFocus,
   children,
 }: {
   open: boolean;
   title: string;
   onClose: () => void;
+  initialFocus?: RefObject<HTMLElement | null>;
   children: ReactNode;
 }) {
   const titleId = useId();
 
-  useEffect(() => {
-    if (!open) {
-      return undefined;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open, onClose]);
+  const panel = useRef<HTMLDivElement>(null);
+  useModalLayer(panel, { open, onClose, initialFocus });
 
   if (!open) {
     return null;
@@ -44,6 +35,8 @@ export function Sheet({
       }}
     >
       <div
+        ref={panel}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

@@ -10,7 +10,7 @@ const iconsPath = 'icons/wordflow-192.png';
 
 async function openShell(page: Page, pages: PagesFixture) {
   pages.dictionary ??= buildRealDictFixture();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText(offlineReady, { exact: true })).toBeVisible();
 }
 
@@ -62,7 +62,7 @@ async function firstFsrsChunk(page: Page) {
 test('审查回归：首次安装失败后手动检查可重新注册', async ({ pages, page }) => {
   pages.dictionary = buildRealDictFixture();
   pages.assetOverride = { path: iconsPath, body: Promise.resolve(null) };
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText(checkFailure)).toBeVisible();
   await expect(software(page).getByText('当前已是最新版本。')).toHaveCount(0);
   await expect(software(page).getByText(offlineReady)).toHaveCount(0);
@@ -83,7 +83,7 @@ test('审查回归：连续两次更新后旧页面仍能离线加载 FSRS 并�
   await openShell(updater, pages);
   await updater.goto(pages.url + '#/');
   await createBook(updater);
-  await updater.goto(pages.url + '#/settings');
+  await updater.goto(pages.url + '#/settings?panel=about');
   await publishRelease(updater, pages, 'pwa-new');
   await publishRelease(updater, pages, 'pwa-latest');
 
@@ -99,7 +99,7 @@ test('审查回归：连续两次更新后旧页面仍能离线加载 FSRS 并�
 test('审查回归：HTTP 200 的错误 web manifest 不能完成安装', async ({ pages, page }) => {
   pages.dictionary = buildRealDictFixture();
   pages.assetOverride = { path: 'manifest.webmanifest', body: Promise.resolve('partial') };
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText(checkFailure)).toBeVisible();
   await expect(software(page).getByText(offlineReady)).toHaveCount(0);
   expect(await page.evaluate(async () =>
@@ -130,7 +130,7 @@ test('审查回归：等待缓存丢失后自然激活，离线启动完整旧�
   });
 
   const reopened = await context.newPage();
-  await reopened.goto(pages.url + '#/settings');
+  await reopened.goto(pages.url + '#/settings?panel=about');
   await expect(software(reopened).getByText(/WordFlow .*构建 pwa-old/)).toBeVisible();
   await expect(software(reopened).getByText(/备用构建 pwa-old/)).toBeVisible();
   await expect(software(reopened).getByText(offlineReady)).toBeVisible();
@@ -164,7 +164,7 @@ test('审查回归：词本创建与查词快捷加入在离开页面后仍受�
   await lockStore(locker, 'wordbooks');
   try {
     await page.getByRole('button', { name: '创建', exact: true }).click();
-    await page.goto(pages.url + '#/settings');
+    await page.goto(pages.url + '#/settings?panel=about');
     await expect(applyUpdate(page)).toBeDisabled();
     await expect(software(page).getByText(/请等待保存、导入或恢复完成/)).toBeVisible();
   } finally {
@@ -182,7 +182,7 @@ test('审查回归：词本创建与查词快捷加入在离开页面后仍受�
   await lockStore(locker, 'wordbookMembers');
   try {
     await add.click();
-    await page.goto(pages.url + '#/settings');
+    await page.goto(pages.url + '#/settings?panel=about');
     await expect(applyUpdate(page)).toBeDisabled();
   } finally {
     await releaseStore(locker);
@@ -205,7 +205,7 @@ test('补充回归：恢复背诵会话的隐式断点写回完成前禁用更�
   await page.goto(pages.url + '#/');
   await rateFirstWord(page);
   const study = page.url();
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   pages.release = 'pwa-new';
   await checkUpdate(page).click();
   await expect(applyUpdate(page)).toBeEnabled();
@@ -226,7 +226,7 @@ test('补充回归：恢复背诵会话的隐式断点写回完成前禁用更�
   try {
     await page.goto(study);
     await expect(page.getByText('正在准备学习会话…')).toBeVisible();
-    await page.goto(pages.url + '#/settings');
+    await page.goto(pages.url + '#/settings?panel=about');
     await expect(applyUpdate(page)).toBeDisabled();
   } finally {
     await releaseStore(locker);
@@ -265,7 +265,7 @@ test('审查回归：同源根作用域不会遮蔽 WordFlow 自己的注册', a
     await navigator.serviceWorker.register('/parent-sw.js', { scope: '/' });
     await navigator.serviceWorker.ready;
   });
-  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/settings?panel=about');
   await expect(software(page).getByText(offlineReady)).toBeVisible();
   const actual = await page.evaluate(async (scope) => ({
     registration: (await navigator.serviceWorker.getRegistration(scope))?.scope,
@@ -282,7 +282,7 @@ test('审查回归：B 安装失败不会抢占 A，启用 C 后 A 仍可进入�
   await openShell(updater, pages);
   await updater.goto(pages.url + '#/');
   await createBook(updater);
-  await updater.goto(pages.url + '#/settings');
+  await updater.goto(pages.url + '#/settings?panel=about');
   pages.assetOverride = { path: iconsPath, body: Promise.resolve(null) };
   pages.release = 'pwa-new';
   await checkUpdate(updater).click();

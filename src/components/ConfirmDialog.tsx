@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef } from 'react';
+import { useId, useRef } from 'react';
+import { useModalLayer } from '../hooks/useModalLayer';
 import { Button } from './Button';
 import styles from './ConfirmDialog.module.css';
 
@@ -26,21 +27,8 @@ export function ConfirmDialog({
   const titleId = useId();
   const cancelRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    if (!open) {
-      return undefined;
-    }
-    cancelRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) {
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open, busy, onCancel]);
+  const panel = useRef<HTMLDivElement>(null);
+  useModalLayer(panel, { open, onClose: onCancel, busy, initialFocus: cancelRef });
 
   if (!open) {
     return null;
@@ -56,6 +44,8 @@ export function ConfirmDialog({
       }}
     >
       <div
+        ref={panel}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

@@ -7,38 +7,26 @@
   gap: var(--space-3);
 }
 
-.statsGrid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: var(--space-2);
+.summary { display: flex; align-items: center; gap: 10px; min-height: 44px; margin-bottom: 6px; }
+.summary strong { overflow-wrap: anywhere; }
+.summary > span { margin-left: auto; color: var(--text-2); font-size: 14px; }
+.embedded, .listPane { min-width: 0; }
+.embedded .page { padding: 0; max-width: none; }
+.detail {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  overflow: auto;
+  background: var(--bg);
+  overscroll-behavior: contain;
 }
-
-.statBox {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 10px 8px;
-  min-height: 60px;
-  border-radius: 14px;
-  background: var(--surface-2);
-  transition: opacity 120ms ease;
+@media (max-width: 959px) {
+  .embedded .stickyBar { bottom: calc(var(--safe-bottom) + var(--tabbar-h)); }
+  body:has(.detail) { overflow: hidden; }
 }
-
-.statBox:active {
-  opacity: 0.78;
-}
-
-.statValue {
-  font-size: var(--text-title);
-  font-weight: 700;
-  color: var(--text);
-  line-height: 1.2;
-}
-
-.statLabel {
-  font-size: var(--text-caption);
-  color: var(--text-2);
+@media (min-width: 960px) {
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; max-width: 1100px; margin: auto; }
+  .detail { position: sticky; top: 0; align-self: start; max-height: 100dvh; border-left: 1px solid var(--separator); z-index: auto; }
 }
 
 .actionRow {
@@ -166,13 +154,7 @@
   padding: 0 4px;
 }
 
-.listCard {
-  background: var(--surface);
-  border-radius: var(--radius-card);
-  border: var(--card-border);
-  box-shadow: var(--shadow);
-  overflow: hidden;
-}
+.listCard { border-top: 1px solid var(--separator); }
 
 .memberRow {
   position: relative;
@@ -181,7 +163,7 @@
   align-items: center;
   gap: var(--space-3);
   min-height: 68px;
-  padding: 12px var(--space-4);
+  padding: 12px 4px;
   text-align: left;
   color: var(--text);
   transition: background-color 120ms ease;
@@ -343,3 +325,6 @@
   padding: var(--space-8) 0;
   color: var(--text-2);
 }
+.bookProgress { flex: 1; }
+.embedded .summary { margin: -12px 0 -6px; }
+.currentBook { max-width: 50%; }

@@ -1,3 +1,4 @@
+import { RecallWorkspace } from '../components/RecallWorkspace';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -896,7 +897,7 @@ export function RecallStudyPage() {
               」，与当前设置不一致。原断点已保留，可前往设置调整，或返回首页按新范围继续。
             </p>
             <div className={styles.stateActions}>
-              <Button fullWidth onClick={() => void navigate('/settings')}>
+              <Button fullWidth onClick={() => void navigate('/settings?panel=rules')}>
                 前往设置
               </Button>
               <Button
@@ -1003,19 +1004,15 @@ export function RecallStudyPage() {
           : null;
 
   return (
-    <>
-      <NavBar title="背单词" fallbackPath="/" trailing={navTrailing} />
-
-      <div className={styles.page}>
+    <RecallWorkspace answered={session.queue.slice(0, session.position).map(item => item.wordId)}
+      current={current.wordId} total={session.queue.length} onExit={() => void navigate('/')}>
+      <div className={`${styles.page} ${styles.focusPage}`}>
         <section className={styles.progressSection} aria-label="学习进度">
           <div className={styles.progressTop}>
             <div className={styles.badges}>
               <Tag tone={taskTone}>{recallTaskLabel(current.task)}</Tag>
               {sourceBadge && <Tag>{sourceBadge}</Tag>}
             </div>
-            <span className={styles.progressFraction}>
-              已答 {formatCount(session.position)} / {formatCount(session.queue.length)}
-            </span>
           </div>
 
           <ProgressBar
@@ -1084,6 +1081,6 @@ export function RecallStudyPage() {
           />
         )}
       </div>
-    </>
+    </RecallWorkspace>
   );
 }

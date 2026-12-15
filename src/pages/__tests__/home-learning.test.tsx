@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { updateSettings } from '../../services/settings';
 import { db } from '../../db/instance';
 import { getDailyRecallPlan, updateDailyRecallPlan } from '../../services/daily-recall-plan';
 import type { HomeLearningData } from '../../services/home-learning';
@@ -61,7 +62,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     cleanup();
   });
 
-  it('非空单词本展示正式学习卡片、词表入口与双列快捷入口，删除重复导入按钮，且隐藏未实现功能', async () => {
+  it('非空单词本展示正式学习卡片、词表入口与四项主导航，删除重复导入按钮，且隐藏未实现功能', async () => {
     const version = await seedDictionary([
       { word: 'apple', translation: 'n. 苹果' },
       { word: 'banana', translation: 'n. 香蕉' },
@@ -84,24 +85,22 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect(await screen.findByText('已学习 0 / 总数 3')).toBeTruthy();
     expect(screen.getByText('0%')).toBeTruthy();
     expect(screen.getByRole('button', { name: '词表' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: '开始学习' })).toBeTruthy();
-    expect((screen.getByRole('button', { name: '开始学习' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole('button', { name: '开始背词' })).toBeTruthy();
+    expect((screen.getByRole('button', { name: '开始背词' }) as HTMLButtonElement).disabled).toBe(false);
 
     // 正常首页无重复的导入单词按钮。
     expect(screen.queryByRole('button', { name: '导入单词' })).toBeNull();
-    expect(screen.getByRole('button', { name: /^学习统计/ })).toBeTruthy();
-    expect(screen.getByRole('link', { name: '前往设置备份' }).getAttribute('href')).toBe('/settings');
+    expect(screen.getByRole('link', { name: '统计' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: '前往设置备份' }).getAttribute('href')).toBe('/settings?panel=backup');
 
-    // 双列功能入口
-    const quick = screen.getByRole('region', { name: '快捷入口' });
-    expect(within(quick).queryByRole('button', { name: /备份/ })).toBeNull();
-    expect(within(quick).getByRole('button', { name: /查单词/ })).toBeTruthy();
-    expect(within(quick).getByRole('button', { name: /单词本/ })).toBeTruthy();
-    expect(within(quick).getByRole('button', { name: /背单词/ })).toBeTruthy();
-    expect(within(quick).getByRole('button', { name: /已学习单词/ })).toBeTruthy();
-    expect(within(quick).getByRole('button', { name: /未学习单词/ })).toBeTruthy();
-    expect(within(quick).getByRole('button', { name: /设置/ })).toBeTruthy();
-    expect(within(quick).getByRole('button', { name: /^单词拼写/ })).toBeTruthy();
+    const quick = screen.getByRole('navigation', { name: '主导航' });
+    expect(within(quick).queryByRole('link', { name: /备份/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /查单词/ })).toBeTruthy();
+    expect(within(quick).getByRole('link', { name: '单词本' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '今日巩固' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '设置' })).toBeTruthy();
+    expect(within(quick).getByRole('link', { name: '拼写' })).toBeTruthy();
+    expect(screen.queryByText(/离线词典可用/)).toBeNull();
   });
 
   it('空词本保留导入引导且无任务时禁用学习按钮', async () => {
@@ -146,23 +145,26 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
 
     renderApp('/');
 
+    await waitFor(() => expect(isDisabled(screen.getByRole('button', { name: '调整计划' }))).toBe(false));
+    await user.click(await screen.findByRole('button', { name: '调整计划' }));
     // 初始计划 20 / 100，已完成 1 个新词
     expect(await screen.findByText('1 / 20')).toBeTruthy();
     expect(screen.getByText('0 / 100')).toBeTruthy();
 
     // 独立修改今日新词目标为 0（小于已完成 1），已完成记录必须保留
-    await user.click(screen.getByRole('button', { name: '修改今日新词计划' }));
     let dialog = await screen.findByRole('dialog', { name: '修改今日新词目标' });
     const newInput = within(dialog).getByLabelText('今日新词目标');
     await user.clear(newInput);
     await user.type(newInput, '0');
     await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
+    await waitFor(() => expect(isDisabled(screen.getByRole('button', { name: '调整计划' }))).toBe(false));
+    await user.click(await screen.findByRole('button', { name: '修改今日复习计划' }));
     expect(await screen.findByText('1 / 0')).toBeTruthy();
     expect(screen.getByText('0 / 100')).toBeTruthy();
 
     // 打开今日复习编辑窗后跨过次日凌晨 4:00 日界线 -> 收到 study-date-changed 提示并刷新
-    await user.click(screen.getByRole('button', { name: '修改今日复习计划' }));
     dialog = await screen.findByRole('dialog', { name: '修改今日复习目标' });
     const revInput = within(dialog).getByLabelText('今日复习目标');
     await user.clear(revInput);
@@ -179,10 +181,12 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: '修改今日复习目标' })).toBeNull();
     });
+    await waitFor(() => expect(isDisabled(screen.getByRole('button', { name: '调整计划' }))).toBe(false));
+    await user.click(await screen.findByRole('button', { name: '调整计划' }));
     expect(await screen.findByText('0 / 35')).toBeTruthy();
   });
 
-  it('每日剩余额度为 0 时，若存在已到期巩固任务，仍依据 action 启用开始学习并显示实际可学数', async () => {
+  it('每日剩余额度为 0 时，若存在已到期巩固任务，仍依据 action 启用开始背词并显示实际可学数', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date(2026, 11, 8, 10, 0, 0));
 
@@ -216,11 +220,38 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
 
     renderApp('/');
 
-    expect(await screen.findByText('1 / 1')).toBeTruthy();
+    expect(await screen.findByText(/已到期 1 词 · 今天稍后预计到期 0 词/)).toBeTruthy();
+    expect((await getDailyRecallPlan()).completed.new).toBe(1);
     expect(screen.getByText('到期巩固 1')).toBeTruthy();
     expect(screen.getByText(/今日目标已满，仍有已学词到期可继续巩固/)).toBeTruthy();
-    const startBtn = screen.getByRole('button', { name: '开始学习' }) as HTMLButtonElement;
+    const startBtn = screen.getByRole('button', { name: '开始背词' }) as HTMLButtonElement;
     expect(startBtn.disabled).toBe(false);
+  });
+
+  it('跨本到期预测只统计仍有成员关系的背诵词，同一单词在多个词本只算一次', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 8, 10, 0));
+    await seedDictionary([{ word: 'abandon' }, { word: 'book' }]);
+    const source = await createWordbook('学习词本');
+    await addWordbookWords(source.id, ['word:v1:abandon']);
+    const session = await startRecallSession(source.id);
+    if (session?.state !== 'ready') throw new Error('expected ready session');
+    await rateRecall({ sessionId: session.session.id, operationId: session.current.operationId, rating: 'Good' });
+    const shared = await createWordbook('同词');
+    await addWordbookWords(shared.id, ['word:v1:abandon']);
+    const current = await createWordbook('另一词本');
+    await addWordbookWords(current.id, ['word:v1:book']);
+    await setActiveWordbook(current.id);
+    renderApp('/');
+    expect(await screen.findByText('本词本 · 已到期 0 词 · 今天稍后预计到期 0 词')).toBeTruthy();
+    await updateSettings({ reviewAcrossWordbooks: true });
+    act(() => setVisibility('visible'));
+    expect(await screen.findByText('跨本复习 · 已到期 0 词 · 今天稍后预计到期 1 词')).toBeTruthy();
+    vi.setSystemTime(new Date(2026, 11, 8, 10, 15));
+    act(() => setVisibility('visible'));
+    expect(await screen.findByText('跨本复习 · 已到期 1 词 · 今天稍后预计到期 0 词')).toBeTruthy();
+    expect(screen.getByText('到期巩固 1')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '修改今日新词计划' }).querySelector('strong')?.textContent).toBe('1');
   });
 
   it('前台每 30 秒刷新到期任务，后台不轮询，回到前台立即切换学习日并保留草稿确认', async () => {
@@ -237,12 +268,13 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     renderApp('/');
     const noTasks = await screen.findByRole('button', { name: '暂无任务' });
     expect(isDisabled(noTasks)).toBe(true);
-    expect(screen.getByText('1 / 1')).toBeTruthy();
+    expect(await screen.findByText(/已到期 0 词 · 今天稍后预计到期 1 词/)).toBeTruthy();
+    expect((await getDailyRecallPlan()).completed.new).toBe(1);
 
     vi.setSystemTime(new Date(2026, 11, 8, 3, 55));
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
     expect(await screen.findByText('到期巩固 1')).toBeTruthy();
-    expect(isDisabled(screen.getByRole('button', { name: '开始学习' }))).toBe(false);
+    expect(isDisabled(screen.getByRole('button', { name: '开始背词' }))).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: '修改今日新词计划' }));
     const dialog = within(screen.getByRole('dialog', { name: '修改今日新词目标' }));
@@ -261,7 +293,8 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect((await getDailyRecallPlan()).targets.newWordTarget).toBe(20);
     expect(dialog.getByText(/请确认后再次保存/)).toBeTruthy();
     fireEvent.click(dialog.getByRole('button', { name: '保存计划' }));
-    await screen.findByText('0 / 7');
+    await screen.findByText('已学习 1 / 总数 1');
+    expect((await getDailyRecallPlan()).completed.new).toBe(0);
     expect((await getDailyRecallPlan()).targets.newWordTarget).toBe(7);
   });
 
@@ -274,7 +307,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     if (session?.state !== 'ready') throw new Error('expected ready session');
 
     renderApp('/');
-    expect(await screen.findByRole('button', { name: '继续学习' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: '继续背词' })).toBeTruthy();
 
     let returnA!: () => void;
     let returnB!: () => void;
@@ -292,7 +325,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
       setVisibility('visible');
     });
     await waitFor(() => expect(lateBooks).toEqual([a.id]));
-    expect(screen.queryByRole('button', { name: '继续学习' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '继续背词' })).toBeNull();
     expect(isDisabled(screen.getByRole('button', { name: '正在读取任务…' }))).toBe(true);
 
     fireEvent.click(screen.getByLabelText('切换当前单词本：词本 A'));
@@ -301,7 +334,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     await waitFor(() => expect(lateBooks).toEqual([a.id, b.id]));
     expect(screen.queryByText('已学习 0 / 总数 1')).toBeNull();
     expect(isDisabled(screen.getByRole('button', { name: '词表' }))).toBe(true);
-    expect(screen.queryByRole('button', { name: '继续学习' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '继续背词' })).toBeNull();
 
     await act(async () => { returnA(); });
     expect(screen.queryByText('已学习 0 / 总数 1')).toBeNull();
@@ -313,7 +346,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     act(() => setVisibility('visible'));
     expect(await screen.findByLabelText('切换当前单词本：词本 A')).toBeTruthy();
     expect(await screen.findByText('已学习 0 / 总数 1')).toBeTruthy();
-    expect(isDisabled(screen.getByRole('button', { name: '继续学习' }))).toBe(false);
+    expect(isDisabled(screen.getByRole('button', { name: '继续背词' }))).toBe(false);
   });
 
   it('回到前台使挂起的 A 快照失效，合并可见事件并在重新读取 B 前保持学习入口禁用', async () => {
@@ -323,7 +356,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     await addWordbookWords(a.id, ['word:v1:alpha']);
     await addWordbookWords(b.id, ['word:v1:beta']);
     renderApp('/');
-    expect(isDisabled(await screen.findByRole('button', { name: '开始学习' }))).toBe(false);
+    expect(isDisabled(await screen.findByRole('button', { name: '开始背词' }))).toBe(false);
 
     let releaseA!: () => void;
     let releaseB!: () => void;
@@ -344,40 +377,39 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
       window.dispatchEvent(new Event('pageshow'));
     });
     expect(results).toEqual([a.id]);
-    expect(screen.queryByRole('button', { name: '开始学习' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '开始背词' })).toBeNull();
 
     await act(async () => { releaseA(); });
     await waitFor(() => expect(results).toEqual([a.id, b.id]));
-    expect(screen.queryByRole('button', { name: '开始学习' })).toBeNull();
-    expect(isDisabled(screen.getByRole('button', { name: /背单词/ }))).toBe(true);
+    expect(screen.queryByRole('button', { name: '开始背词' })).toBeNull();
+    expect(isDisabled(screen.getByRole('button', { name: '正在读取任务…' }))).toBe(true);
 
     await act(async () => { releaseB(); });
     await screen.findByLabelText('切换当前单词本：隔离 B');
-    fireEvent.click(await screen.findByRole('button', { name: '开始学习' }));
+    fireEvent.click(await screen.findByRole('button', { name: '开始背词' }));
     await screen.findByRole('heading', { name: 'beta' });
     expect((await db.learningSessions.toArray()).map((session) => session.wordbookId)).toEqual([b.id]);
   });
 
-  it.each(['开始学习', '背单词'])('外部切本发生在点击「%s」前时，拒绝旧启动并刷新首页', async (entry) => {
+  it.each(['鼠标', '键盘'])('外部切本发生在点击「%s」前时，拒绝旧启动并刷新首页', async (entry) => {
     await seedDictionary([{ word: 'alpha' }, { word: 'beta' }]);
     const a = await createWordbook('启动 A');
     const b = await createWordbook('启动 B');
     await addWordbookWords(a.id, ['word:v1:alpha']);
     await addWordbookWords(b.id, ['word:v1:beta']);
     renderApp('/');
-    await screen.findByRole('button', { name: '开始学习' });
-    const button = entry === '开始学习'
-      ? screen.getByRole('button', { name: entry })
-      : screen.getByRole('button', { name: /^背单词/ });
+    await screen.findByRole('button', { name: '开始背词' });
+    const button = screen.getByRole('button', { name: '开始背词' });
     expect(isDisabled(button)).toBe(false);
 
     await setActiveWordbook(b.id);
     expect(screen.getByLabelText('切换当前单词本：启动 A')).toBeTruthy();
-    fireEvent.click(button);
+    if (entry === '键盘') { button.focus(); await userEvent.setup().keyboard('{Enter}'); }
+    else fireEvent.click(button);
     await screen.findByText(/当前学习的单词本已切换/);
     expect(await db.learningSessions.count()).toBe(0);
     await screen.findByLabelText('切换当前单词本：启动 B');
-    fireEvent.click(await screen.findByRole('button', { name: '开始学习' }));
+    fireEvent.click(await screen.findByRole('button', { name: '开始背词' }));
     await screen.findByRole('heading', { name: 'beta' });
     expect((await db.learningSessions.toArray()).map((session) => session.wordbookId)).toEqual([b.id]);
   });
@@ -391,21 +423,21 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     const saved = await startRecallSession(a.id);
     if (!saved) throw new Error('expected saved session');
     renderApp('/');
-    const resume = await screen.findByRole('button', { name: '继续学习' });
+    const resume = await screen.findByRole('button', { name: '继续背词' });
 
     await setActiveWordbook(b.id);
     homeReads.afterRead = () => { throw new Error('homepage read failed'); };
     fireEvent.click(resume);
     await screen.findByText(/当前学习的单词本已切换/);
     await screen.findByRole('button', { name: '重新读取' });
-    expect(screen.queryByRole('button', { name: '继续学习' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '继续背词' })).toBeNull();
     expect(isDisabled(screen.getByRole('button', { name: '暂无任务' }))).toBe(true);
-    expect(isDisabled(screen.getByRole('button', { name: /背单词/ }))).toBe(true);
+    expect(isDisabled(screen.getByRole('button', { name: '修改今日新词计划' }))).toBe(true);
 
     homeReads.afterRead = null;
     await setActiveWordbook(a.id);
     fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
-    fireEvent.click(await screen.findByRole('button', { name: '继续学习' }));
+    fireEvent.click(await screen.findByRole('button', { name: '继续背词' }));
     await screen.findByRole('heading', { name: 'alpha' });
     expect((await db.learningSessions.toArray()).map((session) => session.id)).toEqual([saved.session.id]);
   });

@@ -228,7 +228,7 @@ function SpellingRound({ id }: { id: string }) {
     <NavBar title="拼写练习" showBack={false} trailing={
       <Button compact variant="plain" disabled={busy || savedAwaitingRead || notice?.kind === 'retry'} onClick={exit}>退出练习</Button>
     } />
-    <div className={practice.page}>
+    <div className={`${practice.page} ${styles.round}`}>
       {notice && notice.kind !== 'saved' && <InlineMessage tone="error">
         {notice.message}{staleNotice && notice.synced && !reading && !readError && ' 已同步最新进度。'}
       </InlineMessage>}

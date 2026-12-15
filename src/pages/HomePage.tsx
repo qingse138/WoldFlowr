@@ -1,3 +1,4 @@
+import { PageTools } from '../components/PageTools';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
@@ -8,7 +9,6 @@ import { DictionaryStatusCard } from '../components/DictionaryStatusCard';
 import { EmptyState } from '../components/EmptyState';
 import {
   bookImportPath,
-  bookListPath,
   bookPath,
   describeError,
   formatCount,
@@ -16,9 +16,10 @@ import {
   formatPercent,
   studyPath,
 } from '../components/format';
-import { Icon, type IconName } from '../components/Icon';
+import { Icon } from '../components/Icon';
 import { consolidationFromHome, consolidationPath } from '../components/consolidation-ui';
-import { spellingFromHome, spellingPath } from '../components/spelling-ui';
+import { DailyPlanEditor, type PlanField } from '../components/DailyPlanEditor';
+import { ReviewForecast } from '../components/ReviewForecast';
 import { InlineMessage } from '../components/InlineMessage';
 import { Sheet } from '../components/Sheet';
 import { TextField } from '../components/TextField';
@@ -28,10 +29,6 @@ import { useSettings } from '../hooks/useSettings';
 import { useWordbooks } from '../hooks/useWordbooks';
 import { isBackupReminderDue } from '../services/backup';
 import {
-  DailyRecallPlanError,
-  updateDailyRecallPlan,
-} from '../services/daily-recall-plan';
-import {
   getHomeLearningData,
   listResumableRecallSessions,
   type HomeLearningData,
@@ -40,10 +37,9 @@ import {
 import { RecallError } from '../services/recall-queue';
 import { getRecallSession, startRecallSession } from '../services/recall-sessions';
 import { createWordbook, WordbookError } from '../services/wordbooks';
-import type { StudyDate, WordbookId } from '../types';
+import type { WordbookId } from '../types';
 import styles from './HomePage.module.css';
 
-type PlanField = 'newWordTarget' | 'reviewTarget';
 type HomeQuery = { wordbookId: WordbookId | null; blocked: boolean };
 type HomeSnapshot = {
   query: HomeQuery;
@@ -58,8 +54,6 @@ type HomeRequest = {
 };
 
 const HOME_REFRESH_INTERVAL_MS = 30_000;
-const PLAN_DAY_CHANGED_NOTICE = '已进入新的学习日，已刷新今日计划，请确认后再次保存。';
-
 async function withSettingsRetry<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation();
@@ -93,12 +87,7 @@ export function HomePage() {
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
 
-  const [planDraft, setPlanDraft] = useState<{ field: PlanField; studyDate: StudyDate } | null>(null);
-  const [planInput, setPlanInput] = useState('');
-  const [planError, setPlanError] = useState<string | null>(null);
-  const [planNotice, setPlanNotice] = useState<string | null>(null);
-  const [savingPlan, setSavingPlan] = useState(false);
-  const savingPlanRef = useRef(false);
+  const [editing, setEditing] = useState<PlanField | null>(null);
 
   const activeId = currentBook?.id ?? null;
   const retention = settings?.desiredRetention;
@@ -192,7 +181,7 @@ export function HomePage() {
 
   useEffect(() => {
     const pollIfVisible = () => {
-      if (document.visibilityState === 'visible' && !savingPlanRef.current) {
+      if (document.visibilityState === 'visible') {
         void fetchHomeData();
       }
     };
@@ -217,8 +206,6 @@ export function HomePage() {
   const active = homeData?.wordbook ?? currentBook;
   const homeReady = Boolean(homeData) && pendingQuery !== homeQuery && !homeQuery.blocked;
   const canUseHomeData = () => homeReady && !switchingBookRef.current && requestRef.current?.query !== homeQuery;
-  const editingPlanField = planDraft?.field ?? null;
-
   const handleSelectBook = trackAppWrite(async (bookId: WordbookId) => {
     switchingBookRef.current = true;
     setSwitchingBook(true);
@@ -263,106 +250,20 @@ export function HomePage() {
     }
   });
 
-  const openPlanEditor = (field: PlanField) => {
-    if (!homeData || !canUseHomeData()) return;
-    setPlanDraft({ field, studyDate: homeData.plan.studyDate });
-    setPlanInput(String(homeData.plan.targets[field]));
-    setPlanError(null);
-    setPlanNotice(null);
-  };
-
-  const closePlanEditor = () => {
-    if (savingPlan) return;
-    setPlanDraft(null);
-    setPlanError(null);
-    setPlanNotice(null);
-  };
-
-  const handleSavePlan = trackAppWrite(async (event: FormEvent) => {
-    event.preventDefault();
-    if (!planDraft || !homeData || !canUseHomeData() || savingPlanRef.current) return;
-
-    if (planDraft.studyDate !== homeData.plan.studyDate) {
-      setPlanDraft({ ...planDraft, studyDate: homeData.plan.studyDate });
-      setPlanNotice(PLAN_DAY_CHANGED_NOTICE);
-      return;
-    }
-
-    const trimmed = planInput.trim();
-    if (!/^\d+$/.test(trimmed)) {
-      setPlanError('请输入大于或等于 0 的整数');
-      return;
-    }
-    const parsed = Number(trimmed);
-    if (!Number.isSafeInteger(parsed) || parsed < 0) {
-      setPlanError('请输入大于或等于 0 的整数');
-      return;
-    }
-
-    savingPlanRef.current = true;
-    setSavingPlan(true);
-    setPlanError(null);
-    setPlanNotice(null);
-
-    try {
-      await updateDailyRecallPlan(
-        { [planDraft.field]: parsed },
-        planDraft.studyDate, generation,
-      );
-      await fetchHomeData('invalidate');
-      if (!aliveRef.current) return;
-      const label = planDraft.field === 'newWordTarget' ? '今日新词目标' : '今日复习目标';
-      setPlanDraft(null);
-      showToast(`已将${label}更新为 ${formatCount(parsed)}`);
-    } catch (err: unknown) {
-      if (!aliveRef.current) return;
-      if (err instanceof DailyRecallPlanError && err.code === 'study-date-changed') {
-        const refreshed = await fetchHomeData('invalidate');
-        if (aliveRef.current) {
-          if (refreshed) setPlanDraft({ ...planDraft, studyDate: refreshed.plan.studyDate });
-          setPlanNotice(refreshed ? PLAN_DAY_CHANGED_NOTICE : '学习日已变化，请刷新今日计划后重试。');
-        }
-      } else {
-        setPlanError(describeError(err));
-      }
-    } finally {
-      savingPlanRef.current = false;
-      if (aliveRef.current) {
-        setSavingPlan(false);
-      }
-    }
-  });
-
   const progress = homeData?.progress ?? null;
   const plan = homeData?.plan ?? null;
   const available = homeData?.available ?? null;
+  // Reset words can retain today's credit. Only split the new queue when all
+  // unlearned members must fit, or the queue cannot contain any repeats.
+  const ambiguous = available && plan && progress && progress.unlearned > plan.remaining.new &&
+    available.new > plan.remaining.new;
+  const fresh = available && progress ? (ambiguous ? available.new : Math.min(available.new, progress.unlearned)) : null;
+  const repeats = available && fresh !== null ? available.new - fresh : 0;
   const continuation = homeData?.continuation ?? null;
   const action = homeData?.action ?? 'none';
 
   const progressWidth =
     progress && progress.total > 0 ? Math.min(100, Math.max(0, progress.percent)) : 0;
-
-  let newSubtext = '—';
-  if (plan && available) {
-    if (continuation && continuation.pending.new > 0) {
-      newSubtext = `待继续 ${formatCount(continuation.pending.new)}`;
-    } else if (plan.remaining.new === 0 && available.new > 0) {
-      newSubtext = `到期巩固 ${formatCount(available.new)}`;
-    } else {
-      newSubtext = `可学 ${formatCount(available.new)}`;
-    }
-  }
-
-  let reviewSubtext = '—';
-  if (plan && available) {
-    if (continuation && continuation.pending.review > 0) {
-      reviewSubtext = `待继续 ${formatCount(continuation.pending.review)}`;
-    } else if (plan.remaining.review === 0 && available.review > 0) {
-      reviewSubtext = `到期巩固 ${formatCount(available.review)}`;
-    } else {
-      reviewSubtext = `可学 ${formatCount(available.review)}`;
-    }
-  }
 
   let statusBanner: string | null = null;
   if (continuation?.state === 'awaiting-continuation') {
@@ -375,14 +276,14 @@ export function HomePage() {
     ((plan.remaining.new === 0 && available.new > 0) ||
       (plan.remaining.review === 0 && available.review > 0))
   ) {
-    statusBanner = '今日目标已满，仍有已学词到期可继续巩固';
+    statusBanner = ambiguous ? '今日目标已满，仍有可学习的任务' : '今日目标已满，仍有已学词到期可继续巩固';
   }
 
   let ctaLabel = !homeData && !homeError ? '正在读取任务…' : '暂无任务';
   if (action === 'continue') {
-    ctaLabel = '继续学习';
+    ctaLabel = '继续背词';
   } else if (action === 'start') {
-    ctaLabel = '开始学习';
+    ctaLabel = '开始背词';
   }
 
   const handleStudyAction = trackAppWrite(async () => {
@@ -421,262 +322,58 @@ export function HomePage() {
     }
   });
 
-  const statisticsEntry = {
-    key: 'statistics',
-    icon: 'clock' as const,
-    title: '学习统计',
-    subtitle: '进度、时长与待复习',
-    onClick: () => void navigate('/statistics'),
-  };
-  const quickEntries: ReadonlyArray<{
-    key: string;
-    icon: IconName;
-    title: string;
-    subtitle: string;
-    requiresHome?: boolean;
-    busy?: boolean;
-    onClick: () => void;
-  }> = active
-    ? [
-        {
-          key: 'search',
-          icon: 'search',
-          title: '查单词',
-          subtitle: '词典查询与笔记',
-          onClick: () => void navigate('/search'),
-        },
-        {
-          key: 'books',
-          icon: 'book',
-          title: '单词本',
-          subtitle: '管理与导入词表',
-          onClick: () => void navigate('/books'),
-        },
-        {
-          key: 'study',
-          requiresHome: true,
-          busy: startingStudy,
-          icon: 'play',
-          title: '背单词',
-          subtitle:
-            action === 'continue'
-              ? '继续未完成会话'
-              : action === 'start' && available
-                ? `可学 ${formatCount(available.new + available.review)} 词`
-                : '查看当前任务',
-          onClick: () => void handleStudyAction(),
-        },
-        {
-          key: 'consolidation',
-          icon: 'layers',
-          title: '今日巩固',
-          subtitle: '练习今日已背诵的单词',
-          onClick: () => void navigate(consolidationPath, { state: consolidationFromHome }),
-        },
-        {
-          key: 'spelling',
-          icon: 'edit',
-          title: '单词拼写',
-          subtitle: '释义拼写与英文听写',
-          onClick: () => void navigate(spellingPath, { state: spellingFromHome }),
-        },
-        {
-          key: 'learned',
-          requiresHome: true,
-          icon: 'check',
-          title: '已学习单词',
-          subtitle: progress ? `${formatCount(progress.learned)} 词` : '查看已学',
-          onClick: () => void navigate(bookListPath(active.id, 'learned')),
-        },
-        {
-          key: 'unlearned',
-          requiresHome: true,
-          icon: 'layers',
-          title: '未学习单词',
-          subtitle: progress ? `${formatCount(progress.unlearned)} 词` : '查看未学',
-          onClick: () => void navigate(bookListPath(active.id, 'unlearned')),
-        },
-        statisticsEntry,
-        {
-          key: 'settings',
-          icon: 'gear',
-          title: '设置',
-          subtitle: '记忆保持率与主题',
-          onClick: () => void navigate('/settings'),
-        },
-      ]
-    : [statisticsEntry];
-
-  const editingCompleted =
-    editingPlanField === 'newWordTarget'
-      ? (plan?.completed.new ?? 0)
-      : (plan?.completed.review ?? 0);
-  const displayedPlanNotice = planDraft && plan && planDraft.studyDate !== plan.studyDate
-    ? `编辑时的学习日为 ${planDraft.studyDate}。已进入新的学习日，请确认是否将草稿用于新一天。`
-    : planNotice;
-
   return (
     <div className={styles.page}>
-      <header className={styles.topBar}>
-        {active ? (
-          <>
-            <span className={styles.topCaption}>当前单词本</span>
-            <button
-              type="button"
-              className={styles.bookSwitcher}
-              disabled={switchingBook}
-              aria-label={`切换当前单词本：${active.name}`}
-              onClick={() => setPickerOpen(true)}
-            >
-              <span className={styles.bookSwitcherName}>{active.name}</span>
-              <Icon name="chevronDown" size={20} className={styles.bookSwitcherIcon} />
-            </button>
-          </>
-        ) : (
-          <h1 className={styles.brandTitle}>WordFlow</h1>
-        )}
+      <header className={styles.row}>
+        {active ? <button type="button" className={styles.bookSwitcher} disabled={switchingBook}
+          aria-label={`切换当前单词本：${active.name}`} onClick={() => setPickerOpen(true)}>
+          <span>{active.name}</span><Icon name="chevronDown" size={20} />
+        </button> : <h1>WordFlow</h1>}
+        <PageTools />
       </header>
-
-      {!active && (
-        <button
-          type="button"
-          className={styles.searchTrigger}
-          onClick={() => void navigate('/search')}
-        >
-          <Icon name="search" size={20} className={styles.searchIcon} />
-          <span>查单词</span>
-        </button>
-      )}
 
       {Boolean(booksError) && (
         <InlineMessage tone="error">{describeError(booksError)}</InlineMessage>
       )}
 
       {!loading && active && (
-        <Card variant="hero" className={styles.heroCard}>
-          <div className={styles.heroTop}>
-            <div className={styles.heroTitleGroup}>
-              <span className={styles.heroName}>{active.name}</span>
-              {settings?.reviewAcrossWordbooks && (
-                <span className={styles.scopeBadge}>跨本复习</span>
-              )}
-            </div>
-            <button
-              type="button"
-              className={styles.wordListBtn}
-              disabled={!homeReady}
-              onClick={() => {
-                if (canUseHomeData()) void navigate(bookPath(active.id));
-              }}
-            >
-              <span>词表</span>
-              <Icon name="chevronRight" size={16} />
-            </button>
+        <section className={styles.today}>
+          <div className={styles.row}>
+            <h1>今天</h1>
+            <Button variant="plain" compact disabled={!homeReady} onClick={() => setEditing('newWordTarget')}>调整计划</Button>
           </div>
-
-          <div className={styles.heroProgressBlock}>
-            <div className={styles.heroPercentRow}>
-              <span className={styles.heroPercent}>
-                {progress ? formatPercent(progress.percent, progress.learned) : '…'}
-              </span>
-              <span className={styles.heroPercentLabel}>学习进度</span>
-            </div>
-
-            {progress && (
-              <p className={styles.heroStats}>
-                已学习 {formatCount(progress.learned)} / 总数 {formatCount(progress.total)}
-                {progress.due > 0 ? ` · 待复习 ${formatCount(progress.due)}` : ''}
-              </p>
-            )}
-
-            <div
-              className={styles.heroProgressTrack}
-              role="progressbar"
-              aria-label="单词本学习进度"
-              aria-valuemin={0}
-              aria-valuemax={progress?.total ?? 0}
-              aria-valuenow={progress?.learned ?? 0}
-            >
-              <div
-                className={styles.heroProgressFill}
-                style={{ width: `${progressWidth}%` }}
-              />
-            </div>
-
-            {homeError && (
-              <>
-                <p className={styles.heroError} role="alert">{homeError}</p>
-                <button
-                  type="button"
-                  className={styles.wordListBtn}
-                  disabled={pendingQuery === homeQuery}
-                  onClick={() => void fetchHomeData()}
-                >
-                  重新读取
-                </button>
-              </>
-            )}
-          </div>
-
-          <div className={styles.planGrid}>
-            <button
-              type="button"
-              className={styles.planTile}
-              aria-label="修改今日新词计划"
-              disabled={!homeReady}
-              onClick={() => openPlanEditor('newWordTarget')}
-            >
-              <span className={styles.planLabelRow}>
-                <span className={styles.planLabel}>今日新词</span>
-                <Icon name="edit" size={14} className={styles.planEditIcon} />
-              </span>
-              <span className={styles.planNumbers}>
-                {plan
-                  ? `${formatCount(plan.completed.new)} / ${formatCount(plan.targets.newWordTarget)}`
-                  : '…'}
-              </span>
-              <span className={styles.planSub}>{newSubtext}</span>
-            </button>
-
-            <button
-              type="button"
-              className={styles.planTile}
-              aria-label="修改今日复习计划"
-              disabled={!homeReady}
-              onClick={() => openPlanEditor('reviewTarget')}
-            >
-              <span className={styles.planLabelRow}>
-                <span className={styles.planLabel}>今日复习</span>
-                <Icon name="edit" size={14} className={styles.planEditIcon} />
-              </span>
-              <span className={styles.planNumbers}>
-                {plan
-                  ? `${formatCount(plan.completed.review)} / ${formatCount(plan.targets.reviewTarget)}`
-                  : '…'}
-              </span>
-              <span className={styles.planSub}>{reviewSubtext}</span>
-            </button>
-          </div>
-
-          {statusBanner && (
-            <p className={styles.statusBanner}>{statusBanner}</p>
-          )}
-
-          <button
-            type="button"
-            className={[
-              styles.ctaBtn,
-              action === 'none' ? styles.ctaBtnDisabled : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
-            disabled={!homeReady || startingStudy || action === 'none'}
-            aria-busy={startingStudy || undefined}
-            onClick={() => void handleStudyAction()}
-          >
-            {ctaLabel}
+          <button className={styles.number} disabled={!homeReady} aria-label="修改今日新词计划"
+            onClick={() => setEditing('newWordTarget')}>
+            <strong>{fresh !== null ? formatCount(fresh) : '…'}</strong>{ambiguous ? '个新词任务可学' : '个新词可学'}
+            {repeats > 0 && <span>到期巩固 {repeats}</span>}
           </button>
-        </Card>
+          <button className={styles.review} disabled={!homeReady} aria-label="修改今日复习计划"
+            onClick={() => setEditing('reviewTarget')}>
+            当前可复习 {available ? formatCount(available.review) : '…'} 词
+          </button>
+          {homeData && <ReviewForecast home={homeData} />}
+          {homeError && <InlineMessage tone="error">{homeError}
+            <Button variant="plain" disabled={pendingQuery === homeQuery} onClick={() => void fetchHomeData()}>重新读取</Button>
+          </InlineMessage>}
+          {statusBanner && <p>{statusBanner}</p>}
+          <Button fullWidth className={styles.start} disabled={!homeReady || startingStudy || action === 'none'}
+            aria-busy={startingStudy || undefined} onClick={() => void handleStudyAction()}>{ctaLabel}</Button>
+          <button className={styles.consolidate} onClick={() => void navigate(consolidationPath, { state: consolidationFromHome })}>
+            今日巩固 <Icon name="chevronRight" size={18} />
+          </button>
+          <button className={styles.progress} aria-label="词表" disabled={!homeReady}
+            onClick={() => { if (canUseHomeData()) void navigate(bookPath(active.id)); }}>
+            <span className={styles.row}>
+              <span>{progress && <>已学习 {formatCount(progress.learned)} / 总数 {formatCount(progress.total)}</>}</span>
+              <span>{progress && formatPercent(progress.percent, progress.learned)}</span>
+              <b>查看词表 ›</b>
+            </span>
+            <span className={styles.track} role="progressbar" aria-label="单词本学习进度" aria-valuemin={0}
+              aria-valuemax={progress?.total ?? 0} aria-valuenow={progress?.learned ?? 0}>
+              <span style={{ width: `${progressWidth}%` }} />
+            </span>
+          </button>
+        </section>
       )}
 
       {currentSnapshot && (currentSnapshot.resumable.length > 0 || currentSnapshot.resumeError) && (
@@ -738,31 +435,6 @@ export function HomePage() {
         </Card>
       )}
 
-      {!loading && (
-        <section className={styles.quickGrid} aria-label="快捷入口">
-          {quickEntries.map((entry) => (
-            <button
-              key={entry.key}
-              type="button"
-              className={styles.quickCard}
-              disabled={entry.busy || (entry.requiresHome && !homeReady)}
-              aria-busy={entry.busy || undefined}
-              onClick={() => {
-                if (!entry.requiresHome || canUseHomeData()) entry.onClick();
-              }}
-            >
-              <span className={styles.quickIconWrap}>
-                <Icon name={entry.icon} size={20} />
-              </span>
-              <span className={styles.quickText}>
-                <span className={styles.quickTitle}>{entry.title}</span>
-                <span className={styles.quickSub}>{entry.subtitle}</span>
-              </span>
-            </button>
-          ))}
-        </section>
-      )}
-
       {!loading && !active && (
         <EmptyState
           icon="book"
@@ -777,10 +449,10 @@ export function HomePage() {
       {settings && isBackupReminderDue(settings) && (
         <InlineMessage tone="info">
           {settings.lastBackupAt === null ? '尚无已确认保存的备份。' : '已超过设定的备份提醒间隔。'}
-          {' '}<Link to="/settings">前往设置备份</Link>
+          {' '}<Link to="/settings?panel=backup">前往设置备份</Link>
         </InlineMessage>
       )}
-      <DictionaryStatusCard />
+      <DictionaryStatusCard alertsOnly />
 
       <WordbookPicker
         open={pickerOpen}
@@ -834,42 +506,8 @@ export function HomePage() {
         </form>
       </Sheet>
 
-      <Sheet
-        open={editingPlanField !== null}
-        title={editingPlanField === 'newWordTarget' ? '修改今日新词目标' : '修改今日复习目标'}
-        onClose={closePlanEditor}
-      >
-        <form
-          className={styles.createForm}
-          onSubmit={(event) => void handleSavePlan(event)}
-        >
-          {displayedPlanNotice && <InlineMessage tone="warning">{displayedPlanNotice}</InlineMessage>}
-          {homeData && (
-            <p className={styles.planMeta}>
-              当前学习日：{homeData.plan.studyDate} · 今日已完成 {formatCount(editingCompleted)} 词
-            </p>
-          )}
-          <TextField
-            label={editingPlanField === 'newWordTarget' ? '今日新词目标' : '今日复习目标'}
-            type="number"
-            inputMode="numeric"
-            min={0}
-            step={1}
-            value={planInput}
-            onChange={(event) => {
-              setPlanInput(event.target.value);
-              if (planError) setPlanError(null);
-            }}
-            hint={`修改当天计划不会清除今日已完成记录（已完成 ${formatCount(editingCompleted)}）；计划数小于已完成数时，视为今日该项已完成。`}
-            error={planError ?? undefined}
-            autoFocus
-            disabled={savingPlan}
-          />
-          <Button type="submit" fullWidth busy={savingPlan} disabled={!planInput.trim() || !homeReady}>
-            保存计划
-          </Button>
-        </form>
-      </Sheet>
+      {editing && <DailyPlanEditor initial={editing} recall={homeData?.plan} onClose={() => setEditing(null)}
+        onSaved={() => { setEditing(null); void fetchHomeData('invalidate'); }} />}
     </div>
   );
 }
