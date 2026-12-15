@@ -109,7 +109,7 @@ test('UI-P1-1 词条覆盖层隔离背景，宽度切换保留笔记草稿、筛
   await go(page, pages, '/books');
   const search = page.getByLabel('搜索单词本成员');
   await search.fill('aban');
-  await button(page, '未学习').click();
+  await button(page, /^未学习\s+2$/).click();
   const row = button(page, /^abandon/);
   await expect(button(page, /^ability/)).toHaveCount(0);
   const before = await readLearningData(page);
@@ -136,7 +136,7 @@ test('UI-P1-1 词条覆盖层隔离背景，宽度切换保留笔记草稿、筛
   await page.keyboard.press('Escape');
   await expect(row).toBeFocused();
   await expect(search).toHaveValue('aban');
-  await expect(button(page, '未学习')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, /^未学习\s+2$/)).toHaveAttribute('aria-pressed', 'true');
   await row.click();
   await expect(button(dialog, '添加笔记')).toBeVisible();
   await button(dialog, '返回').click();
@@ -301,8 +301,7 @@ test('UI-P2-3 词条绑定来源本，切本、移出、删除、恢复和旧链
   await button(peer, '新建单词本').click();
   await peer.getByLabel('单词本名称').fill('第二本');
   await button(peer, '创建单词本').click();
-  await button(peer, /^第二本/).click();
-  await expect(peer.getByRole('heading', { name: '第二本' })).toBeVisible();
+  await expect(button(peer, '切换浏览单词本：第二本')).toBeVisible();
   const second = peer.url();
   await button(peer, '导入单词').click();
   await peer.getByRole('radio', { name: '批量粘贴' }).check();
@@ -311,7 +310,7 @@ test('UI-P2-3 词条绑定来源本，切本、移出、删除、恢复和旧链
   await expect(peer.getByText('其中 2 个匹配词典')).toBeVisible();
   await peer.goto(second);
   await button(peer, '单词本更多操作').click();
-  await button(peer, '设为当前单词本').click();
+  await button(peer.getByRole('dialog'), '设为当前学习本').click();
   await expect(peer.getByText('当前学习词本', { exact: true })).toBeVisible();
   const file = await backup(peer, pages);
   const switched = await readLearningData(peer);
@@ -637,7 +636,9 @@ test('UI-P1-1 嵌套选择器隔离笔记草稿，关闭后只按明确操作保
   await button(page, '新建单词本').click();
   await page.getByLabel('单词本名称').fill('目标本');
   await button(page, '创建单词本').click();
-  await expect(button(page, /^目标本/)).toBeVisible();
+  await expect(button(page, '切换浏览单词本：目标本')).toBeVisible();
+  await button(page, '切换浏览单词本：目标本').click();
+  await page.getByRole('dialog', { name: '选择浏览单词本' }).getByRole('option', { name: /手机测试词本/ }).click();
   await button(page, /^abandon/).click();
   const panel = page.locator('aside[aria-label="词条详情"]');
   const trigger = button(panel, '加入其他单词本…');

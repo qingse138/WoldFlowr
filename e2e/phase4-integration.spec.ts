@@ -127,7 +127,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await button(page, '新建单词本').click();
   await page.getByLabel('单词本名称').fill('组合验收共享词本');
   await button(page, '创建单词本').click();
-  await button(page, /^组合验收共享词本/).click();
+  await expect(button(page, '切换浏览单词本：组合验收共享词本')).toBeVisible();
   await button(page, '导入单词').click();
   await page.getByRole('radio', { name: '批量粘贴' }).check();
   await page.getByLabel('粘贴单词列表').fill('abandon, zzqxw');

@@ -340,10 +340,12 @@ describe('多格式单词导入流程', () => {
         .disabled,
     ).toBe(true);
 
-    // Navigate away via main navigation -> Wordbooks -> bookB -> Import while slow import is still pending
+    // Navigate away via main navigation -> Wordbooks -> switch browsing to bookB -> Import while slow import is still pending
     const mainNav = screen.getByRole('navigation', { name: '主导航' });
     await user.click(within(mainNav).getByRole('link', { name: '单词本' }));
-    await user.click(await screen.findByRole('button', { name: /^词本乙/ }));
+    await user.click(await screen.findByRole('button', { name: '切换浏览单词本：词本甲' }));
+    const browserSheet = await screen.findByRole('dialog', { name: '选择浏览单词本' });
+    await user.click(within(browserSheet).getByRole('option', { name: /词本乙/ }));
     await user.click(await screen.findByRole('button', { name: '导入单词' }));
     expect(
       await screen.findByRole('button', { name: '选择目标单词本，当前为 词本乙' }),

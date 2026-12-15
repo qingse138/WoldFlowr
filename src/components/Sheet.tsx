@@ -6,12 +6,14 @@ import styles from './Sheet.module.css';
 export function Sheet({
   open,
   title,
+  busy = false,
   onClose,
   initialFocus,
   children,
 }: {
   open: boolean;
   title: string;
+  busy?: boolean;
   onClose: () => void;
   initialFocus?: RefObject<HTMLElement | null>;
   children: ReactNode;
@@ -19,7 +21,7 @@ export function Sheet({
   const titleId = useId();
 
   const panel = useRef<HTMLDivElement>(null);
-  useModalLayer(panel, { open, onClose, initialFocus });
+  useModalLayer(panel, { open, busy, onClose, initialFocus });
 
   if (!open) {
     return null;
@@ -29,7 +31,7 @@ export function Sheet({
     <div
       className={styles.backdrop}
       onClick={(event) => {
-        if (event.target === event.currentTarget) {
+        if (!busy && event.target === event.currentTarget) {
           onClose();
         }
       }}
@@ -46,7 +48,17 @@ export function Sheet({
           <h2 id={titleId} className={styles.title}>
             {title}
           </h2>
-          <IconButton icon="close" tone="subtle" aria-label="关闭" onClick={onClose} />
+          <IconButton
+            icon="close"
+            tone="subtle"
+            aria-label="关闭"
+            disabled={busy}
+            onClick={() => {
+              if (!busy) {
+                onClose();
+              }
+            }}
+          />
         </div>
         <div className={styles.body}>{children}</div>
       </div>

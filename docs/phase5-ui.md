@@ -145,3 +145,46 @@
 - **生产 PWA 统计回归（Chromium）**：`e2e/statistics.spec.ts` **11/11 通过**，`e2e/phase4-integration.spec.ts` **2 通过、1 跳过**（缺历史归档环境变量），覆盖 320×568、390×844、820×1180、1180×820、1440×900 五种视口零横向溢出与全表零写入。
 - **生产 PWA 统计回归（WebKit）**：`e2e/statistics.spec.ts` **11/11 通过**（0 失败、0 跳过），覆盖真实 Service Worker、离线重开、读取失败重试、快速往返、全量恢复、大词本/混合流水与五视口溢出验证。
 
+## 阶段五：单词本与词表信息架构及交互完善验收
+
+2026-12-15，基于最新已核实 `main`（`d4ea4651546e9c3e5db134d13c89810f701bd218`，PR #18 已合并，CI `49568594726` 与 Pages `49568594549` 均成功）在独立分支 `ag/wordbook-ui-refinement` 完成第二批任务。全程仅通过既有前端服务接口实现，未修改 FSRS-6、Dexie v3、备份格式 v4、13 张用户逻辑表、持久代次机制、公共接口、统计模块或项目依赖。
+
+### 核心交互与信息架构
+
+- **紧凑浏览词本选择器（`WordbooksPage` + `WordbookBrowserSheet`）**：移除 `/books` 顶部平铺词本列表，改为单行紧凑「浏览词本选择器 + 新建词本」栏；默认浏览当前学习词本，切换浏览词本通过 `/books?book=<id>` 原地切换，减少重复进入同一词表的层级，并完整保留 `/books/:bookId` 深链接及统计页「查看词表」跳转兼容；浏览非当前本绝不自动修改 `activeWordbookId`，顶部清晰区分「当前学习词本」与「仅浏览（附当前学习本名称）」并提供显式「设为当前学习本」按钮；词本数量 `>= 5` 时选择器与复制/移动目标本选择器自动启用名称搜索与独立滚动；保留重命名、复制、删除管理入口（位于「单词本更多操作」菜单），删除浏览本、当前学习本或最后一本均安全回退；修复新建词本在异步提交完成前离开 `/books` 时卸载后误导航的竞态。
+- **紧凑进度概览与词表优先**：顶部卡片紧凑展示词本状态、总词数、背诵进度条与拼写进度条，使词表在 320px–1440px 下居于页面主体位置；保留导入单词（涵盖手动单条添加、批量粘贴、TXT/CSV/JSON）、新建自定义词条、查词（页首 `PageTools` 与二级页 `NavBar`）及批量选择入口。
+- **分层筛选系统与计数口径**：保留全部八种筛选与五种排序（升降序）；主栏优先展示高频的「全部 / 已学习 / 未学习」并直接复用 `WordbookStats` 的准确计数；其余五项收拢至可展开的「更多筛选」次级面板（按「背诵：待复习 / 已熟练」与「拼写：未拼写 / 已拼写 / 拼写错误」分组，深链接 `?filter=` 自动展开），其中「未拼写 / 已拼写」复用 `WordbookStats` 准确计数，「待复习 / 已熟练 / 拼写错误」不通过分页条数伪造计数；搜索时清晰标注「共匹配 X 条 · 当前搜索结果（上方分类数字为全本统计）」。
+- **批量操作完善与选择隔离**：选择模式新增「全选当前已加载」「清空选择」及「已选 / 已加载 / 共匹配」计数，存在未加载项时显式声明全选仅作用于已加载项；底部工具栏明确标注来源词本并保留学习所选、提前复习、拼写所选、复制到…、移动到…、重置背诵、移出七项既有能力（本轮不实现拼写状态重置）；搜索、筛选、排序、切本、删除成员及读取失败均严格隔离选择状态，所有写操作保持来源/目标本绑定、危险操作确认及持久数据代次校验。
+- **多端响应式与状态保持**：覆盖 `320×568`、`390×844`、`820×1180`、`1180×820`、`1440×900` 五种视口与深色模式，全视口零横向溢出、交互控件满足 44px 触控要求；手机端从词条详情返回保留搜索、筛选、排序、已加载分页与滚动位置；平板横屏及桌面保留词表+详情双栏，宽窄屏转换复用既有 `useModalLayer` 隔离保护。
+
+### 只读统计边界登记（未修改公共接口）
+
+- `WordbookStats` 当前仅提供 `total`、`learned`、`unlearned`、`practiced`、`unpracticed` 五项准确计数，不包含「待复习（`due`）」「已熟练（`mastered`）」「拼写错误（`spellingIncorrect`）」的全词本计数。按本轮边界要求，前端不修改服务接口，也不以当前已加载分页条数伪造上述三类全本计数；选中该三类筛选后通过 `listLearningWords` 返回的精确 `page.total` 在列表上方展示「共匹配 X 条」。
+
+### 生产构建截图（22 张）
+
+执行 `npm run build` 后运行 `node e2e/wordbook-screenshots.mjs`（使用随应用分发的真实 ECDICT 词典与真实生产预览，检查每张截图零横向溢出及零页面异常），截图保存于 `docs/screenshots/wordbook-refinement/`：
+
+| 场景 | 320 × 568 | 390 × 844 | 820 × 1180 | 1180 × 820 | 1440 × 900 |
+| --- | --- | --- | --- | --- | --- |
+| 少量词本（默认当前本） | [320x568](screenshots/wordbook-refinement/320x568-few-books.png) | [390x844](screenshots/wordbook-refinement/390x844-few-books.png) | [820x1180](screenshots/wordbook-refinement/820x1180-few-books.png) | [1180x820](screenshots/wordbook-refinement/1180x820-few-books.png) | [1440x900](screenshots/wordbook-refinement/1440x900-few-books.png) |
+| 仅浏览非当前学习本 | — | [390x844](screenshots/wordbook-refinement/390x844-browsing-non-active.png) | — | — | [1440x900](screenshots/wordbook-refinement/1440x900-browsing-non-active.png) |
+| 大量词本（12 本首屏词表） | — | [390x844](screenshots/wordbook-refinement/390x844-many-books-list.png) | — | — | — |
+| 大量词本选择器（搜索+滚动） | — | [390x844](screenshots/wordbook-refinement/390x844-many-books-selector.png) | — | — | [1440x900](screenshots/wordbook-refinement/1440x900-many-books-selector.png) |
+| 展开次级筛选（八种筛选） | — | [390x844](screenshots/wordbook-refinement/390x844-filters-expanded.png) | [820x1180](screenshots/wordbook-refinement/820x1180-filters-expanded.png) | — | — |
+| 搜索结果与全本计数区分 | — | [390x844](screenshots/wordbook-refinement/390x844-search-distinct.png) | — | — | — |
+| 批量全选当前已加载与操作栏 | [320x568](screenshots/wordbook-refinement/320x568-batch-select.png) | [390x844](screenshots/wordbook-refinement/390x844-batch-select.png) | — | — | [1440x900](screenshots/wordbook-refinement/1440x900-batch-select.png) |
+| 词条详情（覆盖/双栏） | — | [390x844](screenshots/wordbook-refinement/390x844-word-detail.png) | — | [1180x820](screenshots/wordbook-refinement/1180x820-word-detail-split.png) | [1440x900](screenshots/wordbook-refinement/1440x900-word-detail-split.png) |
+| 深色 · 单词本（12 本） | — | [390x844](screenshots/wordbook-refinement/390x844-dark-books.png) | — | — | — |
+| 深色 · 批量选择 | — | [390x844](screenshots/wordbook-refinement/390x844-dark-batch.png) | — | — | — |
+| 深色 · 词条双栏 | — | — | — | — | [1440x900](screenshots/wordbook-refinement/1440x900-dark-detail-split.png) |
+
+### 自动化验证结果
+
+- **Vitest 单元与集成测试**：`npm test` 全部通过（47 个测试文件 **361/361 通过**，保留原有 354 项业务测试，新增 7 项单词本专题测试覆盖多本紧凑浏览、多本搜索、显式设为当前学习本、统计跳转不切本、删除回退、八种筛选与计数口径、全选当前已加载与清空选择、切本/筛选隔离、深链接与前进后退、恢复后旧代次拒绝及 13 表零写入）。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite 生产包 + Service Worker 预缓存 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**。
+- **生产 PWA 单词本专项回归（Chromium + WebKit）**：`e2e/wordbook-refinement.spec.ts` **双端 10/10 通过**（Chromium 5/5、WebKit 5/5，0 失败、0 跳过），覆盖真实 Service Worker 与 IndexedDB 下的多本浏览与搜索、统计进非当前本、13 表及持久代次零写入、显式切换仅改 `settings`、八种筛选、手机详情返回滚动恢复、删除回退、全选 50/55 范围约束、批量隔离、无广播恢复旧代次拒绝及五视口 44px 触控与深色模式。
+- **生产 PWA 关联回归**：`e2e/phase5-ui.spec.ts` **双端 20/20 通过**（Chromium 10/10、WebKit 10/10）；Chromium 跨模块涉词本回归 `e2e/phase4-integration.spec.ts`（非历史归档 2/2）、`e2e/custom-word-save.spec.ts`（14/14）、`e2e/spelling-ui.spec.ts`（涉切本/删本/续练 4/4）全部通过，均 0 失败、0 跳过。
+
+

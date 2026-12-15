@@ -68,14 +68,16 @@ describe('完整词表：筛选、排序、异步竞态、指定词学习、提�
     renderApp('/books');
     const search = await screen.findByLabelText('搜索单词本成员');
     await user.type(search, 'app');
-    await user.click(screen.getByRole('button', { name: '未学习' }));
+    await user.click(screen.getByRole('button', { name: /^未学习\s+2$/ }));
     await user.click(await screen.findByRole('button', { name: /^apple/ }));
     const detail = within(await screen.findByRole('complementary', { name: '词条详情' }));
     await user.click(await detail.findByRole('button', { name: '返回' }));
     expect((screen.getByLabelText('搜索单词本成员') as HTMLInputElement).value).toBe('app');
-    expect(screen.getByRole('button', { name: '未学习' }).getAttribute('aria-pressed')).toBe('true');
-    await user.click(screen.getByRole('button', { name: /^另一本/ }));
-    expect(await screen.findByText('仅浏览')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^未学习\s+2$/ }).getAttribute('aria-pressed')).toBe('true');
+    await user.click(screen.getByRole('button', { name: '切换浏览单词本：学习本' }));
+    const selectorDialog = await screen.findByRole('dialog', { name: '选择浏览单词本' });
+    await user.click(within(selectorDialog).getByRole('option', { name: /另一本/ }));
+    expect(await screen.findByText('仅浏览 · 另一本')).toBeTruthy();
     expect((await getSettings()).activeWordbookId).toBe(first.id);
   });
 
@@ -140,10 +142,10 @@ describe('完整词表：筛选、排序、异步竞态、指定词学习、提�
     };
 
     const filterGroup = screen.getByRole('group', { name: '词表状态筛选' });
-    await user.click(within(filterGroup).getByRole('button', { name: '已学习' }));
+    await user.click(within(filterGroup).getByRole('button', { name: /^已学习\s+1$/ }));
     await waitFor(() => expect(resolveSlowLearned).toBeTypeOf('function'));
 
-    await user.click(within(filterGroup).getByRole('button', { name: '未学习' }));
+    await user.click(within(filterGroup).getByRole('button', { name: /^未学习\s+2$/ }));
     expect(await screen.findByText('apple')).toBeTruthy();
     expect(screen.queryByText('zebra')).toBeNull();
 
