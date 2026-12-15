@@ -2,6 +2,7 @@
 
 ## 当前进度
 
+- **正式交接与产品盘点（分支 `ag/design-handover`，基线 `5004460559ef86dbf0896aa5d02c8d255a7b57b6`）**：项目经理已审核接手报告，正式批准 Antigravity 接替 Codex 担任主要开发者（ChatGPT 担任项目经理与技术协调员，用户担任产品负责人）。已核实 PR #15、PR #16 均已合并，最新 main CI（`49483606820`）与 Pages 部署（`49483606767`）全部成功。本分支仅包含文档归档与盘点：归档 [DESIGN_HANDOVER.md](DESIGN_HANDOVER.md)、[WordFlow-UX.pdf](docs/design/WordFlow-UX.pdf) 与 [WordFlow-UX.html](docs/design/WordFlow-UX.html)（经 SHA-256 核验与原始交接包字节完全一致，不含隐私、密钥或未授权资料），同步 [AGENTS.md](AGENTS.md) 角色与必读交接说明，并输出全产品功能完整性与体验差距盘点 [docs/product-gap-analysis.md](docs/product-gap-analysis.md)（重点分析学习统计信息架构与拆页方案，将单独词本导出与学习记录导出明确归为原始遗留未实现需求）。未修改 `SPEC.md` 或任何产品代码，旧版界面描述冲突继续保留在本文件「待确认」中。
 - PR #15 已结案并合并至 main，批准的 HEAD 为 `4eb3cbad316ceedaaf3d60e285f2f31785d140c1`，合并提交为 `e936f1df73ddc18455b2c6b7cfe25de6c2324cdd`。main [CI 49481741343](https://github.com/qingse138/WoldFlowr/actions/runs/49481741343) 成功，[Pages 49481741295](https://github.com/qingse138/WoldFlowr/actions/runs/49481741295) 构建和部署成功（部署 ID `8559540991`）。线上 Chromium 打开设置深链接返回 HTTP 200，构建标识与应用合并提交一致。
 - 项目经理已确认嵌套模态修复。因用户额度限制，经用户明确授权取消最终额外独立复验。开发端双浏览器各 4 项 P1、各 6 项关联回归通过，逐值比对 13 表与持久代次。唯有主动保存、加入或评分才出现预期写入。首轮焦点断言失败及查词测试偶发异常见原报告和 PR CI。
 - [PROJECT_HANDOVER.md](PROJECT_HANDOVER.md) 供 Antigravity 接手。本轮范围到首轮 UI 发布及交接为止。5C、最终主题、真机验收和技术债按交接文档登记。

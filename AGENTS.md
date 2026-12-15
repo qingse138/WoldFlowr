@@ -1,8 +1,8 @@
 # 协作规则
-开工前先读 SPEC.md、AGENTS.md、INTERFACES.md、PROGRESS.md。
+开工前先读 SPEC.md、AGENTS.md、INTERFACES.md、PROGRESS.md、PROJECT_HANDOVER.md 和 DESIGN_HANDOVER.md（设计参考稿见 `docs/design/WordFlow-UX.pdf` 与 `docs/design/WordFlow-UX.html`）。
 
 ## 维护与分层
-- Codex 统一负责开发、修复、测试和交付。
+- Antigravity 接替 Codex，当前担任主要开发者，统一负责开发、修复、测试和交付；ChatGPT 担任项目经理与技术协调员；用户担任产品负责人。
 - 核心层：src/db/、src/services/、src/lib/、src/types/ 及对应测试。
 - 界面层：src/pages/、src/components/、src/hooks/、src/styles/、src/App.tsx 及对应测试。界面通过服务接口访问数据。
 - 按 SPEC 第十四节和 PROGRESS.md 中已确认的阶段顺序推进。3A 之后依次为 2I 今日巩固前端、3B 拼写前端、4A 统计、4B 综合验收、阶段 5 统一 UI 设计与替换。核心服务独立于 React、页面和路由，每个核心模块交付时验证服务、真实持久存储及调用入口的集成。非紧急体验优化留在阶段 5。
