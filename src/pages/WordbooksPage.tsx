@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useNavigate, useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
 import { describeError, formatCount } from '../components/format';
@@ -14,7 +14,7 @@ import { WordbookBrowserSheet } from '../components/WordbookBrowserSheet';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useWordbooks } from '../hooks/useWordbooks';
 import { trackAppWrite } from '../lib/app-writes';
-import { createWordbook } from '../services/wordbooks';
+import { createWordbook, getActiveWordbook } from '../services/wordbooks';
 import type { Wordbook } from '../types';
 import { WordbookDetail } from './WordbookDetailPage';
 import styles from './WordbooksPage.module.css';
@@ -22,6 +22,7 @@ import styles from './WordbooksPage.module.css';
 export function WordbooksPage() {
   const generation = useDataGeneration();
   const navigate = useNavigate();
+  const location = useLocation();
   const { books, active, loading, error, refresh } = useWordbooks();
   const [params] = useSearchParams();
   const sourceId = params.get('book');
@@ -36,6 +37,11 @@ export function WordbooksPage() {
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
   const aliveRef = useRef(true);
+  const locationSignature = `${location.key}|${location.pathname}|${location.search}`;
+  const locationSignatureRef = useRef(locationSignature);
+  locationSignatureRef.current = locationSignature;
+  const sourceIdRef = useRef(sourceId);
+  sourceIdRef.current = sourceId;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -70,18 +76,33 @@ export function WordbooksPage() {
     }
     if (creating || creatingRef.current) return;
 
-    const hadBooks = books.length > 0;
+    const intentLocation = locationSignatureRef.current;
+    const hadExplicitSource = Boolean(sourceIdRef.current);
     creatingRef.current = true;
     setCreating(true);
     setCreateError(null);
     try {
       const created = await createWordbook(trimmed, generation);
-      await refresh();
+      const [, currentActive] = await Promise.all([
+        refresh(),
+        getActiveWordbook().catch(() => null),
+      ]);
       if (!aliveRef.current) return;
       setNewName('');
       setCreateOpen(false);
       showToast(`已创建「${created.name}」`);
-      if (hadBooks) {
+
+      // Only update browsing route if the user has not navigated elsewhere
+      // (e.g. via browser back/forward or query param switch) while creation was in flight.
+      if (locationSignatureRef.current !== intentLocation) {
+        return;
+      }
+
+      if (currentActive?.id === created.id) {
+        if (hadExplicitSource) {
+          void navigate('/books');
+        }
+      } else {
         void navigate(`/books?book=${encodeURIComponent(created.id)}`);
       }
     } catch (err: unknown) {
@@ -104,7 +125,7 @@ export function WordbooksPage() {
         <InlineMessage tone="error">{describeError(error)}</InlineMessage>
       )}
 
-      {!loading && books.length === 0 && (
+      {!loading && !error && books.length === 0 && !sourceId && (
         <EmptyState
           icon="book"
           title="还没有单词本"
@@ -166,6 +187,7 @@ export function WordbooksPage() {
       <Sheet
         open={createOpen}
         title="新建单词本"
+        busy={creating}
         onClose={() => {
           if (!creating) {
             setCreateOpen(false);

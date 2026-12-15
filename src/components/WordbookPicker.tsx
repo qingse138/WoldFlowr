@@ -47,12 +47,23 @@ export function WordbookPicker({
   const [error, setError] = useState<string | null>(null);
   const firstOption = useRef<HTMLButtonElement>(null);
   const busyRef = useRef(false);
+  const aliveRef = useRef(true);
+
+  const busy = Boolean(selectingId) || creating;
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
       void refresh();
     } else {
       setSearchQuery('');
+      setError(null);
     }
   }, [open, refresh]);
 
@@ -61,12 +72,26 @@ export function WordbookPicker({
     [books, excludeId],
   );
   const showSearch = visibleBooks.length >= SEARCH_THRESHOLD;
-  const trimmedSearch = searchQuery.trim();
+  const effectiveSearch = showSearch ? searchQuery.trim() : '';
+
+  useEffect(() => {
+    if (!showSearch && searchQuery !== '') {
+      setSearchQuery('');
+    }
+  }, [showSearch, searchQuery]);
+
   const filteredBooks = useMemo(() => {
-    if (!trimmedSearch) return visibleBooks;
-    const lower = trimmedSearch.toLowerCase();
+    if (!effectiveSearch) return visibleBooks;
+    const lower = effectiveSearch.toLowerCase();
     return visibleBooks.filter((book) => book.name.toLowerCase().includes(lower));
-  }, [visibleBooks, trimmedSearch]);
+  }, [visibleBooks, effectiveSearch]);
+
+  const handleClose = () => {
+    if (busy || busyRef.current) {
+      return;
+    }
+    onClose();
+  };
 
   const handleSelect = trackAppWrite(async (book: Wordbook) => {
     if (selectingId || creating || busyRef.current) {
@@ -77,12 +102,18 @@ export function WordbookPicker({
     setError(null);
     try {
       await onSelect(book);
-      onClose();
+      if (aliveRef.current) {
+        onClose();
+      }
     } catch (err: unknown) {
-      setError(describeError(err));
+      if (aliveRef.current) {
+        setError(describeError(err));
+      }
     } finally {
       busyRef.current = false;
-      setSelectingId(null);
+      if (aliveRef.current) {
+        setSelectingId(null);
+      }
     }
   });
 
@@ -102,25 +133,40 @@ export function WordbookPicker({
     try {
       const created = await createWordbook(trimmed, generation);
       await refresh();
+      if (!aliveRef.current) return;
       setNewName('');
       await onSelect(created);
-      onClose();
+      if (aliveRef.current) {
+        onClose();
+      }
     } catch (err: unknown) {
-      setError(describeError(err));
+      if (aliveRef.current) {
+        setError(describeError(err));
+      }
     } finally {
       busyRef.current = false;
-      setCreating(false);
+      if (aliveRef.current) {
+        setCreating(false);
+      }
     }
   });
 
   return (
-    <Sheet initialFocus={showSearch ? undefined : firstOption} open={open} title={title} onClose={onClose}>
+    <Sheet
+      initialFocus={showSearch ? undefined : firstOption}
+      open={open}
+      title={title}
+      busy={busy}
+      onClose={handleClose}
+    >
       {subtitle && <p className={styles.subtitle}>{subtitle}</p>}
 
       {showSearch && (
         <SearchField
           value={searchQuery}
-          onChange={setSearchQuery}
+          onChange={(next) => {
+            if (!busy) setSearchQuery(next);
+          }}
           placeholder="搜索目标单词本"
           aria-label="搜索单词本"
         />
@@ -138,7 +184,7 @@ export function WordbookPicker({
                 type="button"
                 role="option"
                 aria-selected={isSelected}
-                disabled={Boolean(selectingId) || creating}
+                disabled={busy}
                 className={styles.item}
                 onClick={() => void handleSelect(book)}
               >
@@ -151,8 +197,18 @@ export function WordbookPicker({
             );
           })}
         </div>
-      ) : visibleBooks.length > 0 ? (
-        <div className={styles.empty}>没有匹配「{trimmedSearch}」的单词本</div>
+      ) : visibleBooks.length > 0 && effectiveSearch ? (
+        <div className={styles.empty}>
+          <p>没有匹配「{effectiveSearch}」的单词本</p>
+          <Button
+            variant="secondary"
+            compact
+            disabled={busy}
+            onClick={() => setSearchQuery('')}
+          >
+            清空搜索
+          </Button>
+        </div>
       ) : (
         <div className={styles.empty}>{emptyHint}</div>
       )}
@@ -168,10 +224,10 @@ export function WordbookPicker({
                 setNewName(event.target.value);
                 if (error) setError(null);
               }}
-              disabled={creating}
+              disabled={busy}
               className={styles.createInput}
             />
-            <Button type="submit" busy={creating} disabled={!newName.trim() || Boolean(selectingId)}>
+            <Button type="submit" busy={creating} disabled={!newName.trim() || busy}>
               创建
             </Button>
           </div>

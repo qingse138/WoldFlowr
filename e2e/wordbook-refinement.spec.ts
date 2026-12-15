@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { buildRealDictFixture } from './dict-fixture';
 import { test, type PagesFixture } from './pwa-server';
-import { createBook, readLearningData, software } from './pwa-ui';
+import { createBook, lockStore, readLearningData, releaseStore, software } from './pwa-ui';
 import type { BackupTables } from '../src/types/backup';
 
 test.use({ actionTimeout: 15_000 });
@@ -450,4 +450,280 @@ test('五种视口（320×568 至 1440×900）与深色模式零横向溢出、4
   await expect(modalDetail).toHaveCount(0);
 
   await expectZeroWrites(page, before);
+});
+
+test('P1-1 生产 PWA：分页锁定期间禁止选区与批量提交、选区收缩仅复制剩余项，且 missing > 0 如实提示并校验 13 表', async ({ page, pages }) => {
+  await setupWithFixture(page, pages);
+  await seedManyBooksAndWords(page, { extraBooks: 1, mainBookWordCount: 55 });
+
+  // Under unlearned filter there are 53 words (item03..item55), so first page loads 50 and 3 remain
+  await go(page, pages, '/books?filter=unlearned');
+  await expect(button(page, /^item03/)).toBeVisible();
+
+  await button(page, '选择').click();
+  await page.getByRole('checkbox', { name: /^item03/ }).click();
+  await page.getByRole('checkbox', { name: /^item04/ }).click();
+  await expect(page.getByText('已选 2', { exact: true })).toBeVisible();
+
+  // Simulate another tab learning item03 in user3_recallCards before page 2 reads,
+  // then hold wordbookMembers store lock so pagination read stays deterministically in flight
+  await page.evaluate((baseTime) => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction(['user3_recallCards'], 'readwrite');
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.objectStore('user3_recallCards').put({
+        wordId: 'word:v1:item03',
+        firstLearnedAt: baseTime,
+        learningCount: 1,
+        reviewCount: 0,
+        fsrs: {
+          state: 'learning',
+          dueAt: baseTime + 600_000,
+          lastReviewAt: baseTime,
+          stability: 1,
+          difficulty: 5,
+          elapsedDays: 0,
+          scheduledDays: 0,
+          learningSteps: 1,
+          reps: 1,
+          lapses: 0,
+        },
+      });
+    };
+  }), at);
+
+  await lockStore(page, 'wordbookMembers');
+  await button(page, /加载更多（已显示 50 \/ 53）/).click();
+
+  // While pagination is in flight, checkboxes, select-all, clear and all 7 batch actions MUST be disabled
+  await expect(page.getByRole('checkbox', { name: /^item05/ })).toBeDisabled();
+  await expect(button(page, '全选当前已加载')).toBeDisabled();
+  await expect(button(page, '清空选择')).toBeDisabled();
+  for (const label of ['学习所选', '提前复习', '拼写所选', '复制到…', '移动到…', '重置背诵', '移出']) {
+    await expect(button(page, label)).toBeDisabled();
+  }
+
+  await releaseStore(page);
+
+  // Prefix re-read detects total 52 !== 53 -> drops item03 and shrinks selection to 1 (item04 ONLY)
+  await expect(page.getByText('已选 1', { exact: true })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /^item03/ })).toHaveCount(0);
+  await expect(page.getByRole('checkbox', { name: /^item04/ })).toHaveAttribute('aria-checked', 'true');
+
+  const beforeCopy = await readLearningData(page);
+  await button(page, '复制到…').click();
+  const copyDialog = page.getByRole('dialog', { name: '复制到其他单词本' });
+  await expect(copyDialog.getByText('来源词本：「手机测试词本」· 已选 1 个单词')).toBeVisible();
+  await copyDialog.getByRole('option', { name: /考研翻译专题/ }).click();
+  await expect(page.getByRole('status').filter({ hasText: /已复制 1 个单词到「考研翻译专题」/ })).toBeVisible();
+
+  const afterCopy = await readLearningData(page);
+  expect(afterCopy.generation).toBe(beforeCopy.generation);
+  expect(changedTables(beforeCopy, afterCopy)).toEqual(['wordbookMembers']);
+  const destWords = rows(afterCopy, 'wordbookMembers')
+    .filter((m) => m.wordbookId === 'wb-extra-01')
+    .map((m) => m.wordId)
+    .sort();
+  expect(destWords).toEqual(['word:v1:ability', 'word:v1:item04']);
+
+  // Move with external member deletion right before confirmation -> reports missing > 0 and exact moved count
+  await button(page, '选择').click();
+  await page.getByRole('checkbox', { name: /^item05/ }).click();
+  await page.getByRole('checkbox', { name: /^item06/ }).click();
+  await button(page, '移动到…').click();
+  const movePicker = page.getByRole('dialog', { name: '移动到其他单词本' });
+  await movePicker.getByRole('option', { name: /考研翻译专题/ }).click();
+  const moveConfirm = page.getByRole('dialog', { name: '移动单词' });
+  await expect(moveConfirm).toBeVisible();
+
+  const mainBookId = rows(afterCopy, 'settings')[0].activeWordbookId!;
+  await page.evaluate((bookId) => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction(['user3_wordbookMembers'], 'readwrite');
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.objectStore('user3_wordbookMembers').delete([bookId, 'word:v1:item05']);
+    };
+  }), mainBookId);
+
+  const beforeMove = await readLearningData(page);
+  await button(moveConfirm, '确认移动').click();
+  await expect(
+    page.getByRole('status').filter({ hasText: /已移动 1 个到「考研翻译专题」.*已从本单词本移出 1 个.*另有 1 个已不在来源词本中/ }),
+  ).toBeVisible();
+
+  const afterMove = await readLearningData(page);
+  expect(afterMove.generation).toBe(beforeMove.generation);
+  expect(changedTables(beforeMove, afterMove)).toEqual(['wordbookMembers']);
+  const destAfterMove = rows(afterMove, 'wordbookMembers')
+    .filter((m) => m.wordbookId === 'wb-extra-01')
+    .map((m) => m.wordId)
+    .sort();
+  expect(destAfterMove).toEqual(['word:v1:ability', 'word:v1:item04', 'word:v1:item06']);
+});
+
+test('P2-1 & P2-3 生产 PWA：跨标签页改名/删本同步、5→4 阈值清空旧搜索与零误切学习本', async ({ page, context, pages }) => {
+  await setupWithFixture(page, pages);
+  // 1 main + 4 extra = 5 total books (exact search threshold)
+  await seedManyBooksAndWords(page, { extraBooks: 4, mainBookWordCount: 4 });
+  await page.reload();
+
+  await go(page, pages, '/books?book=wb-extra-04');
+  await expect(button(page, '切换浏览单词本：考研翻译专题')).toBeVisible();
+  await expect(page.getByText('仅浏览 · 考研翻译专题')).toBeVisible();
+
+  const initialState = await readLearningData(page);
+  const activeBookId = rows(initialState, 'settings')[0].activeWordbookId!;
+
+  // Enter select mode and select ability so sticky bar displays source book name
+  await button(page, '选择').click();
+  await page.getByRole('checkbox', { name: /^ability/ }).click();
+  await expect(page.getByText('来源词本：「考研翻译专题」 · 已选 1 项')).toBeVisible();
+
+  // Tab B renames wb-extra-04
+  const tabB = await context.newPage();
+  await tabB.clock.setFixedTime(at);
+  await go(tabB, pages, '/books?book=wb-extra-04');
+  await button(tabB, '单词本更多操作').click();
+  await button(tabB.getByRole('dialog'), '重命名').click();
+  const renameDialog = tabB.getByRole('dialog', { name: '重命名单词本' });
+  await renameDialog.getByLabel('新名称').fill('考研翻译同步名');
+  await button(renameDialog, '保存名称').click();
+  await expect(renameDialog).toHaveCount(0);
+
+  // Back in Tab A: open browser selector (5 books -> search visible), verify rename synced & test empty search clear
+  await button(page, '切换浏览单词本：考研翻译专题').click();
+  const sheet = page.getByRole('dialog', { name: '选择浏览单词本' });
+  await expect(sheet.getByRole('option', { name: /考研翻译同步名/ })).toBeVisible();
+  await sheet.getByLabel('搜索单词本').fill('无此词本');
+  await expect(sheet.getByText('没有匹配「无此词本」的单词本')).toBeVisible();
+  await button(sheet, '清空搜索').click();
+  await expect(sheet.getByRole('option')).toHaveCount(5);
+
+  // Filter down to 考研翻译同步名, then close and verify detail & sticky bar synced without changing activeWordbookId
+  await sheet.getByLabel('搜索单词本').fill('考研翻译同步名');
+  await expect(sheet.getByRole('option')).toHaveCount(1);
+  await button(sheet, '关闭').click();
+
+  await expect(button(page, '切换浏览单词本：考研翻译同步名')).toBeVisible();
+  await expect(page.getByText('仅浏览 · 考研翻译同步名')).toBeVisible();
+  await expect(page.getByText('来源词本：「考研翻译同步名」 · 已选 1 项')).toBeVisible();
+  expect(rows(await readLearningData(page), 'settings')[0].activeWordbookId).toBe(activeBookId);
+
+  // Tab B deletes wb-extra-04 -> total books drops 5 -> 4
+  await button(tabB, '单词本更多操作').click();
+  await button(tabB.getByRole('dialog'), '删除单词本').click();
+  await button(tabB.getByRole('dialog', { name: '删除「考研翻译同步名」？' }), '删除单词本').click();
+  await expect(button(tabB, '切换浏览单词本：手机测试词本')).toBeVisible();
+
+  // Tab A opens selector -> 5->4 hides search AND shows all 4 remaining books; closing shows explicit notFound and clears batch bar
+  await button(page, '切换浏览单词本：考研翻译同步名').click();
+  const sheetAfterDelete = page.getByRole('dialog', { name: '选择浏览单词本' });
+  await expect(sheetAfterDelete.getByLabel('搜索单词本')).toHaveCount(0);
+  await expect(sheetAfterDelete.getByRole('option')).toHaveCount(4);
+  await button(sheetAfterDelete, '关闭').click();
+
+  await expect(page.getByText('单词本不存在', { exact: true })).toBeVisible();
+  await expect(page.getByRole('toolbar', { name: '批量成员操作' })).toHaveCount(0);
+  expect(rows(await readLearningData(page), 'settings')[0].activeWordbookId).toBe(activeBookId);
+});
+
+test('P3-1、P3-3 & P3-4 生产 PWA：WordbookPicker 提交中防关闭、在途切页不拉回及 0 本并发建本正确浏览', async ({ page, context, pages }) => {
+  await setupWithFixture(page, pages);
+  await seedManyBooksAndWords(page, { extraBooks: 1, mainBookWordCount: 3 });
+
+  // 1. P3-1: WordbookPicker busy close protection (Escape, backdrop click, close button)
+  await go(page, pages, '/books');
+  await expect(button(page, /^abandon/)).toBeVisible();
+  await button(page, '选择').click();
+  await page.getByRole('checkbox', { name: /^abandon/ }).click();
+  await button(page, '复制到…').click();
+  const picker = page.getByRole('dialog', { name: '复制到其他单词本' });
+  await expect(picker).toBeVisible();
+
+  const beforeCopy = await readLearningData(page);
+  await lockStore(page, 'wordbookMembers');
+  await picker.getByRole('option', { name: /考研翻译专题/ }).click();
+
+  await expect(button(picker, '关闭')).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(picker).toBeVisible();
+  await page.mouse.click(8, 8);
+  await expect(picker).toBeVisible();
+
+  await releaseStore(page);
+  await expect(picker).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: /已复制 1 个单词到「考研翻译专题」/ })).toBeVisible();
+  const afterCopy = await readLearningData(page);
+  expect(changedTables(beforeCopy, afterCopy)).toEqual(['wordbookMembers']);
+
+  // 2. P3-4: Navigating to another book while createWordbook is in flight must NOT yank user back
+  await button(page, '新建单词本').click();
+  const createDialog = page.getByRole('dialog', { name: '新建单词本' });
+  await createDialog.getByLabel('单词本名称').fill('在途新词本');
+  await lockStore(page, 'wordbooks');
+  await button(createDialog, '创建单词本').click();
+  await expect(button(createDialog, '关闭')).toBeDisabled();
+
+  await page.evaluate(() => {
+    window.location.hash = '#/books?book=wb-extra-01';
+  });
+  await expect(button(page, '切换浏览单词本：考研翻译专题')).toBeVisible();
+
+  await releaseStore(page);
+  await expect(createDialog).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: '已创建「在途新词本」' })).toBeVisible();
+  await expect(button(page, '切换浏览单词本：考研翻译专题')).toBeVisible();
+
+  // 3. P3-3: Concurrent first-book creation from 0-book state browses own newly created book
+  await page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('WordFlow');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction(['user3_wordbooks', 'user3_wordbookMembers', 'user3_settings'], 'readwrite');
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.objectStore('user3_wordbooks').clear();
+      tx.objectStore('user3_wordbookMembers').clear();
+      const settingsStore = tx.objectStore('user3_settings');
+      const req = settingsStore.getAll();
+      req.onsuccess = () => {
+        for (const s of req.result) {
+          settingsStore.put({ ...s, activeWordbookId: null });
+        }
+      };
+    };
+  }));
+
+  const tabA = await context.newPage();
+  await tabA.clock.setFixedTime(at);
+  await go(tabA, pages, '/books');
+  await expect(tabA.getByText('还没有单词本', { exact: true })).toBeVisible();
+  await button(tabA, '新建单词本').click();
+  const tabADialog = tabA.getByRole('dialog', { name: '新建单词本' });
+  await tabADialog.getByLabel('单词本名称').fill('本页首本');
+
+  // Tab B creates a wordbook first -> becomes activeWordbookId
+  const tabB = await context.newPage();
+  await tabB.clock.setFixedTime(at);
+  await go(tabB, pages, '/books');
+  await button(tabB, '新建单词本').click();
+  const tabBDialog = tabB.getByRole('dialog', { name: '新建单词本' });
+  await tabBDialog.getByLabel('单词本名称').fill('并发首本');
+  await button(tabBDialog, '创建单词本').click();
+  await expect(button(tabB, '切换浏览单词本：并发首本')).toBeVisible();
+
+  // Tab A now submits -> must browse 本页首本 (NOT 并发首本) while keeping 并发首本 as active
+  await button(tabADialog, '创建单词本').click();
+  await expect(button(tabA, '切换浏览单词本：本页首本')).toBeVisible();
+  await expect(tabA.getByText('仅浏览 · 本页首本')).toBeVisible();
+  await expect(tabA.getByText('当前学习本：并发首本')).toBeVisible();
 });

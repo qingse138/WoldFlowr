@@ -87,6 +87,24 @@
   color: var(--text-2);
 }
 
+.metaError {
+  font-size: var(--text-caption);
+  color: var(--danger);
+}
+
+.errorBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--danger-tint);
+  color: var(--danger);
+  font-size: var(--text-caption);
+}
+
 .check {
   color: var(--primary);
   flex-shrink: 0;

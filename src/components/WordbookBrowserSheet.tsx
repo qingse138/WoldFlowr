@@ -12,6 +12,11 @@ import styles from './WordbookBrowserSheet.module.css';
 const SEARCH_THRESHOLD = 5;
 const STATS_BATCH_SIZE = 8;
 
+type BookStatState =
+  | { status: 'loading' }
+  | { status: 'ready'; stats: WordbookStats }
+  | { status: 'error' };
+
 export function WordbookBrowserSheet({
   open,
   books,
@@ -30,12 +35,22 @@ export function WordbookBrowserSheet({
   onClose: () => void;
 }) {
   const [query, setQuery] = useState('');
-  const [statsMap, setStatsMap] = useState<Record<WordbookId, WordbookStats>>({});
+  const [statsMap, setStatsMap] = useState<Record<WordbookId, BookStatState>>({});
+  const [retryTick, setRetryTick] = useState(0);
   const firstOptionRef = useRef<HTMLButtonElement>(null);
+  const loadSeqRef = useRef(0);
 
   const showSearch = books.length >= SEARCH_THRESHOLD;
+  const effectiveQuery = showSearch ? query.trim() : '';
 
   useEffect(() => {
+    if (!showSearch && query !== '') {
+      setQuery('');
+    }
+  }, [showSearch, query]);
+
+  useEffect(() => {
+    const seq = ++loadSeqRef.current;
     if (!open) {
       setQuery('');
       return;
@@ -46,28 +61,44 @@ export function WordbookBrowserSheet({
     }
 
     let alive = true;
+    const targetIds = new Set(books.map((book) => book.id));
+    setStatsMap((previous) => {
+      const initial: Record<WordbookId, BookStatState> = {};
+      for (const book of books) {
+        const existing = previous[book.id];
+        initial[book.id] = existing?.status === 'ready' ? existing : { status: 'loading' };
+      }
+      return initial;
+    });
+
     const loadStats = async () => {
-      const next: Record<WordbookId, WordbookStats> = {};
       for (let i = 0; i < books.length; i += STATS_BATCH_SIZE) {
-        if (!alive) return;
+        if (!alive || seq !== loadSeqRef.current) return;
         const batch = books.slice(i, i + STATS_BATCH_SIZE);
-        const results = await Promise.all(
+        await Promise.all(
           batch.map(async (book) => {
+            let entry: BookStatState;
             try {
-              const stat = await getWordbookStats(book.id);
-              return [book.id, stat] as const;
+              const stats = await getWordbookStats(book.id);
+              entry = { status: 'ready', stats };
             } catch {
-              return null;
+              entry = { status: 'error' };
             }
+            if (!alive || seq !== loadSeqRef.current) return;
+            setStatsMap((previous) => {
+              const next: Record<WordbookId, BookStatState> = {};
+              for (const [id, value] of Object.entries(previous)) {
+                if (targetIds.has(id)) {
+                  next[id] = value;
+                }
+              }
+              if (targetIds.has(book.id)) {
+                next[book.id] = entry;
+              }
+              return next;
+            });
           }),
         );
-        if (!alive) return;
-        for (const entry of results) {
-          if (entry) {
-            next[entry[0]] = entry[1];
-          }
-        }
-        setStatsMap({ ...next });
       }
     };
 
@@ -75,14 +106,18 @@ export function WordbookBrowserSheet({
     return () => {
       alive = false;
     };
-  }, [open, books]);
+  }, [open, books, retryTick]);
 
-  const trimmedQuery = query.trim();
   const filteredBooks = useMemo(() => {
-    if (!trimmedQuery) return books;
-    const lower = trimmedQuery.toLowerCase();
+    if (!effectiveQuery) return books;
+    const lower = effectiveQuery.toLowerCase();
     return books.filter((book) => book.name.toLowerCase().includes(lower));
-  }, [books, trimmedQuery]);
+  }, [books, effectiveQuery]);
+
+  const hasStatsError = useMemo(
+    () => books.some((book) => statsMap[book.id]?.status === 'error'),
+    [books, statsMap],
+  );
 
   return (
     <Sheet
@@ -104,7 +139,7 @@ export function WordbookBrowserSheet({
               placeholder="搜索单词本名称"
               aria-label="搜索单词本"
             />
-            {trimmedQuery && (
+            {effectiveQuery && (
               <p className={styles.searchCount} role="status">
                 共找到 {formatCount(filteredBooks.length)} / {formatCount(books.length)} 本
               </p>
@@ -112,12 +147,29 @@ export function WordbookBrowserSheet({
           </div>
         )}
 
-        {filteredBooks.length > 0 ? (
+        {hasStatsError && (
+          <div className={styles.errorBanner} role="alert">
+            <span>部分单词本进度读取失败，仍可直接切换浏览。</span>
+            <Button
+              variant="plain"
+              compact
+              onClick={() => setRetryTick((tick) => tick + 1)}
+            >
+              重新读取进度
+            </Button>
+          </div>
+        )}
+
+        {books.length === 0 ? (
+          <div className={styles.empty}>
+            <p>还没有单词本，请先新建单词本。</p>
+          </div>
+        ) : filteredBooks.length > 0 ? (
           <div className={styles.list} role="listbox" aria-label="浏览单词本列表">
             {filteredBooks.map((book, index) => {
               const isActive = activeId === book.id;
               const isBrowsing = browsingId === book.id;
-              const stat = statsMap[book.id];
+              const state = statsMap[book.id];
               return (
                 <button
                   key={book.id}
@@ -139,11 +191,17 @@ export function WordbookBrowserSheet({
                       {isActive && <Tag tone="primary">当前学习本</Tag>}
                       {isBrowsing && <Tag>正在浏览</Tag>}
                     </span>
-                    <span className={styles.meta}>
-                      {stat
-                        ? `共 ${formatCount(stat.total)} 词 · 背诵 ${formatCount(stat.learned)} / ${formatCount(stat.total)} · 拼写 ${formatCount(stat.practiced)} / ${formatCount(stat.total)}`
-                        : '正在读取进度…'}
-                    </span>
+                    {state?.status === 'ready' ? (
+                      <span className={styles.meta}>
+                        共 {formatCount(state.stats.total)} 词 · 背诵{' '}
+                        {formatCount(state.stats.learned)} / {formatCount(state.stats.total)} · 拼写{' '}
+                        {formatCount(state.stats.practiced)} / {formatCount(state.stats.total)}
+                      </span>
+                    ) : state?.status === 'error' ? (
+                      <span className={styles.metaError}>进度读取失败</span>
+                    ) : (
+                      <span className={styles.meta}>正在读取进度…</span>
+                    )}
                   </span>
                   {isBrowsing && <Icon name="check" size={18} className={styles.check} />}
                 </button>
@@ -152,7 +210,7 @@ export function WordbookBrowserSheet({
           </div>
         ) : (
           <div className={styles.empty}>
-            <p>没有匹配「{trimmedQuery}」的单词本</p>
+            <p>没有匹配「{effectiveQuery}」的单词本</p>
             <Button variant="secondary" compact onClick={() => setQuery('')}>
               清空搜索
             </Button>
