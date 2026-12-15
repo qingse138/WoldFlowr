@@ -1,26 +1,42 @@
-import { expandSpellingOptions } from './pwa-ui';
 import { readFile } from 'node:fs/promises';
 import { expect, type Page } from '@playwright/test';
 import { buildRealDictFixture } from './dict-fixture';
 import { test } from './pwa-server';
-import { beginConsolidation, createBook, rateFirstWord, readLearningData, software } from './pwa-ui';
+import { beginConsolidation, createBook, expandSpellingOptions, rateFirstWord, readLearningData, software } from './pwa-ui';
 import {
   armStatisticsRead, clearStatisticsFault, installStatisticsReadControl, readStatisticsTrace, releaseStatisticsRead,
   waitForStatisticsRead,
 } from './statistics-read-control';
 
 const fixedTime = new Date('2028-02-29T13:00:00');
+const rangeOptionLabels = { '7d': '7天', '30d': '30天', '90d': '90天', all: '全部' } as const;
+type RangeKey = keyof typeof rangeOptionLabels;
+
 const nav = (page: Page) => page.getByRole('navigation', { name: '主导航' });
 const dataPanel = (page: Page) => page.getByRole('region', { name: '数据备份与恢复' });
-const dayRow = (page: Page, tableName: string, day: string) =>
-  page.getByRole('table', { name: tableName }).getByRole('row', { name: new RegExp(`^${day}`) });
-const overview = (page: Page) => page.getByRole('heading', { name: '学习数据总览' });
-const rangeSelect = (page: Page) => page.getByLabel('时间范围');
+const overview = (page: Page) => page.getByRole('region', { name: '区间摘要' });
+const trend = (page: Page) => page.getByRole('region', { name: '学习趋势' });
+const entries = (page: Page) => page.getByRole('navigation', { name: '统计详情分类' });
+const rangeGroup = (page: Page) => page.getByRole('radiogroup', { name: '时间范围' });
 const refresh = (page: Page) => page.getByRole('button', { name: '重新读取' });
-const counts = (page: Page) => dayRow(page, '每日学习数量', '2028-02-29').getByRole('cell');
 
-async function expectLoading(page: Page, range: string) {
-  await expect(rangeSelect(page)).toHaveValue(range);
+async function selectRange(page: Page, range: RangeKey) {
+  await rangeGroup(page).getByRole('radio', { name: rangeOptionLabels[range] }).click();
+}
+
+async function expectRange(page: Page, range: RangeKey) {
+  await expect(rangeGroup(page).getByRole('radio', { name: rangeOptionLabels[range] })).toHaveAttribute('aria-checked', 'true');
+}
+
+async function expectCounts(page: Page, newWords: number, reviewWords: number, spellingWords: number) {
+  const n = newWords.toLocaleString('zh-CN');
+  const r = reviewWords.toLocaleString('zh-CN');
+  const s = spellingWords.toLocaleString('zh-CN');
+  await expect(trend(page).getByText(`新学 ${n} 词 · 复习 ${r} 词 · 拼写 ${s} 词`)).toBeVisible();
+}
+
+async function expectLoading(page: Page, range: RangeKey) {
+  await expectRange(page, range);
   await expect(page.getByText('正在读取学习统计…')).toBeVisible();
   await expect(overview(page)).toHaveCount(0);
   await expect(page.getByRole('alert')).toHaveCount(0);
@@ -91,14 +107,30 @@ test('统计入口、空数据、范围切换、深色显示与读取失败重�
   const baseline = await readLearningData(page);
   await nav(page).getByRole('link', { name: '统计' }).click();
   await expect(page.getByRole('heading', { name: '学习统计' })).toBeVisible();
-  await expect(page.getByText('所选范围暂无学习记录')).toBeVisible();
-  await expect(page.getByText('暂无数据', { exact: true }).first()).toBeVisible();
-  await expect(page.getByLabel('时间范围')).toHaveValue('7d');
-  await expect(dayRow(page, '每日学习数量', '2028-02-29').getByRole('cell')).toHaveText(['0', '0', '0']);
-  await page.getByLabel('时间范围').selectOption('90d');
-  await expect(page.getByText('2027-12-02 至 2028-02-29', { exact: true }).first()).toBeVisible();
-  await page.getByLabel('时间范围').selectOption('all');
-  await expect(page.getByText('2028-02-29 至 2028-02-29', { exact: true }).first()).toBeVisible();
+  await expect(overview(page).getByText('所选范围暂无学习记录')).toBeVisible();
+  await expectRange(page, '7d');
+  // 7-day range must not render disabled pagination controls.
+  await expect(trend(page).getByRole('button', { name: '更早日期' })).toHaveCount(0);
+  await expectCounts(page, 0, 0, 0);
+
+  await selectRange(page, '90d');
+  await expect(overview(page).getByText(/2027-12-02 至 2028-02-29/)).toBeVisible();
+  await selectRange(page, 'all');
+  await expect(overview(page).getByText(/2028-02-29 至 2028-02-29/)).toBeVisible();
+
+  // Verify unscored spelling shows "暂无数据" (never fake 0%) in Detailed Records and History.
+  await entries(page).getByRole('button', { name: /^详细记录/ }).click();
+  await page.getByRole('radiogroup', { name: '详细记录分类' }).getByRole('radio', { name: '拼写' }).click();
+  await expect(page.getByText('暂无数据', { exact: true })).toBeVisible();
+  if (page.viewportSize()!.width < 960) {
+    await page.getByRole('button', { name: '统计总览' }).click();
+  }
+  await entries(page).getByRole('button', { name: /^累计学习历史/ }).click();
+  await expect(page.getByText('暂无数据', { exact: true })).toBeVisible();
+  if (page.viewportSize()!.width < 960) {
+    await page.getByRole('button', { name: '统计总览' }).click();
+  }
+
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
   expect(await readLearningData(page)).toEqual(baseline);
   await nav(page).getByRole('link', { name: '学习' }).click();
@@ -107,8 +139,8 @@ test('统计入口、空数据、范围切换、深色显示与读取失败重�
   await nav(page).getByRole('link', { name: '统计' }).click();
   await expect(page.getByRole('alert')).toContainText('读取学习统计失败');
   await page.evaluate(() => { Reflect.get(window, 'failStatisticsRead')(false); });
-  await page.getByRole('button', { name: '重新读取' }).click();
-  await expect(page.getByText('所选范围暂无学习记录')).toBeVisible();
+  await refresh(page).click();
+  await expect(overview(page).getByText('所选范围暂无学习记录')).toBeVisible();
   expect(await readLearningData(page)).toEqual(baseline);
 });
 
@@ -129,7 +161,7 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   await installStatisticsReadControl(stats);
   await stats.clock.setFixedTime(fixedTime);
   await stats.goto(pages.url + '#/statistics');
-  await expect(counts(stats)).toHaveText(['0', '0', '0']);
+  await expectCounts(stats, 0, 0, 0);
   expect(await readLearningData(stats)).toEqual(baseline);
 
   await page.goto(pages.url + '#/');
@@ -143,7 +175,8 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   expect(await readLearningData(stats)).toEqual(afterRecall);
   await clearStatisticsFault(stats);
   await refresh(stats).click();
-  await expect(counts(stats)).toHaveText(['1', '0', '0']);
+  await expectCounts(stats, 1, 0, 0);
+
   await page.goto(pages.url + '#/');
   const round = await beginConsolidation(page, consolidationHarness);
   if (round.state !== 'ready') throw new Error('Expected a ready consolidation presentation');
@@ -151,9 +184,9 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
     await window.wordFlowConsolidationTest.rateConsolidation({ sessionId: session.id, operationId: current.operationId,
       rating: 'Good', activeDurationMs: 3_000 }, generation);
   }, round);
-  const consolidation = dayRow(stats, '今日巩固每日统计', '2028-02-29').getByRole('cell');
-  await expect(consolidation).toHaveText(['1', '1', '1', '3秒', '0', '0', '1', '0']);
-  await expect(counts(stats)).toHaveText(['1', '0', '0']);
+  await expect(trend(stats).getByText('1 词 · 1 次 · 1 轮 · 3秒')).toBeVisible();
+  await expectCounts(stats, 1, 0, 0);
+
   await page.goto(pages.url + '#/spelling');
   await expandSpellingOptions(page);
   await page.getByLabel('选词范围').selectOption('manual');
@@ -162,8 +195,17 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   await page.getByRole('textbox', { name: '拼写答案' }).fill('abandon');
   await page.getByRole('button', { name: '提交答案' }).click();
   await expect(page.getByLabel('答案反馈').getByRole('heading', { name: /^Good/ })).toBeVisible();
-  await expect(counts(stats)).toHaveText(['1', '0', '1']);
-  await expect(stats.getByText('100%', { exact: true }).first()).toBeVisible();
+  await expectCounts(stats, 1, 0, 1);
+  await expect(trend(stats).getByText('100%（1/1 次）')).toBeVisible();
+
+  // Inspect Detailed Records -> Consolidation accordion & Spelling sample size before restore.
+  await entries(stats).getByRole('button', { name: /^详细记录/ }).click();
+  await stats.getByRole('radiogroup', { name: '详细记录分类' }).getByRole('radio', { name: '拼写' }).click();
+  await expect(stats.getByText('100%（1/1 次）').first()).toBeVisible();
+  await stats.getByRole('radiogroup', { name: '详细记录分类' }).getByRole('radio', { name: '今日巩固' }).click();
+  await expect(stats.getByLabel('今日巩固每日记录').getByText('1 词 · 1 次 · 1 轮 · 3秒')).toBeVisible();
+  await expect(stats.getByLabel('今日巩固每日记录').getByText('认识 1', { exact: true })).toBeVisible();
+
   const scored = await readLearningData(page);
   expect(scored.stores.recallReviews).toHaveLength(1);
   expect(scored.stores.spellingReviews).toHaveLength(1);
@@ -172,8 +214,11 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
 
   await page.goto(pages.url + '#/settings?panel=all');
   await restoreStatisticsBackup(page, initial);
-  await expect(counts(stats)).toHaveText(['0', '0', '0']);
-  await expect(consolidation).toHaveText(['0', '0', '0', '0秒', '0', '0', '0', '0']);
+  await expect(stats.getByText(/所选范围内暂无今日巩固记录/)).toBeVisible();
+  if (stats.viewportSize()!.width < 960) {
+    await stats.getByRole('button', { name: '统计总览' }).click();
+  }
+  await expectCounts(stats, 0, 0, 0);
   expect(await readLearningData(stats)).toEqual({ ...baseline, generation: 1 });
 
   expect(await stats.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
@@ -182,7 +227,8 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   const offline = await context.newPage();
   await offline.clock.setFixedTime(fixedTime);
   await offline.goto(pages.url + '#/statistics');
-  await expect(counts(offline)).toHaveText(['0', '0', '0']);
+  await expectCounts(offline, 0, 0, 0);
+  await entries(offline).getByRole('button', { name: /^各词本进度/ }).click();
   await expect(offline.getByRole('heading', { name: '手机测试词本' })).toBeVisible();
   expect(await readLearningData(offline)).toEqual({ ...baseline, generation: 1 });
 });
@@ -208,7 +254,7 @@ for (const fault of ['abort', 'unknown'] as const) {
     await clearStatisticsFault(page);
     await refresh(page).click();
     await waitForStatisticsRead(page, last, { range: '7d', outcome: 'complete' });
-    await expect(counts(page)).toHaveText(['1', '0', '0']);
+    await expectCounts(page, 1, 0, 0);
     await expect(refresh(page)).toBeEnabled();
     expect(await readLearningData(page)).toEqual(baseline);
   });
@@ -223,7 +269,7 @@ test('P2-1 已有统计后中止、故障期间离页、迟到错误及重新进
   await seedOrClearRecall(page, true);
   const baseline = await readLearningData(page);
   await nav(page).getByRole('link', { name: '统计' }).click();
-  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expectCounts(page, 1, 0, 0);
 
   const start = (await readStatisticsTrace(page)).at(-1)!.id;
   await armStatisticsRead(page, 'abort');
@@ -233,7 +279,7 @@ test('P2-1 已有统计后中止、故障期间离页、迟到错误及重新进
   expect(await readLearningData(page)).toEqual(baseline);
   await refresh(page).click();
   const recovered = await waitForStatisticsRead(page, failed.id, { range: '7d', outcome: 'complete' });
-  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expectCounts(page, 1, 0, 0);
 
   await armStatisticsRead(page, 'hold-abort');
   await refresh(page).click();
@@ -246,7 +292,7 @@ test('P2-1 已有统计后中止、故障期间离页、迟到错误及重新进
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(await readLearningData(page)).toEqual(baseline);
   await nav(page).getByRole('link', { name: '统计' }).click();
-  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expectCounts(page, 1, 0, 0);
   await expect(refresh(page)).toBeEnabled();
   expect(await readLearningData(page)).toEqual(baseline);
 });
@@ -258,11 +304,11 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
   await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await nav(page).getByRole('link', { name: '统计' }).click();
-  await expect(counts(page)).toHaveText(['0', '0', '0']);
+  await expectCounts(page, 0, 0, 0);
   const baseline = await readLearningData(page);
   const first = (await readStatisticsTrace(page)).at(-1)!;
   await armStatisticsRead(page, 'hold-complete');
-  await rangeSelect(page).selectOption('30d');
+  await selectRange(page, '30d');
   const old = await waitForStatisticsRead(page, first.id, { range: '30d', outcome: 'complete', generation: 0, scores: 0 });
   await expectLoading(page, '30d');
   expect(await readLearningData(page)).toEqual(baseline);
@@ -270,13 +316,13 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
   const scored = await readLearningData(page);
   expect(scored).toEqual({ ...baseline, stores: { ...baseline.stores, recallReviews: [expect.objectContaining({ id: 'audit-score' })] } });
   await armStatisticsRead(page, 'hold-complete');
-  await rangeSelect(page).selectOption('7d');
+  await selectRange(page, '7d');
   const again = await waitForStatisticsRead(page, old.id, { range: '7d', outcome: 'complete', generation: 0, scores: 1 });
   await expectLoading(page, '7d');
   await releaseStatisticsRead(page, again.id);
-  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expectCounts(page, 1, 0, 0);
   await releaseStatisticsRead(page, old.id);
-  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expectCounts(page, 1, 0, 0);
   expect(await readLearningData(page)).toEqual(scored);
 
   await armStatisticsRead(page, 'hold-abort');
@@ -284,7 +330,7 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
   const refreshRead = await waitForStatisticsRead(page, again.id, { range: '7d', outcome: 'abort' });
   await page.evaluate(() => { location.hash = '/statistics?range=30d'; });
   const next = await waitForStatisticsRead(page, refreshRead.id, { range: '30d', outcome: 'complete' });
-  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expectCounts(page, 1, 0, 0);
   await releaseStatisticsRead(page, refreshRead.id);
   await expect(page.getByRole('alert')).toHaveCount(0);
 
@@ -293,13 +339,13 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
   const back = await waitForStatisticsRead(page, next.id, { range: '7d', outcome: 'complete', generation: 0, scores: 1 });
   await expectLoading(page, '7d');
   await releaseStatisticsRead(page, back.id);
-  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expectCounts(page, 1, 0, 0);
   await armStatisticsRead(page, 'hold-complete');
   await page.evaluate(() => history.forward());
   const forward = await waitForStatisticsRead(page, back.id, { range: '30d', outcome: 'complete', generation: 0, scores: 1 });
   await expectLoading(page, '30d');
   await releaseStatisticsRead(page, forward.id);
-  await expect(counts(page)).toHaveText(['1', '0', '0']);
+  await expectCounts(page, 1, 0, 0);
 
   for (let i = 0; i < 3; i++) {
     await page.getByRole('button', { name: '设置' }).click();
@@ -309,7 +355,7 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     expect((await readStatisticsTrace(page)).length).toBe(count);
     await nav(page).getByRole('link', { name: '统计' }).click();
-    await expect(counts(page)).toHaveText(['1', '0', '0']);
+    await expectCounts(page, 1, 0, 0);
     expect((await readStatisticsTrace(page)).length).toBe(count + 1);
     expect(await readLearningData(page)).toEqual(scored);
   }
@@ -340,24 +386,24 @@ for (const broadcast of [true, false]) {
     await installStatisticsReadControl(stats);
     await stats.clock.setFixedTime(fixedTime);
     await stats.goto(pages.url + '#/statistics');
-    await expect(counts(stats)).toHaveText(['0', '0', '0']);
+    await expectCounts(stats, 0, 0, 0);
     const first = (await readStatisticsTrace(stats)).at(-1)!;
     await armStatisticsRead(stats, 'hold-complete', true);
-    await rangeSelect(stats).selectOption('30d');
+    await selectRange(stats, '30d');
     const old = await waitForStatisticsRead(stats, first.id, { range: '30d', outcome: 'complete', generation: 0, scores: 0 });
     await expectLoading(stats, '30d');
     expect(await readLearningData(stats)).toEqual(before);
     await restoreStatisticsBackup(page, file);
     const restored = { ...incoming, generation: 1 };
     expect(await readLearningData(stats)).toEqual(restored);
-    await rangeSelect(stats).selectOption('7d');
+    await selectRange(stats, '7d');
     const latest = await waitForStatisticsRead(stats, old.id, { range: '7d', outcome: 'complete', generation: 1, scores: 1 });
     await expectLoading(stats, '7d');
     await clearStatisticsFault(stats);
     await releaseStatisticsRead(stats, latest.id);
-    await expect(counts(stats)).toHaveText(['1', '0', '0']);
+    await expectCounts(stats, 1, 0, 0);
     await releaseStatisticsRead(stats, old.id);
-    await expect(counts(stats)).toHaveText(['1', '0', '0']);
+    await expectCounts(stats, 1, 0, 0);
     await expect(stats.getByRole('alert')).toHaveCount(0);
     expect(await readLearningData(stats)).toEqual(restored);
   });
@@ -410,11 +456,12 @@ test('大词本和大量历史仍可读取，查询前后 13 张用户表与代�
   const baseline = await readLearningData(page);
   const started = performance.now();
   await nav(page).getByRole('link', { name: '统计' }).click();
-  await expect(page.getByRole('heading', { name: '大量历史词本' })).toBeVisible();
+  await expectCounts(page, 0, memberCount, 0);
   const elapsed = Math.round(performance.now() - started);
   testInfo.annotations.push({ type: 'statistics-render-ms', description: String(elapsed) });
   expect(elapsed).toBeLessThan(15_000);
-  await expect(dayRow(page, '每日学习数量', '2028-02-29').getByRole('cell')).toHaveText(['0', memberCount.toLocaleString('zh-CN'), '0']);
+  await entries(page).getByRole('button', { name: /^各词本进度/ }).click();
+  await expect(page.getByRole('heading', { name: '大量历史词本' })).toBeVisible();
   expect(baseline.stores.recallReviews).toHaveLength(4 * memberCount);
   expect(await readLearningData(page)).toEqual(baseline);
 });
@@ -475,12 +522,244 @@ test('P2-3 同规模混合流水在 5 秒内呈现，今日巩固跨批完整', 
   expect(baseline.stores.consolidationRatings).toHaveLength(2_000);
   const started = performance.now();
   await page.evaluate(() => { location.hash = '/statistics?range=all'; });
-  await expect(page.getByRole('heading', { name: '混合流水 B' })).toBeVisible({ timeout: 5_000 });
+  await expectCounts(page, 334, 666, 1_000);
   const rendered = Math.round(performance.now() - started);
   testInfo.annotations.push({ type: 'statistics-mixed-render-ms', description: String(rendered) });
   expect(rendered).toBeLessThan(5_000);
-  await expect(counts(page)).toHaveText(['334', '666', '1,000']);
-  await expect(dayRow(page, '今日巩固每日统计', '2028-02-29').getByRole('cell'))
-    .toHaveText(['2,000', '1,000', '1,000', '3分 20秒', '500', '500', '500', '500']);
+  await expect(trend(page).getByText('1,000 词 · 2,000 次 · 1,000 轮 · 3分 20秒')).toBeVisible();
+  await entries(page).getByRole('button', { name: /^详细记录/ }).click();
+  await page.getByRole('radiogroup', { name: '详细记录分类' }).getByRole('radio', { name: '今日巩固' }).click();
+  const consPanel = page.getByLabel('今日巩固每日记录');
+  await expect(consPanel.getByText('不认识 500', { exact: true })).toBeVisible();
+  await expect(consPanel.getByText('模糊 500', { exact: true })).toBeVisible();
+  await expect(consPanel.getByText('认识 500', { exact: true })).toBeVisible();
+  await expect(consPanel.getByText('熟练 500', { exact: true })).toBeVisible();
+  if (page.viewportSize()!.width < 960) {
+    await page.getByRole('button', { name: '统计总览' }).click();
+  }
+  await entries(page).getByRole('button', { name: /^各词本进度/ }).click();
+  await expect(page.getByRole('heading', { name: '混合流水 B' })).toBeVisible();
+  expect(await readLearningData(page)).toEqual(baseline);
+});
+
+test('统计子视图深链接、浏览器往返、各词本不切换当前本与五种视口无横向溢出', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await page.clock.setFixedTime(fixedTime);
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await nav(page).getByRole('link', { name: '学习' }).click();
+  await createBook(page);
+
+  // Seed a second wordbook so we can verify browsing it from Statistics does not alter activeWordbookId.
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(['user3_wordbooks', 'user3_wordbookMembers'], 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.objectStore('user3_wordbooks').add({ id: 'second-book', name: '备选词本', createdAt: Date.now() + 1 });
+        tx.objectStore('user3_wordbookMembers').add({ wordbookId: 'second-book', wordId: 'word:v1:abandon', position: 0 });
+      });
+    } finally {
+      db.close();
+    }
+  });
+  const baseline = await readLearningData(page);
+
+  // Deep link to Forecast subview and return cleanly to Overview.
+  await page.goto(pages.url + '#/statistics?range=30d&view=forecast');
+  await expect(page.getByText(/基准时间：2028-02-29 13:00/)).toBeVisible();
+  if (page.viewportSize()!.width < 960) {
+    await page.getByRole('button', { name: '统计总览' }).click();
+    await expectRange(page, '30d');
+  }
+
+  // Enter Books subview and navigate to second-book word list without changing activeWordbookId.
+  await entries(page).getByRole('button', { name: /^各词本进度/ }).click();
+  await page.getByRole('link', { name: '进入「备选词本」词表' }).click();
+  await expect(page.getByRole('heading', { name: '备选词本' })).toBeVisible();
+  expect(await readLearningData(page)).toEqual(baseline);
+
+  // Browser back returns to statistics Books subview.
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: '全局去重学习进度' })).toBeVisible();
+
+  // Check zero page-level horizontal overflow across all 5 required viewports and all subviews.
+  const viewports: Array<[number, number]> = [
+    [320, 568],
+    [390, 844],
+    [820, 1180],
+    [1180, 820],
+    [1440, 900],
+  ];
+  for (const [width, height] of viewports) {
+    await page.setViewportSize({ width, height });
+    for (const hash of [
+      '#/statistics?range=7d',
+      '#/statistics?range=30d&view=records',
+      '#/statistics?range=30d&view=records&tab=consolidation',
+      '#/statistics?range=7d&view=books',
+      '#/statistics?range=7d&view=forecast',
+      '#/statistics?range=7d&view=history',
+    ]) {
+      await page.goto(pages.url + hash);
+      await expect(page.getByText('正在读取学习统计…')).toHaveCount(0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    }
+  }
+
+  expect(await readLearningData(page)).toEqual(baseline);
+});
+
+test('PR #18 审查修复：返回保留范围、趋势翻页日期同步、宽屏历史栈与触控尺寸保持全表零写入', async ({ page, context, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await page.clock.setFixedTime(fixedTime);
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+
+  // Seed multi-day recall + consolidation data on 2028-02-28 and 2028-02-15.
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const now = new Date('2028-02-29T13:00:00').getTime();
+    const dayMs = 86_400_000;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(['user3_recallReviews', 'user3_consolidationRatings'], 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.objectStore('user3_recallReviews').add({
+          id: 'rev-28',
+          wordId: 'word:v1:abandon',
+          sessionId: 'legacy',
+          task: 'new',
+          rating: 'Good',
+          studyDate: '2028-02-28',
+          reviewedAt: now - dayMs,
+        });
+        tx.objectStore('user3_recallReviews').add({
+          id: 'rev-15',
+          wordId: 'word:v1:ability',
+          sessionId: 'legacy',
+          task: 'new',
+          rating: 'Easy',
+          studyDate: '2028-02-15',
+          reviewedAt: now - 14 * dayMs,
+        });
+        tx.objectStore('user3_consolidationRatings').add({
+          id: 'cons-15',
+          sessionId: 'cs-15',
+          wordId: 'word:v1:ability',
+          position: 0,
+          rating: 'Good',
+          studyDate: '2028-02-15',
+          ratedAt: now - 14 * dayMs,
+          activeDurationMs: 5_000,
+        });
+      });
+    } finally {
+      db.close();
+    }
+  });
+  const baseline = await readLearningData(page);
+
+  // P2-1: Narrow screen range change inside subviews is preserved when returning to overview.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(pages.url + '#/statistics?range=7d');
+  await expectRange(page, '7d');
+  await entries(page).getByRole('button', { name: /^详细记录/ }).click();
+  await selectRange(page, '30d');
+  await expect(page.getByText(/最近 30 天/)).toBeVisible();
+  await page.getByRole('button', { name: '统计总览' }).click();
+  await expectRange(page, '30d');
+
+  await entries(page).getByRole('button', { name: /^累计学习历史/ }).click();
+  await page.getByRole('button', { name: /切换至「全部」/ }).click();
+  await expect(page.getByText(/全部时间可按日归属背诵时长/)).toBeVisible();
+  await page.getByRole('button', { name: '统计总览' }).click();
+  await expectRange(page, 'all');
+
+  // P2-1 deep link: fresh tab directly on subview returns cleanly to in-app overview.
+  const deepTab = await context.newPage();
+  await deepTab.setViewportSize({ width: 390, height: 844 });
+  await deepTab.clock.setFixedTime(fixedTime);
+  await deepTab.goto(pages.url + '#/statistics?range=90d&view=forecast');
+  await expect(deepTab.getByText(/基准时间：2028-02-29 13:00/)).toBeVisible();
+  await deepTab.getByRole('button', { name: '统计总览' }).click();
+  await expectRange(deepTab, '90d');
+  await expect(trend(deepTab)).toBeVisible();
+  await deepTab.close();
+
+  // P2-2: Paging in 90d syncs URL date, selected bar, detail card, Detailed Records, and copied link.
+  await selectRange(page, '90d');
+  await trend(page).getByRole('button', { name: '2028-02-28 新学 1 词' }).click();
+  await expect(page).toHaveURL(/date=2028-02-28/);
+  await trend(page).getByRole('button', { name: '更早日期' }).click();
+  await expect(page).toHaveURL(/date=2028-02-15/);
+  await expect(trend(page).getByRole('button', { name: '2028-02-15 新学 1 词' })).toHaveAttribute('aria-pressed', 'true');
+  await trend(page).getByRole('button', { name: '查看详细记录' }).click();
+  await expect(page).toHaveURL(/view=records/);
+  await expect(page).toHaveURL(/date=2028-02-15/);
+  await expect(page.getByText('2028-02-02 至 2028-02-15')).toBeVisible();
+  await expect(
+    page.getByRole('table', { name: '每日学习数量' }).getByRole('row', { name: /^2028-02-15 / }),
+  ).toHaveAttribute('data-selected', 'true');
+
+  // Reopen copied link in a fresh tab and verify exact date + window restoration.
+  const copiedUrl = page.url();
+  const reopen = await context.newPage();
+  await reopen.setViewportSize({ width: 390, height: 844 });
+  await reopen.clock.setFixedTime(fixedTime);
+  await reopen.goto(copiedUrl);
+  await expect(reopen.getByText('2028-02-02 至 2028-02-15')).toBeVisible();
+  await expect(
+    reopen.getByRole('table', { name: '每日学习数量' }).getByRole('row', { name: /^2028-02-15 / }),
+  ).toHaveAttribute('data-selected', 'true');
+  await reopen.close();
+
+  // Invalid date in URL falls back cleanly to 2028-02-29.
+  await page.goto(pages.url + '#/statistics?range=7d&date=2028-02-30');
+  await expect(trend(page).getByRole('button', { name: '2028-02-29 新学 0 词' })).toHaveAttribute('aria-pressed', 'true');
+
+  // P3-1: Narrow -> enter detail -> expand to wide -> switch right panels (no history bloat) -> shrink -> back to overview.
+  await page.goto(pages.url + '#/statistics?range=7d');
+  await entries(page).getByRole('button', { name: /^详细记录/ }).click();
+  await expect(page).toHaveURL(/view=records/);
+  const historyLen = await page.evaluate(() => history.length);
+
+  await page.setViewportSize({ width: 1180, height: 820 });
+  await entries(page).getByRole('button', { name: /^各词本进度/ }).click();
+  await expect(page).toHaveURL(/view=books/);
+  await entries(page).getByRole('button', { name: /^复习预测/ }).click();
+  await expect(page).toHaveURL(/view=forecast/);
+  await entries(page).getByRole('button', { name: /^累计学习历史/ }).click();
+  await expect(page).toHaveURL(/view=history/);
+  expect(await page.evaluate(() => history.length)).toBe(historyLen);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: '统计总览' }).click();
+  await expect(trend(page)).toBeVisible();
+  await expectRange(page, '7d');
+
+  // P3-1 touch target sizes >= 44px and zero horizontal overflow on 320x568.
+  await page.setViewportSize({ width: 320, height: 568 });
+  const inlineBox = await trend(page).getByRole('button', { name: '查看详细记录' }).boundingBox();
+  expect(inlineBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  await page.goto(pages.url + '#/statistics?range=7d&view=records&tab=consolidation');
+  const toggleBox = await page.getByRole('button', { name: '显示无记录日期' }).boundingBox();
+  expect(toggleBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  // Zero accidental writes across all 13 user logical tables and generation.
   expect(await readLearningData(page)).toEqual(baseline);
 });

@@ -134,9 +134,10 @@ try {
   await go('statistics');
   await visible(page.getByRole('region', { name: '学习趋势' }));
   await capture('statistics');
-  await click('复习预测');
-  await expect(page.getByRole('heading', { name: '未来 30 天待复习' })).toBeInViewport();
-  await click('完整 30 天');
+  await page.getByRole('navigation', { name: '统计详情分类' }).getByRole('button', { name: /^复习预测/ }).click();
+  await expect(page.getByRole('heading', { name: '未来复习压力分布' })).toBeInViewport();
+  await page.getByRole('radio', { name: '未来 30 天' }).click();
+  await page.getByRole('button', { name: /查看精确逐日预测表/ }).click();
   await expect(page.getByRole('table', { name: '每日待复习预测' }).locator('tbody tr')).toHaveCount(30);
   await go('settings');
   await visible(button(/^学习规则/));

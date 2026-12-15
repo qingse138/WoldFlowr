@@ -100,3 +100,48 @@
 - **测试范围**　`e2e/phase5-ui.spec.ts` 的四项 P1 覆盖 390 × 844 和 1180 × 820、子层打开时双向调整尺寸、外层焦点尝试、草稿及题目保留、遮罩、取消与 Escape、关闭后的焦点和 inert 清理。用原生测试库写锁保持删除笔记确认框忙碌，确认 Escape 和遮罩均不能绕过保护。词条删除在确认框取消，验证未写入。锁工具仅在测试侧扩充可锁定的表名。
 - **提交前运行**　新增两项双端首跑 1 通过、3 失败，均为关闭时焦点未归还，分别涉及 Chromium 遮罩及 WebKit 指针打开。修正后含原抽屉的双端四项各通过，补强焦点断言后再跑两端各 4 通过。Vitest 345 通过，生产构建成功。上述执行均无跳过。
 - **关联回归**　Chromium 先行验证 6 项通过。补强后共享组件用例在 Chromium 和 WebKit 各 6 通过，覆盖每日计划、选择目标本、旧删除确认、恢复期间更新保护、写入期间更新保护和更新确认。普通 Playwright 6 项通过，涵盖笔记清理、移动确认和学习闭环。上述均为提交前单独运行，0 失败、0 跳过。本轮不复跑五项已关闭缺陷的全套历史反例，Windows WebKit 也不代表 iOS 真机。
+
+## 阶段五：学习统计模块信息架构与交互完善验收
+
+2026-12-15，基于最新 `main`（`dbeb4f55cbd0e1cdb07b2429cb57813c4418c8b2`，PR #17 已合并）在独立分支 `ag/statistics-ui-refinement` 完成统计模块重构。完全复用既有 `getLearningStatistics` 与 `subscribeLearningStatistics`，未修改统计计算口径、学习日归属、FSRS-6、Dexie v3、备份格式 v4、公共类型、`INTERFACES.md` 或 `runDataWrite` 代次机制，未引入图表库或 UI 组件库。
+
+### 核心交互与信息架构
+
+- **统计总览（`/statistics?range=7d|30d|90d|all`）**：顶部大标题搭配轻量刷新图标与常用工具；时间范围改用 7天 / 30天 / 90天 / 全部 分段选择控件；展示所选区间按词去重四项摘要（新学、复习、拼写、有效时长）与连续学习徽标；保留单指标趋势柱状图，优化时长紧凑顶标、未知时长虚线柱区分及选中态；最近 7 天（及不足 14 天范围）不显示禁用分页，长区间保留 14 天分段导航与左右滑动提示；点击日期实时展示当天背诵、拼写、今日巩固及有效时长明细；移除首屏重复后台式表格，下方呈现四个独立子视图入口行。
+- **详细记录（`?view=records&tab=recall|spelling|consolidation`）**：背诵、拼写、今日巩固分标签展示，保留区间去重词数、评分次数、提前复习、评分分布条形图、有效时长及逐日查询能力（含原每日数量与每日有效时长明细及长区间翻页）；拼写正确率统一附实际样本量（如 `80%（8/10 次）`），无评分时显示「暂无数据」；今日巩固改用移动端按日展开卡片，默认突出有记录日期，提供「显示无记录日期」切换查询零记录日期。
+- **各词本进度（`?view=books`）**：顶部明确展示全局去重学习进度（区分跨本共享去重），下方逐本展示背诵与拼写进度并提供「查看词表」链接（跳转 `/books/:bookId` 仅浏览，不改变当前学习词本）。
+- **复习预测（`?view=forecast`）**：注明预测基准时间戳，对比背诵与拼写的已到期、其中逾期、今天稍后数量；提供未来 7 天 / 30 天与合计 / 背诵 / 拼写切换的柱状分布图（支持点击日期查看具体预测数量），并保留可展开的精确逐日预测表。
+- **累计学习历史（`?view=history`）**：明确区分累计历史、当前词本成员与所选时间范围三类口径；集中展示连续学习、最长连续学习、累计有效学习日、累计背诵与拼写历史（含样本量正确率）及历史未归属会话时长，缺失或无法按日归属时长不伪造、不估算。
+- **响应式与导航状态保持**：`<960px` 手机及平板竖屏使用独立二级视图（顶部 `NavBar` 返回统计总览），`>=960px` 平板横屏及桌面使用左侧总览 + 右侧详情双栏；支持深链接与浏览器前进后退；进入子视图及返回总览保留原范围、选中指标、选中日期、翻页偏移及总览滚动位置；宽窄屏动态切换不丢状态；全过程只读，零用户数据写入。
+
+### 只读快照边界登记（未修改公共接口）
+
+1. `LearningStatisticsSnapshot.lifetime` 当前包含累计逐题拼写时长（`lifetime.spelling.activeDurationMs`）与全库未按日归属会话时长（`unallocatedRecallMs`、`unallocatedSpellingMs`），在非 `all` 范围下不单独携带全库可按日归属背诵时长。界面在 `累计学习历史` 中如实展示累计逐题拼写时长和全库未归属会话时长，当顶部为非 `all` 范围时提供一键切换至「全部」以查看全库可按日归属背诵时长与缺失次数，绝不将区间时长冒充为累计时长或做任何估算。
+2. `LearningStatisticsSnapshot.history` 提供逐日巩固记录，但未提供跨多日去重的巩固区间总词数与跨日去重轮次。界面在「今日巩固区间概览」仅汇总严格可加项（有记录天数、评分次数、有效时长、四档评分分布），每日去重词数与轮次在逐日卡片中分别展示，严禁通过相加每日去重数生成区间去重数。
+
+### 生产构建截图（27 张）
+
+执行 `npm run build` 后运行 `node e2e/statistics-screenshots.mjs`，在真实生产预览下检查根页面零横向溢出与零页面异常，截图保存在 `docs/screenshots/statistics-refinement/`：
+
+| 场景 | 320 × 568 | 390 × 844 | 820 × 1180 | 1180 × 820 | 1440 × 900 |
+| --- | --- | --- | --- | --- | --- |
+| 空数据总览 | — | [390x844](screenshots/statistics-refinement/390x844-empty-overview.png) | — | — | [1440x900](screenshots/statistics-refinement/1440x900-empty-overview.png) |
+| 统计总览 | [320x568](screenshots/statistics-refinement/320x568-overview.png) | [390x844](screenshots/statistics-refinement/390x844-overview.png) | [820x1180](screenshots/statistics-refinement/820x1180-overview.png) | [1180x820](screenshots/statistics-refinement/1180x820-overview.png) | [1440x900](screenshots/statistics-refinement/1440x900-overview.png) |
+| 详细记录 · 背诵 | — | [390x844](screenshots/statistics-refinement/390x844-records-recall.png) | — | — | — |
+| 详细记录 · 拼写（样本量） | — | [390x844](screenshots/statistics-refinement/390x844-records-spelling.png) | — | [1180x820](screenshots/statistics-refinement/1180x820-records-spelling.png) | — |
+| 详细记录 · 今日巩固 | — | [390x844](screenshots/statistics-refinement/390x844-records-consolidation.png) | [820x1180](screenshots/statistics-refinement/820x1180-records-consolidation.png) | — | [1440x900](screenshots/statistics-refinement/1440x900-records-consolidation.png) |
+| 各词本进度 | — | [390x844](screenshots/statistics-refinement/390x844-books.png) | [820x1180](screenshots/statistics-refinement/820x1180-books.png) | — | [1440x900](screenshots/statistics-refinement/1440x900-books.png) |
+| 复习预测 | — | [390x844](screenshots/statistics-refinement/390x844-forecast.png) | [820x1180](screenshots/statistics-refinement/820x1180-forecast.png) | [1180x820](screenshots/statistics-refinement/1180x820-forecast.png) | [1440x900](screenshots/statistics-refinement/1440x900-forecast.png) |
+| 累计学习历史 | — | [390x844](screenshots/statistics-refinement/390x844-history.png) | — | — | [1440x900](screenshots/statistics-refinement/1440x900-history.png) |
+| 深色 · 总览 | — | [390x844](screenshots/statistics-refinement/390x844-dark-overview.png) | — | — | [1440x900](screenshots/statistics-refinement/1440x900-dark-overview.png) |
+| 深色 · 今日巩固 | — | [390x844](screenshots/statistics-refinement/390x844-dark-records-consolidation.png) | — | — | — |
+| 深色 · 复习预测 | — | [390x844](screenshots/statistics-refinement/390x844-dark-forecast.png) | — | — | [1440x900](screenshots/statistics-refinement/1440x900-dark-forecast.png) |
+
+### 自动化验证结果
+
+- **Vitest 单元与集成测试**：`npm test` 全部通过（46 个测试文件 **351/351 通过**，保留原有 345 项业务测试，新增 6 项统计页面深度测试覆盖四子视图、深链接、日期/指标/滚动状态保持、样本量正确率、零数据、未知时长、巩固展开与零记录切换、各词本浏览不切当前本、读取失败重读、快速往返快照隔离、宽窄屏切换、真实 IndexedDB 恢复联动及 13 表零写入）。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite 生产包 + Service Worker 预缓存 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量词典）**6/6 通过**。
+- **生产 PWA 统计回归（Chromium）**：`e2e/statistics.spec.ts` **11/11 通过**，`e2e/phase4-integration.spec.ts` **2 通过、1 跳过**（缺历史归档环境变量），覆盖 320×568、390×844、820×1180、1180×820、1440×900 五种视口零横向溢出与全表零写入。
+- **生产 PWA 统计回归（WebKit）**：`e2e/statistics.spec.ts` **11/11 通过**（0 失败、0 跳过），覆盖真实 Service Worker、离线重开、读取失败重试、快速往返、全量恢复、大词本/混合流水与五视口溢出验证。
+

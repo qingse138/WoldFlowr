@@ -38,7 +38,13 @@ export async function installStatisticsReadControl(page: Page) {
       if (mode !== 'readonly' || !stores.has('user3_recallReviews') || !stores.has('user3_consolidationRatings') || stores.size !== 10) {
         return transaction.call(this, names, mode, options);
       }
-      const read: Read = { id: reads.length + 1, range: document.querySelector('select')?.value ?? '' };
+      const read: Read = {
+        id: reads.length + 1,
+        range:
+          document.querySelector('[data-statistics-range]')?.getAttribute('data-statistics-range') ??
+          document.querySelector('select')?.value ??
+          '',
+      };
       reads.push(read);
       const injected = fault;
       if (!repeat) fault = undefined;
