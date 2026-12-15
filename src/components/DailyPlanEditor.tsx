@@ -47,6 +47,8 @@ type PlanSnapshot = {
   generation: DataGeneration;
   targets: Record<PlanField, number>;
   completed: Record<PlanField, number>;
+  /** True when updated from a committed transaction after a post-write refresh failed. */
+  unverified?: boolean;
 };
 
 type FieldDraft = {
@@ -63,6 +65,17 @@ type SaveFeedback = {
   failedFields?: PlanField[];
 };
 
+type DayChangeNotice = {
+  targetDay: StudyDate;
+  message: string;
+};
+
+type RefreshResult =
+  | { status: 'ok'; snapshot: PlanSnapshot }
+  | { status: 'generation-changed' }
+  | { status: 'error'; message: string }
+  | { status: 'stale' };
+
 function parseTarget(text: string): number | null {
   const trimmed = text.trim();
   if (!/^\d+$/.test(trimmed)) return null;
@@ -76,6 +89,9 @@ function formatFieldNames(fields: readonly PlanField[]): string {
 
 const GENERATION_BLOCKED_MSG =
   '数据已恢复，旧操作未执行。当前弹窗中的计划已过期，请关闭弹窗并重新打开以核对最新计划。';
+
+const GENERATION_BLOCKED_AFTER_COMMIT_MSG =
+  '数据已恢复，旧操作未执行或已失效。先前提交的修改可能已被恢复覆盖，请关闭弹窗并重新打开以核对最新计划。';
 
 export function DailyPlanEditor({
   initial,
@@ -97,7 +113,7 @@ export function DailyPlanEditor({
   const [drafts, setDrafts] = useState<DraftMap>({});
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<PlanField, string>>>({});
   const [feedback, setFeedback] = useState<SaveFeedback | null>(null);
-  const [dayChangeBanner, setDayChangeBanner] = useState<string | null>(null);
+  const [dayChangeNotice, setDayChangeNotice] = useState<DayChangeNotice | null>(null);
   const [readError, setReadError] = useState('');
   const [generationBlocked, setGenerationBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -107,6 +123,7 @@ export function DailyPlanEditor({
   const sequenceRef = useRef(0);
   const aliveRef = useRef(true);
   const hasPartialSavedRef = useRef(false);
+  const generationBlockedRef = useRef(false);
   const focusedInitialRef = useRef(false);
 
   const newWordInputRef = useRef<HTMLInputElement>(null);
@@ -126,41 +143,49 @@ export function DailyPlanEditor({
     };
   }, []);
 
+  // Highest-priority terminal state once generation drift is detected.
+  const enterGenerationBlocked = useCallback((hadPriorCommit: boolean) => {
+    generationBlockedRef.current = true;
+    if (!aliveRef.current) return;
+    setGenerationBlocked(true);
+    setSnapshot(null);
+    setRecentlySaved([]);
+    setReadError('');
+    setDayChangeNotice(null);
+    setFeedback({
+      kind: 'error',
+      message: hadPriorCommit ? GENERATION_BLOCKED_AFTER_COMMIT_MSG : GENERATION_BLOCKED_MSG,
+    });
+  }, []);
+
   useEffect(() => {
     if (generation !== capturedGenerationRef.current) {
-      setGenerationBlocked(true);
-      setReadError('');
-      setFeedback({
-        kind: 'error',
-        message: GENERATION_BLOCKED_MSG,
-      });
+      enterGenerationBlocked(hasPartialSavedRef.current);
     }
-  }, [generation]);
+  }, [generation, enterGenerationBlocked]);
 
   const refresh = useCallback(
-    async (options?: { allowDuringSave?: boolean }): Promise<PlanSnapshot | null> => {
-      if (savingRef.current && !options?.allowDuringSave) return null;
+    async (options?: { allowDuringSave?: boolean }): Promise<RefreshResult> => {
+      if (savingRef.current && !options?.allowDuringSave) return { status: 'stale' };
       const expectedGeneration = capturedGenerationRef.current;
-      if (generation !== expectedGeneration) {
-        if (aliveRef.current) {
-          setGenerationBlocked(true);
-          setFeedback({
-            kind: 'error',
-            message: GENERATION_BLOCKED_MSG,
-          });
-        }
-        return null;
+      if (generation !== expectedGeneration || generationBlockedRef.current) {
+        enterGenerationBlocked(hasPartialSavedRef.current);
+        return { status: 'generation-changed' };
       }
 
       const id = ++sequenceRef.current;
       try {
-        const [nextRecall, nextSpelling, liveGeneration] = await Promise.all([
+        const [nextRecall, nextSpelling] = await Promise.all([
           getDailyRecallPlan(),
           getDailySpellingPlan(),
-          getDataGeneration(),
         ]);
-        if (!aliveRef.current || id !== sequenceRef.current) return null;
-        if (nextSpelling.generation !== expectedGeneration || liveGeneration !== expectedGeneration) {
+        const liveGeneration = await getDataGeneration();
+        if (!aliveRef.current || id !== sequenceRef.current) return { status: 'stale' };
+        if (
+          generationBlockedRef.current ||
+          nextSpelling.generation !== expectedGeneration ||
+          liveGeneration !== expectedGeneration
+        ) {
           throw new DataGenerationError('generation-changed');
         }
         if (nextRecall.studyDate !== nextSpelling.studyDate) {
@@ -179,26 +204,26 @@ export function DailyPlanEditor({
             reviewTarget: nextRecall.completed.review,
             spellingTarget: nextSpelling.completed,
           },
+          unverified: false,
         };
         setSnapshot(nextSnapshot);
         setReadError('');
-        return nextSnapshot;
+        setDayChangeNotice((previous) =>
+          previous && previous.targetDay !== nextSnapshot.studyDate ? null : previous,
+        );
+        return { status: 'ok', snapshot: nextSnapshot };
       } catch (error) {
-        if (!aliveRef.current || id !== sequenceRef.current) return null;
-        if (error instanceof DataGenerationError) {
-          setGenerationBlocked(true);
-          setReadError('');
-          setFeedback({
-            kind: 'error',
-            message: GENERATION_BLOCKED_MSG,
-          });
-          return null;
+        if (!aliveRef.current || id !== sequenceRef.current) return { status: 'stale' };
+        if (error instanceof DataGenerationError || generationBlockedRef.current) {
+          enterGenerationBlocked(hasPartialSavedRef.current);
+          return { status: 'generation-changed' };
         }
-        setReadError(describeError(error));
-        return null;
+        const message = describeError(error);
+        setReadError(message);
+        return { status: 'error', message };
       }
     },
-    [generation],
+    [generation, enterGenerationBlocked],
   );
 
   useStudyRefresh(refresh);
@@ -222,17 +247,23 @@ export function DailyPlanEditor({
     : [];
   const staleDayOrigin = staleDayDrafts.length > 0 ? drafts[staleDayDrafts[0]]?.day ?? null : null;
 
+  // Clear outdated dayChangeNotice when a newer rollover produces staleDayOrigin.
+  const activeDayChangeNotice =
+    !staleDayOrigin && dayChangeNotice && snapshot && dayChangeNotice.targetDay === snapshot.studyDate
+      ? dayChangeNotice
+      : null;
+
   const getFieldValue = (key: PlanField): string => {
     const draft = drafts[key];
     if (draft !== undefined) return draft.text;
     if (snapshot) return String(snapshot.targets[key]);
-    if (recall && key !== 'spellingTarget') return String(recall.targets[key]);
+    if (!generationBlocked && recall && key !== 'spellingTarget') return String(recall.targets[key]);
     return '';
   };
 
   const getFieldCompleted = (key: PlanField): number | null => {
     if (snapshot) return snapshot.completed[key];
-    if (recall) {
+    if (!generationBlocked && recall) {
       if (key === 'newWordTarget') return recall.completed.new;
       if (key === 'reviewTarget') return recall.completed.review;
     }
@@ -241,19 +272,33 @@ export function DailyPlanEditor({
 
   const getFieldPersistedTarget = (key: PlanField): number | null => {
     if (snapshot) return snapshot.targets[key];
-    if (recall && key !== 'spellingTarget') return recall.targets[key];
+    if (!generationBlocked && recall && key !== 'spellingTarget') return recall.targets[key];
     return null;
   };
 
   const handleFieldChange = (key: PlanField, nextText: string) => {
     if (!snapshot || generationBlocked || busy) return;
-    setDrafts((previous) => ({
-      ...previous,
-      [key]: {
-        day: previous[key]?.day ?? snapshot.studyDate,
-        text: nextText,
-      },
-    }));
+    setDrafts((previous) => {
+      const existing = previous[key];
+      const draftDay = existing?.day ?? snapshot.studyDate;
+      const parsed = parseTarget(nextText);
+      // Same study date & reverted back to current persisted snapshot value:
+      // exit dirty draft set so future refreshes follow external updates cleanly.
+      // Cross-day drafts are NOT auto-cleared by equality to preserve explicit rollover confirmation.
+      if (draftDay === snapshot.studyDate && parsed !== null && parsed === snapshot.targets[key]) {
+        if (!existing) return previous;
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      }
+      return {
+        ...previous,
+        [key]: {
+          day: draftDay,
+          text: nextText,
+        },
+      };
+    });
     setFieldErrors((previous) => {
       if (!previous[key]) return previous;
       const copy = { ...previous };
@@ -270,27 +315,23 @@ export function DailyPlanEditor({
     if (busy) return;
     setDrafts({});
     setFieldErrors({});
-    setDayChangeBanner(null);
+    setDayChangeNotice(null);
     setFeedback(null);
   };
 
   const handleClose = () => {
     if (savingRef.current) return;
-    if (hasPartialSavedRef.current) {
+    if (hasPartialSavedRef.current && !generationBlockedRef.current) {
       onPartialSaved?.();
     }
     onClose();
   };
 
   const save = trackAppWrite(async () => {
-    if (!snapshot || savingRef.current || readError || generationBlocked) return;
+    if (!snapshot || savingRef.current || readError || generationBlocked || generationBlockedRef.current) return;
     const expectedGeneration = capturedGenerationRef.current;
     if (generation !== expectedGeneration) {
-      setGenerationBlocked(true);
-      setFeedback({
-        kind: 'error',
-        message: GENERATION_BLOCKED_MSG,
-      });
+      enterGenerationBlocked(hasPartialSavedRef.current);
       return;
     }
 
@@ -324,9 +365,10 @@ export function DailyPlanEditor({
         }
       }
       setDrafts(updatedDrafts);
-      setDayChangeBanner(
-        `已进入新的学习日（${snapshot.studyDate}），已刷新今日实际计划。请核对后再次点击「保存计划」沿用未保存草稿，或点击「放弃草稿」。`,
-      );
+      setDayChangeNotice({
+        targetDay: snapshot.studyDate,
+        message: `已进入新的学习日（${snapshot.studyDate}），已刷新今日实际计划。请核对后再次点击「保存计划」沿用未保存草稿，或点击「放弃草稿」。`,
+      });
       setFeedback(null);
       return;
     }
@@ -358,7 +400,7 @@ export function DailyPlanEditor({
     if (recallFieldsToSave.length === 0 && spellingToSave === null) {
       setDrafts({});
       setFieldErrors({});
-      setDayChangeBanner(null);
+      setDayChangeNotice(null);
       setFeedback({ kind: 'info', message: '当前目标没有变化，无需保存。' });
       return;
     }
@@ -367,19 +409,25 @@ export function DailyPlanEditor({
     setBusy(true);
     setFieldErrors({});
     setFeedback(null);
-    setDayChangeBanner(null);
+    setDayChangeNotice(null);
 
     const expectedStudyDate = snapshot.studyDate;
     const savedInThisAttempt: PlanField[] = [];
     const failedFields: PlanField[] = [];
+    let committedRecallResult: DailyRecallPlan | null = null;
     let failureError: unknown = null;
 
     try {
       // Deterministic order: 1) recall patch (if any), 2) spelling target (if any).
       if (recallFieldsToSave.length > 0) {
         try {
-          await updateDailyRecallPlan(recallPatch, expectedStudyDate, expectedGeneration);
+          committedRecallResult = await updateDailyRecallPlan(
+            recallPatch,
+            expectedStudyDate,
+            expectedGeneration,
+          );
           savedInThisAttempt.push(...recallFieldsToSave);
+          hasPartialSavedRef.current = true;
         } catch (error) {
           failureError = error;
           failedFields.push(...recallFieldsToSave);
@@ -393,6 +441,7 @@ export function DailyPlanEditor({
         try {
           await updateDailySpellingPlan(spellingToSave, expectedStudyDate, expectedGeneration);
           savedInThisAttempt.push('spellingTarget');
+          hasPartialSavedRef.current = true;
         } catch (error) {
           failureError = error;
           failedFields.push('spellingTarget');
@@ -402,6 +451,17 @@ export function DailyPlanEditor({
       if (!aliveRef.current) return;
 
       if (failureError === null) {
+        // Post-commit generation check in case a silent restore happened before UI feedback.
+        try {
+          const liveGen = await getDataGeneration();
+          if (!aliveRef.current) return;
+          if (generationBlockedRef.current || liveGen !== expectedGeneration) {
+            enterGenerationBlocked(true);
+            return;
+          }
+        } catch {
+          // If read-only generation check fails transiently, still proceed with normal post-save reload.
+        }
         setDrafts({});
         setRecentlySaved([]);
         onSaved();
@@ -417,25 +477,15 @@ export function DailyPlanEditor({
         }
       }
 
-      if (savedInThisAttempt.length > 0) {
-        hasPartialSavedRef.current = true;
-        setRecentlySaved((previous) => Array.from(new Set([...previous, ...savedInThisAttempt])));
-        onPartialSaved?.();
+      // Generation drift detected directly during write -> highest priority terminal state (P1-2A).
+      if (failureError instanceof DataGenerationError || generationBlockedRef.current) {
+        setDrafts(remainingDrafts);
+        enterGenerationBlocked(savedInThisAttempt.length > 0 || hasPartialSavedRef.current);
+        return;
       }
 
-      if (failureError instanceof DataGenerationError) {
-        setDrafts(remainingDrafts);
-        setGenerationBlocked(true);
-        setFeedback({
-          kind: savedInThisAttempt.length > 0 ? 'partial' : 'error',
-          savedFields: savedInThisAttempt.length > 0 ? savedInThisAttempt : undefined,
-          failedFields,
-          message:
-            savedInThisAttempt.length > 0
-              ? `已保存：${formatFieldNames(savedInThisAttempt)}（已持久化，不会回滚）。未保存：${formatFieldNames(failedFields)}（数据已恢复，请关闭弹窗并重新打开以核对最新计划）。`
-              : GENERATION_BLOCKED_MSG,
-        });
-        return;
+      if (savedInThisAttempt.length > 0) {
+        onPartialSaved?.();
       }
 
       const isStudyDateChanged =
@@ -445,8 +495,15 @@ export function DailyPlanEditor({
       const refreshed = await refresh({ allowDuringSave: true });
       if (!aliveRef.current) return;
 
+      // Generation drift detected during post-failure refresh -> highest priority (P1-2B).
+      if (refreshed.status === 'generation-changed' || generationBlockedRef.current) {
+        setDrafts(remainingDrafts);
+        enterGenerationBlocked(savedInThisAttempt.length > 0 || hasPartialSavedRef.current);
+        return;
+      }
+
       if (isStudyDateChanged) {
-        const nextDay = refreshed?.studyDate;
+        const nextDay = refreshed.status === 'ok' ? refreshed.snapshot.studyDate : null;
         const confirmedDrafts: DraftMap = {};
         for (const key of failedFields) {
           const draft = remainingDrafts[key];
@@ -458,10 +515,15 @@ export function DailyPlanEditor({
           }
         }
         setDrafts(confirmedDrafts);
-        setDayChangeBanner(
+        // Never carry old-day saved badges onto a new study date snapshot.
+        setRecentlySaved([]);
+        setDayChangeNotice(
           nextDay
-            ? `已进入新的学习日（${nextDay}），已刷新今日实际计划。请核对后再次点击「保存计划」沿用未保存草稿，或点击「放弃草稿」。`
-            : '已进入新的学习日，请重新读取后确认是否沿用未保存草稿。',
+            ? {
+                targetDay: nextDay,
+                message: `已进入新的学习日（${nextDay}），已刷新今日实际计划。请核对后再次点击「保存计划」沿用未保存草稿，或点击「放弃草稿」。`,
+              }
+            : null,
         );
         if (savedInThisAttempt.length > 0) {
           setFeedback({
@@ -476,13 +538,60 @@ export function DailyPlanEditor({
 
       setDrafts(remainingDrafts);
       const reason = describeError(failureError);
+
       if (savedInThisAttempt.length > 0) {
-        setFeedback({
-          kind: 'partial',
-          savedFields: savedInThisAttempt,
-          failedFields,
-          message: `已保存：${formatFieldNames(savedInThisAttempt)}（已生效，不会回滚）。未保存：${formatFieldNames(failedFields)}（${reason}）。可重试仅保存未成功项目。`,
-        });
+        if (refreshed.status === 'ok') {
+          if (refreshed.snapshot.studyDate === expectedStudyDate) {
+            setRecentlySaved((previous) => Array.from(new Set([...previous, ...savedInThisAttempt])));
+          } else {
+            setRecentlySaved([]);
+          }
+          setFeedback({
+            kind: 'partial',
+            savedFields: savedInThisAttempt,
+            failedFields,
+            message: `已保存：${formatFieldNames(savedInThisAttempt)}（已生效，不会回滚）。未保存：${formatFieldNames(failedFields)}（${reason}）。可重试仅保存未成功项目。`,
+          });
+        } else {
+          // P2-1: Recall committed, spelling failed, and post-write refresh also failed.
+          // Apply the genuine committed recall transaction result for the same day/generation
+          // and mark snapshot as unverified until refresh succeeds (never show stale old value with saved badge).
+          if (
+            committedRecallResult &&
+            committedRecallResult.studyDate === expectedStudyDate &&
+            snapshot.studyDate === expectedStudyDate &&
+            snapshot.generation === expectedGeneration
+          ) {
+            const applied = committedRecallResult;
+            setSnapshot((previous) =>
+              previous &&
+              previous.studyDate === expectedStudyDate &&
+              previous.generation === expectedGeneration
+                ? {
+                    ...previous,
+                    targets: {
+                      ...previous.targets,
+                      newWordTarget: applied.targets.newWordTarget,
+                      reviewTarget: applied.targets.reviewTarget,
+                    },
+                    completed: {
+                      ...previous.completed,
+                      newWordTarget: applied.completed.new,
+                      reviewTarget: applied.completed.review,
+                    },
+                    unverified: true,
+                  }
+                : previous,
+            );
+          }
+          setRecentlySaved([]);
+          setFeedback({
+            kind: 'partial',
+            savedFields: savedInThisAttempt,
+            failedFields,
+            message: `已提交：${formatFieldNames(savedInThisAttempt)}（已生效，不会回滚）；未保存：${formatFieldNames(failedFields)}（${reason}）。重新读取最新计划失败，当前展示为最后一次确认值，请点击「重新读取」核实后再重试未保存项目。`,
+          });
+        }
       } else {
         setFeedback({
           kind: 'error',
@@ -496,7 +605,7 @@ export function DailyPlanEditor({
     }
   });
 
-  const studyDateLabel = snapshot?.studyDate ?? recall?.studyDate ?? null;
+  const studyDateLabel = generationBlocked ? null : (snapshot?.studyDate ?? recall?.studyDate ?? null);
   const hasDrafts = Object.keys(drafts).length > 0;
   const submitDisabled = !snapshot || Boolean(readError) || generationBlocked || busy;
 
@@ -517,10 +626,14 @@ export function DailyPlanEditor({
         }}
       >
         <p className={styles.meta}>
-          {studyDateLabel ? `当前学习日：${studyDateLabel} · 各词本共用` : '正在读取今日计划 · 各词本共用'}
+          {generationBlocked
+            ? '当前弹窗计划已过期 · 请关闭后重新打开'
+            : studyDateLabel
+              ? `当前学习日：${studyDateLabel} · 各词本共用`
+              : '正在读取今日计划 · 各词本共用'}
         </p>
 
-        {readError && (
+        {readError && !generationBlocked && (
           <div className={styles.alertBox} role="alert">
             <span>{readError}</span>
             <Button variant="plain" compact disabled={busy} onClick={() => void refresh()}>
@@ -529,7 +642,7 @@ export function DailyPlanEditor({
           </div>
         )}
 
-        {staleDayOrigin && snapshot && (
+        {!generationBlocked && staleDayOrigin && snapshot && (
           <div className={styles.alertBox} role="alert">
             <span>
               编辑时的学习日为 {staleDayOrigin}，现已进入新的学习日（{snapshot.studyDate}
@@ -538,9 +651,9 @@ export function DailyPlanEditor({
           </div>
         )}
 
-        {dayChangeBanner && (
+        {!generationBlocked && activeDayChangeNotice && (
           <div className={styles.alertBox} role="alert">
-            <span>{dayChangeBanner}</span>
+            <span>{activeDayChangeNotice.message}</span>
           </div>
         )}
 
@@ -564,11 +677,14 @@ export function DailyPlanEditor({
             const meta = FIELD_META[key];
             const completed = getFieldCompleted(key);
             const persistedTarget = getFieldPersistedTarget(key);
-            const isSaved = recentlySaved.includes(key);
+            const isSaved = !generationBlocked && !snapshot?.unverified && recentlySaved.includes(key);
             const isPendingDraft =
+              !generationBlocked &&
               drafts[key] !== undefined &&
               snapshot !== null &&
-              parseTarget(drafts[key]!.text) !== snapshot.targets[key];
+              (drafts[key]!.day !== snapshot.studyDate ||
+                parseTarget(drafts[key]!.text) !== snapshot.targets[key]);
+            const targetCaption = snapshot?.unverified ? '最后确认' : meta.targetLabel;
             return (
               <div
                 key={key}
@@ -581,7 +697,9 @@ export function DailyPlanEditor({
               >
                 <div className={styles.fieldHeader}>
                   <span className={styles.fieldStats}>
-                    已完成 {completed ?? '…'} · {meta.targetLabel} {persistedTarget ?? '…'}
+                    {generationBlocked
+                      ? '待重新打开核对'
+                      : `已完成 ${completed ?? '…'} · ${targetCaption} ${persistedTarget ?? '…'}`}
                   </span>
                   {isSaved && <span className={styles.savedTag}>已保存</span>}
                   {!isSaved && isPendingDraft && <span className={styles.draftTag}>待保存</span>}
@@ -615,7 +733,7 @@ export function DailyPlanEditor({
             </Button>
           )}
           <Button type="submit" fullWidth busy={busy} disabled={submitDisabled}>
-            {feedback?.kind === 'partial' ? '重试未保存项' : '保存计划'}
+            {!generationBlocked && feedback?.kind === 'partial' ? '重试未保存项' : '保存计划'}
           </Button>
         </div>
       </form>

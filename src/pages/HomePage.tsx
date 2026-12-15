@@ -32,7 +32,7 @@ import {
   getConsolidationCandidates,
   listResumableConsolidationSessions,
 } from '../services/consolidation-sessions';
-import { DataGenerationError, getDataGeneration } from '../services/data-generation';
+import { DataGenerationError, getDataGeneration, type DataGeneration } from '../services/data-generation';
 import {
   getHomeLearningData,
   listResumableRecallSessions,
@@ -41,6 +41,7 @@ import {
 } from '../services/home-learning';
 import { RecallError } from '../services/recall-queue';
 import { getRecallSession, startRecallSession } from '../services/recall-sessions';
+import { getSettings } from '../services/settings';
 import { createWordbook, WordbookError } from '../services/wordbooks';
 import type { StudyDate, WordbookId } from '../types';
 import styles from './HomePage.module.css';
@@ -57,14 +58,25 @@ type HomeRequest = {
   readAgain: boolean;
   promise: Promise<HomeLearningData | null>;
 };
+type ConsolidationQuery = {
+  wordbookId: WordbookId | null;
+  blocked: boolean;
+  generation: DataGeneration;
+  dayBoundary: number | undefined;
+};
+type ConsolidationRequest = {
+  query: ConsolidationQuery;
+  readAgain: boolean;
+  promise: Promise<void>;
+};
 type ConsolidationStatus =
   | {
       kind: 'loading';
-      wordbookId: WordbookId;
+      query: ConsolidationQuery;
     }
   | {
       kind: 'ready';
-      wordbookId: WordbookId;
+      query: ConsolidationQuery;
       studyDate: StudyDate;
       candidateCount: number;
       todayResumableCount: number;
@@ -72,10 +84,12 @@ type ConsolidationStatus =
     }
   | {
       kind: 'error';
-      wordbookId: WordbookId;
+      query: ConsolidationQuery;
       message: string;
       reopen?: boolean;
     };
+
+const MAX_CONSOLIDATION_MISMATCH_RETRIES = 2;
 
 function formatConsolidationSummary(status: Extract<ConsolidationStatus, { kind: 'ready' }>): string {
   const { candidateCount, todayResumableCount, pastResumableCount } = status;
@@ -131,7 +145,6 @@ export function HomePage() {
 
   const [editing, setEditing] = useState<PlanField | null>(null);
   const [consolidation, setConsolidation] = useState<ConsolidationStatus | null>(null);
-  const consolidationSeqRef = useRef(0);
 
   const activeId = currentBook?.id ?? null;
   const retention = settings?.desiredRetention;
@@ -141,96 +154,176 @@ export function HomePage() {
     () => ({ wordbookId: activeId, blocked: loading || switchingBook }),
     [activeId, loading, switchingBook, retention, dayBoundary, reviewAcross],
   );
+  const consolidationQuery = useMemo<ConsolidationQuery>(
+    () => ({ wordbookId: activeId, blocked: loading || switchingBook, generation, dayBoundary }),
+    [activeId, loading, switchingBook, generation, dayBoundary],
+  );
   const queryRef = useRef(homeQuery);
   queryRef.current = homeQuery;
+  const consolidationQueryRef = useRef(consolidationQuery);
+  consolidationQueryRef.current = consolidationQuery;
   const requestRef = useRef<HomeRequest | null>(null);
+  const consolidationRequestRef = useRef<ConsolidationRequest | null>(null);
+  const daySyncGuardRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
 
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
-      consolidationSeqRef.current += 1;
+      consolidationRequestRef.current = null;
     };
   }, []);
 
-  const fetchConsolidationStatus = useCallback(async () => {
-    const query = queryRef.current;
-    const targetBookId = query.wordbookId;
-    if (!aliveRef.current || query.blocked || switchingBookRef.current || !targetBookId) {
-      consolidationSeqRef.current += 1;
-      if (aliveRef.current) setConsolidation(null);
-      return;
-    }
-    const seq = ++consolidationSeqRef.current;
-    setConsolidation((previous) =>
-      previous && previous.wordbookId === targetBookId && previous.kind === 'ready'
-        ? previous
-        : { kind: 'loading', wordbookId: targetBookId },
-    );
-    try {
-      const [candidates, sessions, liveGeneration] = await Promise.all([
-        getConsolidationCandidates(),
-        listResumableConsolidationSessions(),
-        getDataGeneration(),
-      ]);
-      if (
-        !aliveRef.current ||
-        seq !== consolidationSeqRef.current ||
-        switchingBookRef.current ||
-        queryRef.current.wordbookId !== targetBookId
-      ) {
-        return;
+  const fetchConsolidationStatus = useCallback(
+    (mode: 'refresh' | 'invalidate' = 'refresh'): Promise<void> => {
+      const query = consolidationQueryRef.current;
+      const targetBookId = query.wordbookId;
+      if (!aliveRef.current || query.blocked || switchingBookRef.current || !targetBookId) {
+        consolidationRequestRef.current = null;
+        if (aliveRef.current) setConsolidation(null);
+        return Promise.resolve();
       }
-      if (candidates.generation !== generation || liveGeneration !== generation) {
-        throw new DataGenerationError('generation-changed');
+
+      if (mode === 'invalidate') {
+        setConsolidation({ kind: 'loading', query });
       }
-      if (candidates.wordbookId !== targetBookId) {
-        return;
+
+      const pending = consolidationRequestRef.current;
+      if (pending?.query === query) {
+        if (mode === 'invalidate') pending.readAgain = true;
+        return pending.promise;
       }
-      const bookSessions = sessions.filter((session) => session.wordbookId === targetBookId);
-      let todayResumableCount = 0;
-      let pastResumableCount = 0;
-      for (const session of bookSessions) {
-        if (session.studyDate === candidates.studyDate) {
-          todayResumableCount += 1;
-        } else {
-          pastResumableCount += 1;
-        }
+
+      const ownsQuery = (): boolean =>
+        aliveRef.current &&
+        consolidationRequestRef.current === request &&
+        consolidationQueryRef.current === query &&
+        !switchingBookRef.current;
+
+      if (mode === 'refresh') {
+        setConsolidation((previous) =>
+          previous && previous.query === query && previous.kind === 'ready'
+            ? previous
+            : { kind: 'loading', query },
+        );
       }
-      setConsolidation({
-        kind: 'ready',
-        wordbookId: targetBookId,
-        studyDate: candidates.studyDate,
-        candidateCount: candidates.items.length,
-        todayResumableCount,
-        pastResumableCount,
-      });
-    } catch (err: unknown) {
-      if (
-        !aliveRef.current ||
-        seq !== consolidationSeqRef.current ||
-        switchingBookRef.current ||
-        queryRef.current.wordbookId !== targetBookId
-      ) {
-        return;
-      }
-      if (err instanceof DataGenerationError) {
-        setConsolidation({
-          kind: 'error',
-          wordbookId: targetBookId,
-          message: '数据已恢复，请重新打开首页核对',
-          reopen: true,
-        });
-        return;
-      }
-      setConsolidation({
-        kind: 'error',
-        wordbookId: targetBookId,
-        message: describeError(err),
-      });
-    }
-  }, [generation]);
+
+      const request: ConsolidationRequest = {
+        query,
+        readAgain: false,
+        promise: Promise.resolve().then(async () => {
+          let mismatchRetries = 0;
+          try {
+            while (ownsQuery()) {
+              request.readAgain = false;
+              const [candidates, sessions] = await Promise.all([
+                getConsolidationCandidates(),
+                listResumableConsolidationSessions(),
+              ]);
+              // Post-read context & generation verification (captures silent restore / concurrent book switch).
+              const [liveSettings, liveGeneration] = await Promise.all([
+                getSettings(),
+                getDataGeneration(),
+              ]);
+              if (!ownsQuery()) return;
+              if (request.readAgain) continue;
+
+              if (candidates.generation !== query.generation || liveGeneration !== query.generation) {
+                throw new DataGenerationError('generation-changed');
+              }
+
+              const bookMismatch =
+                candidates.wordbookId !== targetBookId ||
+                liveSettings.activeWordbookId !== targetBookId;
+              const foreignSessionDetected = sessions.some(
+                (session) => session.wordbookId !== targetBookId,
+              );
+              const boundaryChanged =
+                query.dayBoundary !== undefined &&
+                liveSettings.dayBoundaryMinutes !== query.dayBoundary;
+
+              let futureSessionDetected = false;
+              let todayResumableCount = 0;
+              let pastResumableCount = 0;
+              if (!foreignSessionDetected) {
+                for (const session of sessions) {
+                  if (session.studyDate > candidates.studyDate) {
+                    futureSessionDetected = true;
+                    break;
+                  }
+                  if (session.studyDate === candidates.studyDate) {
+                    todayResumableCount += 1;
+                  } else {
+                    pastResumableCount += 1;
+                  }
+                }
+              }
+
+              if (bookMismatch || foreignSessionDetected || boundaryChanged || futureSessionDetected) {
+                setConsolidation({ kind: 'loading', query });
+                if (bookMismatch) {
+                  await refresh();
+                  if (!ownsQuery()) return;
+                }
+                if (request.readAgain) continue;
+                if (mismatchRetries < MAX_CONSOLIDATION_MISMATCH_RETRIES) {
+                  mismatchRetries += 1;
+                  continue;
+                }
+                const missingBook =
+                  candidates.wordbookId === null || liveSettings.activeWordbookId === null;
+                setConsolidation({
+                  kind: 'error',
+                  query,
+                  message: missingBook
+                    ? '当前单词本已不存在，请刷新核对'
+                    : futureSessionDetected || boundaryChanged
+                      ? '学习日上下文已变化，请重试'
+                      : '当前词本状态已变化，请重试',
+                });
+                return;
+              }
+
+              setConsolidation({
+                kind: 'ready',
+                query,
+                studyDate: candidates.studyDate,
+                candidateCount: candidates.items.length,
+                todayResumableCount,
+                pastResumableCount,
+              });
+              return;
+            }
+          } catch (err: unknown) {
+            if (!ownsQuery()) return;
+            if (err instanceof DataGenerationError) {
+              setConsolidation({
+                kind: 'error',
+                query,
+                message: '数据已恢复，请重新打开首页核对',
+                reopen: true,
+              });
+              return;
+            }
+            setConsolidation({
+              kind: 'error',
+              query,
+              message: describeError(err),
+            });
+          } finally {
+            if (consolidationRequestRef.current === request) {
+              consolidationRequestRef.current = null;
+            }
+          }
+        }),
+      };
+
+      consolidationRequestRef.current = request;
+      return request.promise;
+    },
+    [refresh],
+  );
 
   const fetchHomeData = useCallback((mode: 'refresh' | 'invalidate' = 'refresh') => {
     const query = queryRef.current;
@@ -304,19 +397,19 @@ export function HomePage() {
 
   useEffect(() => {
     void fetchConsolidationStatus();
-  }, [activeId, loading, switchingBook, dayBoundary, generation, fetchConsolidationStatus]);
+  }, [consolidationQuery, fetchConsolidationStatus]);
 
   useEffect(() => {
     const pollIfVisible = () => {
       if (document.visibilityState === 'visible') {
         void fetchHomeData();
-        void fetchConsolidationStatus();
+        void fetchConsolidationStatus('refresh');
       }
     };
     const refreshOnReturn = () => {
       if (document.visibilityState === 'visible') {
         void fetchHomeData('invalidate');
-        void fetchConsolidationStatus();
+        void fetchConsolidationStatus('invalidate');
       }
     };
     const timer = window.setInterval(pollIfVisible, HOME_REFRESH_INTERVAL_MS);
@@ -336,29 +429,57 @@ export function HomePage() {
   const homeReady = Boolean(homeData) && pendingQuery !== homeQuery && !homeQuery.blocked;
   const canUseHomeData = () => homeReady && !switchingBookRef.current && requestRef.current?.query !== homeQuery;
 
+  const matchedConsolidation =
+    consolidation && consolidation.query === consolidationQuery ? consolidation : null;
   const homeStudyDate = homeData?.plan.studyDate ?? null;
-  const consolidationDayMismatch =
-    consolidation?.kind === 'ready' &&
-    homeStudyDate !== null &&
-    consolidation.studyDate !== homeStudyDate;
+  const consStudyDate = matchedConsolidation?.kind === 'ready' ? matchedConsolidation.studyDate : null;
+  const consolidationOlderThanHome = Boolean(
+    homeStudyDate && consStudyDate && consStudyDate < homeStudyDate,
+  );
+  const homeOlderThanConsolidation = Boolean(
+    homeStudyDate && consStudyDate && homeStudyDate < consStudyDate,
+  );
 
   useEffect(() => {
-    if (consolidationDayMismatch) {
-      void fetchConsolidationStatus();
+    if (consolidationOlderThanHome && homeStudyDate && consStudyDate) {
+      const key = `cons:${homeStudyDate}:${consStudyDate}`;
+      if (daySyncGuardRef.current !== key) {
+        daySyncGuardRef.current = key;
+        void fetchConsolidationStatus('invalidate');
+      }
+      return;
     }
-  }, [consolidationDayMismatch, fetchConsolidationStatus]);
+    if (homeOlderThanConsolidation && homeStudyDate && consStudyDate) {
+      const key = `home:${homeStudyDate}:${consStudyDate}`;
+      if (daySyncGuardRef.current !== key) {
+        daySyncGuardRef.current = key;
+        void fetchHomeData('invalidate');
+      }
+      return;
+    }
+    if (homeStudyDate && consStudyDate && homeStudyDate === consStudyDate) {
+      daySyncGuardRef.current = null;
+    }
+  }, [
+    consolidationOlderThanHome,
+    homeOlderThanConsolidation,
+    homeStudyDate,
+    consStudyDate,
+    fetchConsolidationStatus,
+    fetchHomeData,
+  ]);
 
   const currentConsolidation =
-    active && consolidation && consolidation.wordbookId === active.id && !consolidationDayMismatch
-      ? consolidation
-      : null;
+    matchedConsolidation && !consolidationOlderThanHome ? matchedConsolidation : null;
   const consolidationSummaryText =
     currentConsolidation?.kind === 'ready'
       ? formatConsolidationSummary(currentConsolidation)
       : currentConsolidation?.kind === 'error'
         ? currentConsolidation.reopen
           ? '数据已恢复，请重新打开首页'
-          : '状态读取失败'
+          : currentConsolidation.message === '当前单词本已不存在，请刷新核对'
+            ? '当前单词本已不存在'
+            : '状态读取失败'
         : '正在读取巩固状态…';
   const showConsolidationRetry =
     currentConsolidation?.kind === 'error' && !currentConsolidation.reopen;
@@ -555,7 +676,7 @@ export function HomePage() {
                 compact
                 className={styles.consolidateRetry}
                 aria-label="重试读取今日巩固状态"
-                onClick={() => void fetchConsolidationStatus()}
+                onClick={() => void fetchConsolidationStatus('invalidate')}
               >
                 重试
               </Button>

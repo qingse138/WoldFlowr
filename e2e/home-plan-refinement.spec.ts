@@ -239,3 +239,82 @@ test('五种视口响应式零溢出、44px 触控目标、深浅色与模态隔
     await expect(dialog).toHaveCount(0);
   }
 });
+
+test('PR #20 审查回归：草稿恢复原值不覆盖他页更新 + 同词本无广播恢复后巩固零旧数据残留与零写入', async ({
+  page,
+  context,
+  pages,
+}) => {
+  await setupWithBook(page, pages);
+
+  // 1. P1-1：新词 20 -> 30 -> 20，标签页 2 改为 50，标签页 1 刷新后仅改拼写为 15 并保存
+  await button(page, '调整计划').click();
+  const dialog1 = page.getByRole('dialog', { name: '每日计划' });
+  const newInput1 = dialog1.getByLabel('今日新词目标');
+  await expect(newInput1).toBeEnabled();
+  await newInput1.fill('30');
+  await newInput1.fill('20');
+
+  const tab2 = await context.newPage();
+  await tab2.setViewportSize(PHONE);
+  await tab2.clock.setFixedTime(AT);
+  await go(tab2, pages);
+  await button(tab2, '调整计划').click();
+  const dialog2 = tab2.getByRole('dialog', { name: '每日计划' });
+  await dialog2.getByLabel('今日新词目标').fill('50');
+  await button(dialog2, '保存计划').click();
+  await expect(dialog2).toHaveCount(0);
+  const afterTab2 = await readLearningData(page);
+  expect(rows(afterTab2, 'dailyPlans')).toEqual([
+    { studyDate: '2028-01-03', newWordTarget: 50, reviewTarget: 100, spellingTarget: 0 },
+  ]);
+
+  // 标签页 1 触发前台刷新 -> 恢复过原值的新词应跟随变为 50
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect(newInput1).toHaveValue('50');
+  await dialog1.getByLabel('每日拼写目标').fill('15');
+  await button(dialog1, '保存计划').click();
+  await expect(dialog1).toHaveCount(0);
+
+  const afterTab1 = await readLearningData(page);
+  expect(changedTables(afterTab2, afterTab1)).toEqual(['dailyPlans']);
+  expect(afterTab1.generation).toBe(afterTab2.generation);
+  expect(rows(afterTab1, 'dailyPlans')).toEqual([
+    { studyDate: '2028-01-03', newWordTarget: 50, reviewTarget: 100, spellingTarget: 15 },
+  ]);
+  await tab2.close();
+
+  // 2. P1-4：背诵 1 词使首页显示「可巩固 1 词」，然后无广播递增持久代次并触发前台刷新 -> 绝不继续展示旧摘要且零写入
+  await button(page, '开始背词').click();
+  await button(page, '显示释义').click();
+  await button(page, /^熟练/).click();
+  await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
+  await button(page, '返回首页').click();
+  await expect(button(page, /^今日巩固/)).toContainText('可巩固 1 词');
+
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction('runtimeState3', 'readwrite');
+    tx.objectStore('runtimeState3').put({ id: 'generation', value: 1 });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  });
+  const afterSilentRestore = await readLearningData(page);
+  expect(afterSilentRestore.generation).toBe(1);
+
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect(button(page, /^今日巩固/)).toContainText('数据已恢复，请重新打开首页');
+  await expect(button(page, /^今日巩固/)).not.toContainText('可巩固 1 词');
+  await assertUnchanged(page, afterSilentRestore);
+});
