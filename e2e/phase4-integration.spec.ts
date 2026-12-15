@@ -175,8 +175,8 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   const stats = await context.newPage();
   await installStatisticsReadControl(stats);
   await setTime(stats, firstDay);
-  await go(stats, pages, '/statistics');
-  await expect(heading(stats, '学习数据总览')).toBeVisible();
+  await go(stats, pages, '/statistics?view=books');
+  await expect(stats.getByRole('heading', { name: '全局去重学习进度' })).toBeVisible();
   await rate(page, '熟练');
   await expect(heading(page, 'ability')).toBeVisible();
   const learned = await readLearningData(page);
@@ -303,12 +303,23 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await page.evaluate(() => window.wordFlowTestSpeech.finish(0));
   expect(await readLearningData(page)).toEqual(live);
 
-  await stats.getByLabel('时间范围').selectOption('all');
-  await expect(heading(stats, '未来 30 天待复习')).toBeVisible();
-  await expect(stats.getByRole('table', { name: '今日巩固每日统计' }).getByRole('row', { name: new RegExp(dueDay) })
-    .getByRole('cell').first()).toHaveText('1');
+  if (stats.viewportSize()!.width < 960) {
+    await button(stats, '统计总览').click();
+  }
+  await stats.getByRole('radiogroup', { name: '时间范围' }).getByRole('radio', { name: '全部' }).click();
+  await expect(stats.getByRole('region', { name: '区间摘要' })).toBeVisible();
+  await stats.getByRole('navigation', { name: '统计详情分类' }).getByRole('button', { name: /^详细记录/ }).click();
+  await stats.getByRole('radiogroup', { name: '详细记录分类' }).getByRole('radio', { name: '今日巩固' }).click();
+  await expect(stats.getByLabel('今日巩固每日记录').getByRole('button', { name: new RegExp(dueDay) }))
+    .toContainText('1 次');
   await button(stats, '重新读取').click();
-  await expect(heading(stats, '未来 30 天待复习')).toBeVisible();
+  await expect(stats.getByLabel('今日巩固每日记录').getByRole('button', { name: new RegExp(dueDay) }))
+    .toContainText('1 次');
+  if (stats.viewportSize()!.width < 960) {
+    await button(stats, '统计总览').click();
+  }
+  await stats.getByRole('navigation', { name: '统计详情分类' }).getByRole('button', { name: /^各词本进度/ }).click();
+  await expect(stats.getByRole('heading', { name: '全局去重学习进度' })).toBeVisible();
   expect(await readLearningData(stats)).toEqual(live);
 
   await go(page, pages, '/settings?panel=all');
@@ -404,7 +415,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await go(offline, pages, '/word/' + encodeURIComponent(id('abandon')));
   await expect(offline.getByText('4B 组合用例个人笔记')).toBeVisible();
   await go(offline, pages, '/statistics');
-  await expect(heading(offline, '学习数据总览')).toBeVisible();
+  await expect(offline.getByRole('region', { name: '区间摘要' })).toBeVisible();
   expect(await offline.evaluate(() => navigator.onLine)).toBe(false);
   expect(await readLearningData(offline)).toEqual(end);
   await context.setOffline(false);
@@ -590,7 +601,11 @@ test('4B 实际 3B 与 4A Pages 产物经同库兼容更新，保留仍在学习
     await expect(software(updater).getByText(new RegExp(`构建 ${build}`))).toBeVisible({ timeout: 30_000 });
     expect(await readLearningData(updater)).toEqual(oldData);
     await go(updater, pages, '/statistics');
-    await expect(heading(updater, '未来 30 天待复习')).toBeVisible();
+    await expect(
+      release === 'deployed-4a'
+        ? heading(updater, '未来 30 天待复习')
+        : updater.getByRole('region', { name: '区间摘要' }),
+    ).toBeVisible();
     expect(await readLearningData(updater)).toEqual(oldData);
     await go(updater, pages, '/settings?panel=all');
   }
@@ -602,6 +617,6 @@ test('4B 实际 3B 与 4A Pages 产物经同库兼容更新，保留仍在学习
   expectTransition(oldData, scored, ['recallCards', 'recallReviews', 'learningSessions'], 'recall');
   expect(rows(scored, 'recallReviews')).toHaveLength(2);
   await go(updater, pages, '/statistics');
-  await expect(heading(updater, '未来 30 天待复习')).toBeVisible();
+  await expect(updater.getByRole('region', { name: '区间摘要' })).toBeVisible();
   expect(await readLearningData(updater)).toEqual(scored);
 });
