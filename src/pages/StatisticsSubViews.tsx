@@ -153,11 +153,18 @@ export function StatisticsRecordsView({
   const [localShowZero, setLocalShowZero] = useState(false);
   const showZeroConsolidation = controlledShowZero ?? localShowZero;
   const setShowZeroConsolidation = onShowZeroConsolidationChange ?? setLocalShowZero;
+  const shouldAutoExpandSelected =
+    selectedDate !== null &&
+    (recordedConsolidationDays.some(day => day.studyDate === selectedDate) ||
+      selectedDate !== history.through);
+
   const [expandedConsolidation, setExpandedConsolidation] = useState<ReadonlySet<StudyDate>>(() => {
     const initial = new Set<StudyDate>();
-    if (selectedDate && recordedConsolidationDays.some(day => day.studyDate === selectedDate)) {
-      initial.add(selectedDate);
-    } else if (recordedConsolidationDays[0]) {
+    if (shouldAutoExpandSelected && selectedDate) initial.add(selectedDate);
+    if (
+      recordedConsolidationDays[0] &&
+      (!selectedDate || !recordedConsolidationDays.some(day => day.studyDate === selectedDate))
+    ) {
       initial.add(recordedConsolidationDays[0].studyDate);
     }
     return initial;
@@ -165,18 +172,26 @@ export function StatisticsRecordsView({
 
   useEffect(() => {
     setExpandedConsolidation(prev => {
-      if (selectedDate && recordedConsolidationDays.some(day => day.studyDate === selectedDate)) {
-        if (prev.has(selectedDate)) return prev;
-        const next = new Set(prev);
+      const next = new Set(prev);
+      let changed = false;
+      if (shouldAutoExpandSelected && selectedDate && !next.has(selectedDate)) {
         next.add(selectedDate);
-        return next;
+        changed = true;
       }
-      if (prev.size === 0 && recordedConsolidationDays[0]) {
-        return new Set([recordedConsolidationDays[0].studyDate]);
+      if (next.size === 0 && recordedConsolidationDays[0]) {
+        next.add(recordedConsolidationDays[0].studyDate);
+        changed = true;
       }
-      return prev;
+      return changed ? next : prev;
     });
-  }, [history.range, history.from, history.through, selectedDate, recordedConsolidationDays.length]);
+  }, [
+    history.range,
+    history.from,
+    history.through,
+    selectedDate,
+    shouldAutoExpandSelected,
+    recordedConsolidationDays.length,
+  ]);
 
   const toggleConsolidationDate = (studyDate: StudyDate) => {
     setExpandedConsolidation(prev => {
@@ -289,6 +304,7 @@ export function StatisticsRecordsView({
             <StatisticsTrend
               label="每日学习数量"
               columns={[{ label: '背诵新学' }, { label: '背诵复习' }, { label: '拼写' }]}
+              selectedDate={selectedDate}
               rows={windowSummaries.map(day => ({
                 studyDate: day.studyDate,
                 values: [day.newWords, day.reviewedWords, day.spellingWords],
@@ -300,6 +316,7 @@ export function StatisticsRecordsView({
                 { label: '背诵', duration: true },
                 { label: '拼写', duration: true },
               ]}
+              selectedDate={selectedDate}
               rows={windowSummaries.map(day => ({
                 studyDate: day.studyDate,
                 values: [day.recallDurationMs, day.spellingDurationMs],
@@ -373,6 +390,7 @@ export function StatisticsRecordsView({
                 .map(day => (
                   <article
                     key={day.studyDate}
+                    data-selected={selectedDate === day.studyDate || undefined}
                     className={[
                       styles.dayRecordCard,
                       day.spellingScores === 0 ? styles.dayRecordMuted : '',
@@ -477,6 +495,7 @@ export function StatisticsRecordsView({
                   return (
                     <article
                       key={studyDate}
+                      data-selected={selectedDate === studyDate || undefined}
                       className={[
                         styles.accordionCard,
                         !hasRecords ? styles.accordionMuted : '',

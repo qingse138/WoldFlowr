@@ -453,7 +453,7 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  min-height: 36px;
+  min-height: var(--touch);
   padding: 4px 6px;
   border-radius: 8px;
   color: var(--primary);
@@ -715,7 +715,7 @@
 }
 
 .toggleChip {
-  min-height: 38px;
+  min-height: var(--touch);
   padding: 4px 12px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--separator);
@@ -998,6 +998,14 @@
 .trend tbody th,
 .trendValue {
   white-space: nowrap;
+}
+
+.trendRowSelected {
+  background: var(--primary-tint);
+}
+
+.trendRowSelected th {
+  color: var(--primary);
 }
 
 .trendTrack {

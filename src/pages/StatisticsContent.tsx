@@ -13,9 +13,12 @@ import {
   type ForecastUiState,
 } from './StatisticsSubViews';
 import {
+  buildDateWindow,
   offsetForStudyDate,
   RANGE_OPTIONS,
+  resolveSelectedDate,
   VIEW_TITLES,
+  WINDOW_DAYS,
   type RecordsTab,
   type StatisticsMetric,
   type StatisticsView,
@@ -39,7 +42,7 @@ export interface StatisticsContentProps {
   onMetricChange?: (metric: StatisticsMetric) => void;
   onSelectDate?: (date: StudyDate) => void;
   onPageOffsetChange?: (offset: number) => void;
-  onOpenView?: (view: StatisticsView, options?: { tab?: RecordsTab }) => void;
+  onOpenView?: (view: StatisticsView, options?: { tab?: RecordsTab; date?: StudyDate }) => void;
   onTabChange?: (tab: RecordsTab) => void;
   onBackToOverview?: () => void;
 }
@@ -68,25 +71,35 @@ export function StatisticsContent({
   const [localView, setLocalView] = useState<StatisticsView | null>(null);
   const [localTab, setLocalTab] = useState<RecordsTab>('recall');
   const [localMetric, setLocalMetric] = useState<StatisticsMetric>('new');
-  const [localDate, setLocalDate] = useState<StudyDate | null>(null);
-  const [localOffset, setLocalOffset] = useState<number>(() =>
-    offsetForStudyDate(data.history.from, data.history.through, controlledDate ?? null),
-  );
+  const [localDate, setLocalDate] = useState<StudyDate | null>(controlledDate ?? null);
 
   const view = controlledView !== undefined ? controlledView : localView;
   const tab = controlledTab ?? localTab;
   const metric = controlledMetric ?? localMetric;
-  const selectedDate = controlledDate !== undefined ? controlledDate : localDate;
-  const pageOffset = controlledOffset ?? localOffset;
+  const rawSelectedDate = controlledDate !== undefined ? controlledDate : localDate;
+  const selectedDate = resolveSelectedDate(data.history.from, data.history.through, rawSelectedDate);
+  const pageOffset =
+    controlledOffset ??
+    offsetForStudyDate(data.history.from, data.history.through, selectedDate, WINDOW_DAYS);
 
   const handleMetricChange = onMetricChange ?? setLocalMetric;
   const handleSelectDate = onSelectDate ?? setLocalDate;
-  const handlePageOffsetChange = onPageOffsetChange ?? setLocalOffset;
+  const handlePageOffsetChange =
+    onPageOffsetChange ??
+    ((nextOffset: number) => {
+      const targetWindow = buildDateWindow(data.history, nextOffset, WINDOW_DAYS);
+      const nextDate =
+        selectedDate >= targetWindow.start && selectedDate <= targetWindow.end
+          ? selectedDate
+          : targetWindow.end;
+      setLocalDate(nextDate);
+    });
   const handleTabChange = onTabChange ?? setLocalTab;
   const handleOpenView =
     onOpenView ??
-    ((nextView: StatisticsView, options?: { tab?: RecordsTab }) => {
+    ((nextView: StatisticsView, options?: { tab?: RecordsTab; date?: StudyDate }) => {
       if (options?.tab) setLocalTab(options.tab);
+      if (options?.date) setLocalDate(options.date);
       setLocalView(nextView);
     });
   const handleBack = onBackToOverview ?? (() => setLocalView(null));

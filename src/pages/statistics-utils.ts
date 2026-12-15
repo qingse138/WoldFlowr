@@ -68,7 +68,26 @@ export function parseRecordsTab(value: string | null): RecordsTab {
 }
 
 export function parseStudyDateParam(value: string | null): StudyDate | null {
-  return value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? (value as StudyDate) : null;
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const [y, m, d] = value.split('-').map(Number);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  if (
+    check.getUTCFullYear() !== y ||
+    check.getUTCMonth() + 1 !== m ||
+    check.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return value as StudyDate;
+}
+
+export function resolveSelectedDate(
+  from: StudyDate,
+  through: StudyDate,
+  date: StudyDate | null,
+): StudyDate {
+  if (date && date >= from && date <= through) return date;
+  return through;
 }
 
 export function formatAccuracyWithSample(

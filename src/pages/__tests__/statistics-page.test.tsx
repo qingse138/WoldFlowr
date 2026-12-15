@@ -556,4 +556,167 @@ describe('StatisticsPage 统计中心与四个独立子视图', () => {
       expect(within(screen.getByRole('region', { name: '区间摘要' })).getByText('1 词')).toBeTruthy();
     });
   });
+
+  it('P2-1：窄屏子视图内切换时间范围后返回总览保留新范围，深链接返回不离开应用，且零写入', async () => {
+    const baseline = await readAllUserData();
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 180 });
+    const user = userEvent.setup();
+    renderStatistics(['/statistics?range=7d']);
+
+    await waitForReady();
+
+    // 1. Detailed Records: 7d -> 30d -> Back to overview keeps 30d and restores scroll.
+    await user.click(within(screen.getByRole('navigation', { name: '统计详情分类' })).getByRole('button', { name: /^详细记录/ }));
+    await user.click(within(screen.getByRole('radiogroup', { name: '时间范围' })).getByRole('radio', { name: '30天' }));
+    await waitForReady();
+    await user.click(screen.getByRole('button', { name: '统计总览' }));
+
+    await waitForReady();
+    expect(screen.getByTestId('location').textContent).toBe('/statistics?range=30d');
+    expect(within(screen.getByRole('radiogroup', { name: '时间范围' })).getByRole('radio', { name: '30天' }).getAttribute('aria-checked')).toBe('true');
+    expect(scrollToSpy).toHaveBeenCalledWith(0, 180);
+
+    // 2. Cumulative History: 30d -> all -> Back to overview keeps all.
+    await user.click(within(screen.getByRole('navigation', { name: '统计详情分类' })).getByRole('button', { name: /^累计学习历史/ }));
+    await user.click(screen.getByRole('button', { name: /切换至「全部」/ }));
+    await waitForReady();
+    await user.click(screen.getByRole('button', { name: '统计总览' }));
+
+    await waitForReady();
+    expect(screen.getByTestId('location').textContent).toBe('/statistics?range=all');
+    expect(within(screen.getByRole('radiogroup', { name: '时间范围' })).getByRole('radio', { name: '全部' }).getAttribute('aria-checked')).toBe('true');
+
+    // 3. Direct deep link with no prior overview returns cleanly to in-app overview.
+    cleanup();
+    renderStatistics(['/statistics?range=90d&view=forecast']);
+    await waitForReady();
+    await user.click(screen.getByRole('button', { name: '统计总览' }));
+    await waitForReady();
+    expect(screen.getByTestId('location').textContent).toBe('/statistics?range=90d');
+    expect(screen.getByRole('region', { name: '学习趋势' })).toBeTruthy();
+
+    expect(await readAllUserData()).toEqual(baseline);
+  });
+
+  it('P2-2：趋势翻页同步 URL 日期与详细记录，覆盖无记录日、无效日期与跨日刷新，且零写入', async () => {
+    await db.recallReviews.bulkAdd([
+      {
+        id: 'r-28',
+        wordId: 'word:v1:late',
+        sessionId: 'legacy',
+        task: 'new',
+        rating: 'Good',
+        studyDate: '2028-02-28',
+        reviewedAt: +FIXED_TIME - 86_400_000,
+      },
+      {
+        id: 'r-15',
+        wordId: 'word:v1:mid',
+        sessionId: 'legacy',
+        task: 'new',
+        rating: 'Easy',
+        studyDate: '2028-02-15',
+        reviewedAt: +FIXED_TIME - 14 * 86_400_000,
+      },
+    ]);
+    await db.consolidationRatings.add({
+      id: 'c-15',
+      sessionId: 'cons-15',
+      wordId: 'word:v1:mid',
+      position: 0,
+      rating: 'Good',
+      studyDate: '2028-02-15',
+      ratedAt: +FIXED_TIME - 14 * 86_400_000,
+      activeDurationMs: 5_000,
+    });
+
+    const baseline = await readAllUserData();
+    const user = userEvent.setup();
+    renderStatistics(['/statistics?range=90d']);
+    await waitForReady();
+
+    // Select 2028-02-28 then page to earlier window (2028-02-02..2028-02-15).
+    const trend = within(screen.getByRole('region', { name: '学习趋势' }));
+    await user.click(trend.getByRole('button', { name: '2028-02-28 新学 1 词' }));
+    expect(screen.getByTestId('location').textContent).toContain('date=2028-02-28');
+
+    await user.click(trend.getByRole('button', { name: '更早日期' }));
+    expect(screen.getByTestId('location').textContent).toContain('date=2028-02-15');
+    expect(trend.getByRole('button', { name: '2028-02-15 新学 1 词' }).getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking "查看详细记录" opens records directly on 2028-02-15 and its paged window.
+    await user.click(trend.getByRole('button', { name: '查看详细记录' }));
+    expect(screen.getByTestId('location').textContent).toContain('view=records');
+    expect(screen.getByTestId('location').textContent).toContain('date=2028-02-15');
+    expect(screen.getByText('2028-02-02 至 2028-02-15')).toBeTruthy();
+    const countsTable = screen.getByRole('table', { name: '每日学习数量' });
+    expect(within(countsTable).getByRole('row', { name: /^2028-02-15 / }).getAttribute('data-selected')).toBe('true');
+
+    // Page newer inside records syncs date to 2028-02-29.
+    await user.click(screen.getByRole('button', { name: '较新日期' }));
+    expect(screen.getByTestId('location').textContent).toContain('date=2028-02-29');
+    expect(screen.getByText('2028-02-16 至 2028-02-29')).toBeTruthy();
+
+    // Reopening a copied link with a zero-record date restores its exact window and highlight.
+    cleanup();
+    renderStatistics(['/statistics?range=90d&view=records&tab=consolidation&date=2028-02-10']);
+    await waitForReady();
+    await user.click(screen.getByRole('button', { name: '显示无记录日期' }));
+    expect(screen.getByText('2028-02-02 至 2028-02-15')).toBeTruthy();
+    const zeroBtn = within(screen.getByLabelText('今日巩固每日记录')).getByRole('button', { name: /2028-02-10/ });
+    expect(zeroBtn.getAttribute('aria-expanded')).toBe('true');
+
+    // Invalid calendar date and out-of-range date normalize cleanly without error.
+    cleanup();
+    renderStatistics(['/statistics?range=7d&date=2028-02-30']);
+    await waitForReady();
+    expect(screen.getByTestId('location').textContent).toBe('/statistics?range=7d');
+
+    // Cross-day rollover normalizes a date that falls out of the new 7d window.
+    cleanup();
+    renderStatistics(['/statistics?range=7d&date=2028-02-23']);
+    await waitForReady();
+    expect(screen.getByTestId('location').textContent).toContain('date=2028-02-23');
+    vi.spyOn(clock, 'now').mockReturnValue(new Date(2028, 2, 1, 13, 0, 0));
+    await user.click(screen.getByRole('button', { name: '重新读取' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('location').textContent).toContain('date=2028-03-01');
+    });
+
+    expect(await readAllUserData()).toEqual(baseline);
+  });
+
+  it('P3-1：窄屏进详情→扩宽切右侧面板（replace不增栈）→缩窄返回总览完整闭环', async () => {
+    const baseline = await readAllUserData();
+    const media = createMatchMediaController(false);
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 210 });
+    const user = userEvent.setup();
+    renderStatistics(['/statistics?range=7d']);
+    await waitForReady();
+
+    // Narrow: Overview -> Detailed Records (pushes).
+    await user.click(within(screen.getByRole('navigation', { name: '统计详情分类' })).getByRole('button', { name: /^详细记录/ }));
+    expect(screen.getByTestId('location').textContent).toBe('/statistics?range=7d&view=records');
+
+    // Expand to wide: switch right-pane panels (all replace, preserving fromStatisticsOverview).
+    act(() => media.setWide(true));
+    const nav = within(screen.getByRole('navigation', { name: '统计详情分类' }));
+    await user.click(nav.getByRole('button', { name: /^各词本进度/ }));
+    expect(screen.getByTestId('location').textContent).toBe('/statistics?range=7d&view=books');
+    await user.click(nav.getByRole('button', { name: /^复习预测/ }));
+    expect(screen.getByTestId('location').textContent).toBe('/statistics?range=7d&view=forecast');
+
+    // Shrink back to narrow and click Back to Overview: returns directly to overview & restores scroll.
+    act(() => media.setWide(false));
+    expect(screen.queryByRole('region', { name: '学习趋势' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: '统计总览' }));
+    await waitForReady();
+    expect(screen.getByTestId('location').textContent).toBe('/statistics?range=7d');
+    expect(screen.getByRole('region', { name: '学习趋势' })).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalledWith(0, 210);
+
+    expect(await readAllUserData()).toEqual(baseline);
+  });
 });

@@ -15,6 +15,7 @@ import type { StudyDate } from '../types';
 import { StatisticsContent } from './StatisticsContent';
 import type { ForecastUiState } from './StatisticsSubViews';
 import {
+  buildDateWindow,
   offsetForStudyDate,
   parseRecordsTab,
   parseStatisticsMetric,
@@ -22,7 +23,9 @@ import {
   parseStatisticsView,
   parseStudyDateParam,
   RANGE_OPTIONS,
+  resolveSelectedDate,
   VIEW_TITLES,
+  WINDOW_DAYS,
   type RecordsTab,
   type StatisticsMetric,
   type StatisticsView,
@@ -55,17 +58,26 @@ function useWideScreen(): boolean {
   return wide;
 }
 
+interface StatisticsLocationState {
+  fromStatisticsOverview?: boolean;
+  overviewRange?: StatisticsRange;
+  overviewMetric?: StatisticsMetric;
+  overviewDate?: StudyDate | null;
+}
+
 export function StatisticsPage() {
   const [search, setSearch] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
   const isWide = useWideScreen();
+  const navState = (location.state as StatisticsLocationState | null) ?? null;
 
   const range = parseStatisticsRange(search.get('range'));
   const view = parseStatisticsView(search.get('view'));
   const tab = parseRecordsTab(search.get('tab'));
   const metric = parseStatisticsMetric(search.get('metric'));
-  const dateParam = parseStudyDateParam(search.get('date'));
+  const rawDateParam = search.get('date');
+  const dateParam = parseStudyDateParam(rawDateParam);
 
   const overviewScrollY = useRef(0);
   const previousNarrowView = useRef<StatisticsView | null>(view);
@@ -113,72 +125,96 @@ export function StatisticsPage() {
     [range, view, tab, metric, dateParam],
   );
 
+  // Normalize syntactically invalid URL date params (e.g. 2028-02-30) via replace without adding history.
+  useEffect(() => {
+    if (rawDateParam !== null && dateParam === null) {
+      setSearch(buildParams({ date: null }), { replace: true, state: navState });
+    }
+  }, [rawDateParam, dateParam, setSearch, buildParams, navState]);
+
   const handleRangeChange = useCallback(
     (nextRange: StatisticsRange) => {
       if (nextRange === range) return;
       setSearch(buildParams({ range: nextRange, date: null }), {
         replace: true,
-        state: location.state,
+        state: navState,
       });
     },
-    [range, setSearch, buildParams, location.state],
+    [range, setSearch, buildParams, navState],
   );
 
   const handleMetricChange = useCallback(
     (nextMetric: StatisticsMetric) => {
       setSearch(buildParams({ metric: nextMetric }), {
         replace: true,
-        state: location.state,
+        state: navState,
       });
     },
-    [setSearch, buildParams, location.state],
+    [setSearch, buildParams, navState],
   );
 
   const handleSelectDate = useCallback(
     (nextDate: StudyDate) => {
       setSearch(buildParams({ date: nextDate }), {
         replace: true,
-        state: location.state,
+        state: navState,
       });
     },
-    [setSearch, buildParams, location.state],
+    [setSearch, buildParams, navState],
   );
 
   const handleTabChange = useCallback(
     (nextTab: RecordsTab) => {
       setSearch(buildParams({ view: 'records', tab: nextTab }), {
         replace: true,
-        state: location.state,
+        state: navState,
       });
     },
-    [setSearch, buildParams, location.state],
+    [setSearch, buildParams, navState],
   );
 
   const handleOpenView = useCallback(
-    (nextView: StatisticsView, options?: { tab?: RecordsTab }) => {
-      if (!isWide && view === null) {
+    (nextView: StatisticsView, options?: { tab?: RecordsTab; date?: StudyDate }) => {
+      const enteringFromNarrowOverview = !isWide && view === null;
+      if (enteringFromNarrowOverview) {
         overviewScrollY.current = typeof window !== 'undefined' ? window.scrollY : 0;
       }
       const nextTab = nextView === 'records' ? (options?.tab ?? tab) : null;
-      const shouldReplace = isWide && view === nextView;
-      setSearch(buildParams({ view: nextView, tab: nextTab }), {
+      const nextDate = options?.date !== undefined ? options.date : dateParam;
+
+      // On wide screens (dual-pane), switching right-pane panels replaces history and preserves origin state.
+      // On narrow screens, entering from overview pushes a new history entry; switching while already in a subview replaces.
+      const shouldReplace = isWide || view !== null;
+      const nextState: StatisticsLocationState = enteringFromNarrowOverview
+        ? {
+            fromStatisticsOverview: true,
+            overviewRange: range,
+            overviewMetric: metric,
+            overviewDate: nextDate,
+          }
+        : (navState ?? {});
+
+      setSearch(buildParams({ view: nextView, tab: nextTab, date: nextDate }), {
         replace: shouldReplace,
-        state: {
-          fromStatisticsOverview:
-            !isWide && (view === null || location.state?.fromStatisticsOverview === true),
-        },
+        state: nextState,
       });
     },
-    [isWide, view, tab, setSearch, buildParams, location.state],
+    [isWide, view, tab, range, metric, dateParam, navState, setSearch, buildParams],
   );
 
   const handleBackToOverview = useCallback(() => {
-    if (location.state?.fromStatisticsOverview === true) {
+    const canPopToOverview =
+      navState?.fromStatisticsOverview === true &&
+      navState.overviewRange === range &&
+      (navState.overviewMetric ?? 'new') === metric &&
+      (navState.overviewDate ?? null) === dateParam;
+
+    if (canPopToOverview) {
       void navigate(-1);
     } else {
-      setSearch(buildParams({ view: null, tab: null }), { replace: true });
+      setSearch(buildParams({ view: null, tab: null }), { replace: true, state: null });
     }
-  }, [location.state, navigate, setSearch, buildParams]);
+  }, [navState, range, metric, dateParam, navigate, setSearch, buildParams]);
 
   return (
     <StatisticsRead
@@ -223,12 +259,11 @@ function StatisticsRead({
   onMetricChange: (metric: StatisticsMetric) => void;
   onSelectDate: (date: StudyDate) => void;
   onTabChange: (tab: RecordsTab) => void;
-  onOpenView: (view: StatisticsView, options?: { tab?: RecordsTab }) => void;
+  onOpenView: (view: StatisticsView, options?: { tab?: RecordsTab; date?: StudyDate }) => void;
   onBackToOverview: () => void;
 }) {
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<ReadResult | null>(null);
-  const [pageOffset, setPageOffset] = useState<number | null>(null);
   const [showZeroConsolidation, setShowZeroConsolidation] = useState(false);
   const [forecastUi, setForecastUi] = useState<ForecastUiState>({
     horizon: '7d',
@@ -262,12 +297,44 @@ function StatisticsRead({
   }, [range, revision]);
 
   const current = result?.revision === revision ? result : null;
+  const effectiveDate =
+    current?.state === 'ready'
+      ? resolveSelectedDate(current.data.history.from, current.data.history.through, selectedDate)
+      : selectedDate;
   const resolvedOffset =
-    pageOffset !== null
-      ? pageOffset
-      : current?.state === 'ready'
-        ? offsetForStudyDate(current.data.history.from, current.data.history.through, selectedDate)
-        : 0;
+    current?.state === 'ready' && effectiveDate
+      ? offsetForStudyDate(
+          current.data.history.from,
+          current.data.history.through,
+          effectiveDate,
+          WINDOW_DAYS,
+        )
+      : 0;
+
+  // Normalize out-of-range URL date params (including after cross-day rollover) via replace.
+  useEffect(() => {
+    if (
+      current?.state === 'ready' &&
+      selectedDate !== null &&
+      effectiveDate !== null &&
+      selectedDate !== effectiveDate
+    ) {
+      onSelectDate(effectiveDate);
+    }
+  }, [current, selectedDate, effectiveDate, onSelectDate]);
+
+  const handlePageOffsetChange = useCallback(
+    (nextOffset: number) => {
+      if (current?.state !== 'ready') return;
+      const targetWindow = buildDateWindow(current.data.history, nextOffset, WINDOW_DAYS);
+      const nextDate =
+        effectiveDate && effectiveDate >= targetWindow.start && effectiveDate <= targetWindow.end
+          ? effectiveDate
+          : targetWindow.end;
+      onSelectDate(nextDate);
+    },
+    [current, effectiveDate, onSelectDate],
+  );
 
   const isNarrowSubview = !isWide && view !== null;
 
@@ -334,7 +401,7 @@ function StatisticsRead({
             view={view}
             tab={tab}
             metric={metric}
-            selectedDate={selectedDate}
+            selectedDate={effectiveDate}
             pageOffset={resolvedOffset}
             isWide={isWide}
             hideDetailTitle={isNarrowSubview}
@@ -345,7 +412,7 @@ function StatisticsRead({
             onRangeChange={onRangeChange}
             onMetricChange={onMetricChange}
             onSelectDate={onSelectDate}
-            onPageOffsetChange={setPageOffset}
+            onPageOffsetChange={handlePageOffsetChange}
             onTabChange={onTabChange}
             onOpenView={onOpenView}
             onBackToOverview={onBackToOverview}

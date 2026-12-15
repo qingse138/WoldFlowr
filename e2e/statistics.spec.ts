@@ -615,3 +615,151 @@ test('统计子视图深链接、浏览器往返、各词本不切换当前本�
 
   expect(await readLearningData(page)).toEqual(baseline);
 });
+
+test('PR #18 审查修复：返回保留范围、趋势翻页日期同步、宽屏历史栈与触控尺寸保持全表零写入', async ({ page, context, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await page.clock.setFixedTime(fixedTime);
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+
+  // Seed multi-day recall + consolidation data on 2028-02-28 and 2028-02-15.
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const now = new Date('2028-02-29T13:00:00').getTime();
+    const dayMs = 86_400_000;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(['user3_recallReviews', 'user3_consolidationRatings'], 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.objectStore('user3_recallReviews').add({
+          id: 'rev-28',
+          wordId: 'word:v1:abandon',
+          sessionId: 'legacy',
+          task: 'new',
+          rating: 'Good',
+          studyDate: '2028-02-28',
+          reviewedAt: now - dayMs,
+        });
+        tx.objectStore('user3_recallReviews').add({
+          id: 'rev-15',
+          wordId: 'word:v1:ability',
+          sessionId: 'legacy',
+          task: 'new',
+          rating: 'Easy',
+          studyDate: '2028-02-15',
+          reviewedAt: now - 14 * dayMs,
+        });
+        tx.objectStore('user3_consolidationRatings').add({
+          id: 'cons-15',
+          sessionId: 'cs-15',
+          wordId: 'word:v1:ability',
+          position: 0,
+          rating: 'Good',
+          studyDate: '2028-02-15',
+          ratedAt: now - 14 * dayMs,
+          activeDurationMs: 5_000,
+        });
+      });
+    } finally {
+      db.close();
+    }
+  });
+  const baseline = await readLearningData(page);
+
+  // P2-1: Narrow screen range change inside subviews is preserved when returning to overview.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(pages.url + '#/statistics?range=7d');
+  await expectRange(page, '7d');
+  await entries(page).getByRole('button', { name: /^详细记录/ }).click();
+  await selectRange(page, '30d');
+  await expect(page.getByText(/最近 30 天/)).toBeVisible();
+  await page.getByRole('button', { name: '统计总览' }).click();
+  await expectRange(page, '30d');
+
+  await entries(page).getByRole('button', { name: /^累计学习历史/ }).click();
+  await page.getByRole('button', { name: /切换至「全部」/ }).click();
+  await expect(page.getByText(/全部时间可按日归属背诵时长/)).toBeVisible();
+  await page.getByRole('button', { name: '统计总览' }).click();
+  await expectRange(page, 'all');
+
+  // P2-1 deep link: fresh tab directly on subview returns cleanly to in-app overview.
+  const deepTab = await context.newPage();
+  await deepTab.setViewportSize({ width: 390, height: 844 });
+  await deepTab.clock.setFixedTime(fixedTime);
+  await deepTab.goto(pages.url + '#/statistics?range=90d&view=forecast');
+  await expect(deepTab.getByText(/基准时间：2028-02-29 13:00/)).toBeVisible();
+  await deepTab.getByRole('button', { name: '统计总览' }).click();
+  await expectRange(deepTab, '90d');
+  await expect(trend(deepTab)).toBeVisible();
+  await deepTab.close();
+
+  // P2-2: Paging in 90d syncs URL date, selected bar, detail card, Detailed Records, and copied link.
+  await selectRange(page, '90d');
+  await trend(page).getByRole('button', { name: '2028-02-28 新学 1 词' }).click();
+  await expect(page).toHaveURL(/date=2028-02-28/);
+  await trend(page).getByRole('button', { name: '更早日期' }).click();
+  await expect(page).toHaveURL(/date=2028-02-15/);
+  await expect(trend(page).getByRole('button', { name: '2028-02-15 新学 1 词' })).toHaveAttribute('aria-pressed', 'true');
+  await trend(page).getByRole('button', { name: '查看详细记录' }).click();
+  await expect(page).toHaveURL(/view=records/);
+  await expect(page).toHaveURL(/date=2028-02-15/);
+  await expect(page.getByText('2028-02-02 至 2028-02-15')).toBeVisible();
+  await expect(
+    page.getByRole('table', { name: '每日学习数量' }).getByRole('row', { name: /^2028-02-15 / }),
+  ).toHaveAttribute('data-selected', 'true');
+
+  // Reopen copied link in a fresh tab and verify exact date + window restoration.
+  const copiedUrl = page.url();
+  const reopen = await context.newPage();
+  await reopen.setViewportSize({ width: 390, height: 844 });
+  await reopen.clock.setFixedTime(fixedTime);
+  await reopen.goto(copiedUrl);
+  await expect(reopen.getByText('2028-02-02 至 2028-02-15')).toBeVisible();
+  await expect(
+    reopen.getByRole('table', { name: '每日学习数量' }).getByRole('row', { name: /^2028-02-15 / }),
+  ).toHaveAttribute('data-selected', 'true');
+  await reopen.close();
+
+  // Invalid date in URL falls back cleanly to 2028-02-29.
+  await page.goto(pages.url + '#/statistics?range=7d&date=2028-02-30');
+  await expect(trend(page).getByRole('button', { name: '2028-02-29 新学 0 词' })).toHaveAttribute('aria-pressed', 'true');
+
+  // P3-1: Narrow -> enter detail -> expand to wide -> switch right panels (no history bloat) -> shrink -> back to overview.
+  await page.goto(pages.url + '#/statistics?range=7d');
+  await entries(page).getByRole('button', { name: /^详细记录/ }).click();
+  await expect(page).toHaveURL(/view=records/);
+  const historyLen = await page.evaluate(() => history.length);
+
+  await page.setViewportSize({ width: 1180, height: 820 });
+  await entries(page).getByRole('button', { name: /^各词本进度/ }).click();
+  await expect(page).toHaveURL(/view=books/);
+  await entries(page).getByRole('button', { name: /^复习预测/ }).click();
+  await expect(page).toHaveURL(/view=forecast/);
+  await entries(page).getByRole('button', { name: /^累计学习历史/ }).click();
+  await expect(page).toHaveURL(/view=history/);
+  expect(await page.evaluate(() => history.length)).toBe(historyLen);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: '统计总览' }).click();
+  await expect(trend(page)).toBeVisible();
+  await expectRange(page, '7d');
+
+  // P3-1 touch target sizes >= 44px and zero horizontal overflow on 320x568.
+  await page.setViewportSize({ width: 320, height: 568 });
+  const inlineBox = await trend(page).getByRole('button', { name: '查看详细记录' }).boundingBox();
+  expect(inlineBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  await page.goto(pages.url + '#/statistics?range=7d&view=records&tab=consolidation');
+  const toggleBox = await page.getByRole('button', { name: '显示无记录日期' }).boundingBox();
+  expect(toggleBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  // Zero accidental writes across all 13 user logical tables and generation.
+  expect(await readLearningData(page)).toEqual(baseline);
+});

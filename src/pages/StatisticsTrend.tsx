@@ -13,17 +13,19 @@ interface TrendRow {
   partial?: readonly boolean[];
 }
 
-export function StatisticsTrend({ label, columns, rows }: {
+export function StatisticsTrend({ label, columns, rows, selectedDate }: {
   label: string;
   columns: readonly TrendColumn[];
   rows: readonly TrendRow[];
+  selectedDate?: StudyDate | null;
 }) {
   const peak = Math.max(1, ...rows.flatMap(row => row.values.map(value => value ?? 0)));
   return <div className={styles.tableScroll} role="region" aria-label={`${label}数据表`} tabIndex={0}>
     <table className={styles.trend} aria-label={label}>
       <thead><tr><th scope="col">学习日</th>{columns.map(column => <th scope="col" key={column.label}>{column.label}</th>)}</tr></thead>
       <tbody>
-        {rows.map(row => <tr key={row.studyDate}>
+        {rows.map(row => <tr key={row.studyDate} data-selected={selectedDate === row.studyDate || undefined}
+          className={selectedDate === row.studyDate ? styles.trendRowSelected : undefined}>
           <th scope="row"><time dateTime={row.studyDate}>{row.studyDate}</time></th>
           {columns.map((column, index) => {
             const value = row.values[index];

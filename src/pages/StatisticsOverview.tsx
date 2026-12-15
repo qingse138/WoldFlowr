@@ -35,7 +35,7 @@ export interface StatisticsOverviewProps {
   onPageOffsetChange: (offset: number) => void;
   activeView: StatisticsView | null;
   isWide: boolean;
-  onOpenView: (view: StatisticsView, options?: { tab?: RecordsTab }) => void;
+  onOpenView: (view: StatisticsView, options?: { tab?: RecordsTab; date?: StudyDate }) => void;
 }
 
 export function StatisticsOverview({
@@ -299,6 +299,7 @@ export function StatisticsOverview({
                         : metric === 'spelling'
                           ? 'spelling'
                           : 'recall',
+                    date: selected.studyDate,
                   })
                 }
               >
