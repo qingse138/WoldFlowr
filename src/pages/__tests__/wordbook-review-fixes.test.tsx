@@ -294,6 +294,7 @@ describe('PR #19 独立审查定向修复回归测试', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: '复制到其他单词本' })).toBeNull();
       expect(screen.getByText('已选 2')).toBeTruthy();
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: '移动到…' }).disabled).toBe(false);
     });
     expect(await snapshotAllUserTables()).toEqual(snapAfterAlphaLearn);
 
@@ -329,6 +330,7 @@ describe('PR #19 独立审查定向修复回归测试', () => {
     });
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: '确认重置背诵状态' })).toBeNull();
+      expect(screen.getByRole<HTMLButtonElement>('checkbox', { name: /beta/ }).disabled).toBe(false);
     });
 
     // Uncheck beta and re-check beta (and swap to gamma & back) -> old reset preview MUST NOT pop back open!
