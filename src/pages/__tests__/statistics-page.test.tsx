@@ -103,9 +103,12 @@ function LocationProbe() {
 }
 
 async function waitForReady() {
+  await screen.findByTestId('settings-ready');
+  // Flush any useStudyRefresh effect triggered by settings hydration or range remount before checking idle state.
+  await act(async () => {});
   await waitFor(() => {
-    expect(screen.getByTestId('settings-ready')).toBeTruthy();
     expect(screen.queryByText('正在读取学习统计…')).toBeNull();
+    expect((screen.getByRole('button', { name: '重新读取' }) as HTMLButtonElement).disabled).toBe(false);
   });
 }
 
@@ -567,34 +570,36 @@ describe('StatisticsPage 统计中心与四个独立子视图', () => {
     await waitForReady();
 
     // 1. Detailed Records: 7d -> 30d -> Back to overview keeps 30d and restores scroll.
-    await user.click(within(screen.getByRole('navigation', { name: '统计详情分类' })).getByRole('button', { name: /^详细记录/ }));
-    await user.click(within(screen.getByRole('radiogroup', { name: '时间范围' })).getByRole('radio', { name: '30天' }));
+    const entryNav = await screen.findByRole('navigation', { name: '统计详情分类' });
+    await user.click(within(entryNav).getByRole('button', { name: /^详细记录/ }));
+    const recordsRangeGroup = await screen.findByRole('radiogroup', { name: '时间范围' });
+    await user.click(within(recordsRangeGroup).getByRole('radio', { name: '30天' }));
     await waitForReady();
-    await user.click(screen.getByRole('button', { name: '统计总览' }));
+    await user.click(await screen.findByRole('button', { name: '统计总览' }));
 
     await waitForReady();
     expect(screen.getByTestId('location').textContent).toBe('/statistics?range=30d');
-    expect(within(screen.getByRole('radiogroup', { name: '时间范围' })).getByRole('radio', { name: '30天' }).getAttribute('aria-checked')).toBe('true');
+    expect(within(await screen.findByRole('radiogroup', { name: '时间范围' })).getByRole('radio', { name: '30天' }).getAttribute('aria-checked')).toBe('true');
     expect(scrollToSpy).toHaveBeenCalledWith(0, 180);
 
     // 2. Cumulative History: 30d -> all -> Back to overview keeps all.
-    await user.click(within(screen.getByRole('navigation', { name: '统计详情分类' })).getByRole('button', { name: /^累计学习历史/ }));
-    await user.click(screen.getByRole('button', { name: /切换至「全部」/ }));
+    await user.click(within(await screen.findByRole('navigation', { name: '统计详情分类' })).getByRole('button', { name: /^累计学习历史/ }));
+    await user.click(await screen.findByRole('button', { name: /切换至「全部」/ }));
     await waitForReady();
-    await user.click(screen.getByRole('button', { name: '统计总览' }));
+    await user.click(await screen.findByRole('button', { name: '统计总览' }));
 
     await waitForReady();
     expect(screen.getByTestId('location').textContent).toBe('/statistics?range=all');
-    expect(within(screen.getByRole('radiogroup', { name: '时间范围' })).getByRole('radio', { name: '全部' }).getAttribute('aria-checked')).toBe('true');
+    expect(within(await screen.findByRole('radiogroup', { name: '时间范围' })).getByRole('radio', { name: '全部' }).getAttribute('aria-checked')).toBe('true');
 
     // 3. Direct deep link with no prior overview returns cleanly to in-app overview.
     cleanup();
     renderStatistics(['/statistics?range=90d&view=forecast']);
     await waitForReady();
-    await user.click(screen.getByRole('button', { name: '统计总览' }));
+    await user.click(await screen.findByRole('button', { name: '统计总览' }));
     await waitForReady();
     expect(screen.getByTestId('location').textContent).toBe('/statistics?range=90d');
-    expect(screen.getByRole('region', { name: '学习趋势' })).toBeTruthy();
+    expect(await screen.findByRole('region', { name: '学习趋势' })).toBeTruthy();
 
     expect(await readAllUserData()).toEqual(baseline);
   });
