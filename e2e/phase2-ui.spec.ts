@@ -166,8 +166,7 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
   await page.getByRole('button', { name: '新建单词本' }).click();
   await page.getByLabel('单词本名称').fill('阅读高频');
   await page.getByRole('button', { name: '创建单词本' }).click();
-  await page.getByRole('button', { name: /^阅读高频/ }).click();
-  await expect(page.getByRole('heading', { name: '阅读高频' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：阅读高频' })).toBeVisible();
   await page.getByRole('button', { name: '导入单词' }).click();
   await page.getByRole('radio', { name: '批量粘贴' }).click();
   await expect(page.getByLabel('选择目标单词本，当前为 阅读高频')).toBeVisible();

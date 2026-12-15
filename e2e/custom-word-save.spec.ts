@@ -119,10 +119,10 @@ const release = (page: Page) => page.evaluate(async () => {
 
 async function newBook(page: Page, pages: PagesFixture, name: string) {
   await go(page, pages, 'books');
-  await page.getByLabel('新建单词本', { exact: true }).click();
+  await button(page, '新建单词本').click();
   await page.getByLabel('单词本名称').fill(name);
   await button(page, '创建单词本').click();
-  await expect(button(page, new RegExp(`^${name}`))).toBeVisible();
+  await expect(button(page, `切换浏览单词本：${name}`)).toBeVisible();
 }
 
 async function editor(page: Page, pages: PagesFixture, spelling = word, join = true) {

@@ -162,7 +162,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await page.getByRole('button', { name: '新建单词本' }).click();
   await page.getByLabel('单词本名称').fill('阅读生词');
   await page.getByRole('button', { name: '创建单词本' }).click();
-  await expect(page.getByRole('button', { name: /^阅读生词.*0 个单词/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：阅读生词' })).toBeVisible();
   await cleanShot(page, '390-wordbooks-light.png');
 
   // Paste import into 考研核心
@@ -200,7 +200,9 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
 
   // Import "abc" into 阅读生词 to verify ambiguity resolution
   await page.goto('#/books');
-  await page.getByRole('button', { name: /^阅读生词/ }).click();
+  await page.getByRole('button', { name: '切换浏览单词本：考研核心' }).click();
+  await page.getByRole('dialog', { name: '选择浏览单词本' }).getByRole('option', { name: /阅读生词/ }).click();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：阅读生词' })).toBeVisible();
   await page.getByRole('button', { name: '导入单词' }).click();
   await page.getByRole('radio', { name: '批量粘贴' }).click();
   await page.getByLabel('粘贴单词列表').fill('abc');
@@ -271,14 +273,15 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await page.getByRole('button', { name: '新建单词本' }).click();
   await page.getByLabel('单词本名称').fill('临时测试本');
   await page.getByRole('button', { name: '创建单词本' }).click();
-  await page.getByRole('button', { name: /^临时测试本/ }).click();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：临时测试本' })).toBeVisible();
   await page.getByRole('button', { name: '单词本更多操作' }).click();
   await page.getByRole('button', { name: '删除单词本' }).click();
   const deleteDialog = page.getByRole('dialog', { name: '删除「临时测试本」？' });
   await expect(deleteDialog.getByText(/学习记录、笔记和自定义词条都会保留/)).toBeVisible();
   await deleteDialog.getByRole('button', { name: '删除单词本' }).click();
   await expect(page.getByRole('heading', { name: '单词本', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /^临时测试本/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '切换浏览单词本：考研核心' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：临时测试本' })).toHaveCount(0);
 
   // 7. Dark mode persistence & dark screenshots
   await page.goto('#/settings?panel=all');
@@ -308,7 +311,8 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
   await cleanShot(page, '390-detail-dark.png');
 
   await page.goto('#/books');
-  await expect(page.getByRole('button', { name: /^考研核心.*\d+ 个单词/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：考研核心' })).toBeVisible();
+  await expect(page.getByText(/共 \d+ 词/)).toBeVisible();
   await cleanShot(page, '390-wordbooks-dark.png');
 
   // Switch back to light for responsive light-mode screenshots
@@ -318,8 +322,8 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
 
   // 8. Responsive layout checks across 375, 390, 430, 768, 1440
   const bookHref = await (async () => {
-    await page.goto('#/books');
-    await page.getByRole('button', { name: /^考研核心/ }).click();
+    await page.goto('#/');
+    await page.getByRole('button', { name: '词表', exact: true }).click();
     await expect(page.locator('main').getByText('abandon').first()).toBeVisible();
     return page.url().split('#')[1] || '/books';
   })();
@@ -360,7 +364,7 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
 
     // Wordbooks list
     await page.goto('#/books');
-    await expect(page.getByRole('button', { name: /^考研核心/ })).toBeVisible();
+    await expect(page.getByRole('button', { name: '切换浏览单词本：考研核心' })).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: false, width: vp.width });
 
     // Wordbook detail
@@ -411,12 +415,17 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
 
 async function createBook(page: Page, name: string) {
   await page.goto('#/books');
-  await page.getByLabel('新建单词本', { exact: true }).click();
+  await page.getByRole('button', { name: '新建单词本', exact: true }).click();
   await page.getByLabel('单词本名称').fill(name);
   await page.getByRole('button', { name: '创建单词本' }).click();
-  await page.getByRole('button', { name: new RegExp(`^${name}`) }).click();
-  await expect(page).toHaveURL(/#\/books\/[^/]+$/);
-  return new URL(page.url()).hash;
+  await expect(page.getByRole('button', { name: `切换浏览单词本：${name}` })).toBeVisible();
+  const bookParam = new URLSearchParams(new URL(page.url()).hash.split('?')[1] ?? '').get('book');
+  if (bookParam) {
+    return `#/books/${encodeURIComponent(bookParam)}`;
+  }
+  await page.getByRole('button', { name: '导入单词', exact: true }).click();
+  await expect(page).toHaveURL(/#\/books\/[^/]+\/import$/);
+  return new URL(page.url()).hash.replace(/\/import$/, '');
 }
 
 async function pasteWords(page: Page, words: string) {

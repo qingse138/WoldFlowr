@@ -1,21 +1,15 @@
-import { useDataGeneration } from '../hooks/useDataGeneration';
-import { trackAppWrite } from '../lib/app-writes';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
-import { ResponsivePanel } from '../components/ResponsivePanel';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
-import { getDataGeneration } from '../services/data-generation';
-import { WordDetail } from './WordDetailPage';
-import { ProgressBar } from '../components/ProgressBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
 import {
   bookImportPath,
   describeError,
   formatCount,
-  isWordId,
+  formatPercent,
   formatShortDate,
+  isWordId,
   spellingStatusLabel,
   studyPath,
 } from '../components/format';
@@ -24,18 +18,24 @@ import { IconButton } from '../components/IconButton';
 import { InlineMessage } from '../components/InlineMessage';
 import { ListRow } from '../components/ListGroup';
 import { NavBar } from '../components/NavBar';
+import { ProgressBar } from '../components/ProgressBar';
+import { ResponsivePanel } from '../components/ResponsivePanel';
 import { SearchField } from '../components/SearchField';
 import { Sheet } from '../components/Sheet';
-import { Spinner } from '../components/Spinner';
 import { spellingPath, type SpellingSetupLocation } from '../components/spelling-ui';
+import { Spinner } from '../components/Spinner';
 import { Tag } from '../components/Tag';
 import { TextField } from '../components/TextField';
 import { useToast } from '../components/Toast';
 import { WordbookPicker } from '../components/WordbookPicker';
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
+import { useStudyRefresh } from '../hooks/useStudyRefresh';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { trackAppWrite } from '../lib/app-writes';
 import { getWordSpelling } from '../lib/word-identity';
+import { getDataGeneration } from '../services/data-generation';
 import {
   listLearningWords,
   type LearningWordFilter,
@@ -66,13 +66,28 @@ import {
   WordbookError,
   type WordbookStats,
 } from '../services/wordbooks';
-import type { Wordbook, WordId } from '../types';
+import type { Wordbook, WordbookId, WordId } from '../types';
+import { WordDetail } from './WordDetailPage';
 import styles from './WordbookDetailPage.module.css';
 
 const PAGE_SIZE = 50;
 const REFRESH_BATCH_SIZE = 500;
 const NO_SELECTION: ReadonlySet<WordId> = new Set();
 type SelectedStudyAction = 'selected' | 'early' | 'spelling';
+
+interface TransferIntent {
+  mode: 'copy' | 'move';
+  sourceBookId: WordbookId;
+  sourceBookName: string;
+  wordIds: WordId[];
+}
+
+interface PendingMoveIntent {
+  sourceBookId: WordbookId;
+  sourceBookName: string;
+  wordIds: WordId[];
+  destination: Wordbook;
+}
 
 const selectedStudyLabels: Record<SelectedStudyAction, string> = {
   selected: '开始指定词学习',
@@ -107,8 +122,12 @@ async function readListPrefix(query: WordListQuery, count: number, isCurrent: ()
     const offset = items.length - 1;
     const next = await readListPage(query, offset, Math.min(count - offset, REFRESH_BATCH_SIZE));
     const [boundary, ...added] = next.items;
-    if (next.total !== first.total || boundary?.wordId !== items[offset].wordId ||
-        added.length === 0 || added.some((item) => seen.has(item.wordId))) {
+    if (
+      next.total !== first.total ||
+      boundary?.wordId !== items[offset].wordId ||
+      added.length === 0 ||
+      added.some((item) => seen.has(item.wordId))
+    ) {
       // The result changed between transactions. Start again with one fresh page.
       return isCurrent() ? readListPage(query, 0, PAGE_SIZE) : first;
     }
@@ -118,16 +137,49 @@ async function readListPrefix(query: WordListQuery, count: number, isCurrent: ()
   return { total: first.total, items };
 }
 
-const FILTER_OPTIONS: ReadonlyArray<{ value: LearningWordFilter; label: string }> = [
+const PRIMARY_FILTERS: ReadonlyArray<{
+  value: Extract<LearningWordFilter, 'all' | 'learned' | 'unlearned'>;
+  label: string;
+}> = [
   { value: 'all', label: '全部' },
   { value: 'learned', label: '已学习' },
   { value: 'unlearned', label: '未学习' },
+];
+
+const SECONDARY_RECALL_FILTERS: ReadonlyArray<{
+  value: Extract<LearningWordFilter, 'due' | 'mastered'>;
+  label: string;
+}> = [
   { value: 'due', label: '待复习' },
   { value: 'mastered', label: '已熟练' },
+];
+
+const SECONDARY_SPELLING_FILTERS: ReadonlyArray<{
+  value: Extract<LearningWordFilter, 'unpracticed' | 'practiced' | 'spellingIncorrect'>;
+  label: string;
+}> = [
   { value: 'unpracticed', label: '未拼写' },
   { value: 'practiced', label: '已拼写' },
   { value: 'spellingIncorrect', label: '拼写错误' },
 ];
+
+const ALL_FILTERS: ReadonlyArray<{ value: LearningWordFilter; label: string }> = [
+  ...PRIMARY_FILTERS,
+  ...SECONDARY_RECALL_FILTERS,
+  ...SECONDARY_SPELLING_FILTERS,
+];
+
+const FILTER_LABELS = new Map<LearningWordFilter, string>(
+  ALL_FILTERS.map((opt) => [opt.value, opt.label]),
+);
+
+const SECONDARY_FILTER_SET = new Set<LearningWordFilter>([
+  'due',
+  'mastered',
+  'unpracticed',
+  'practiced',
+  'spellingIncorrect',
+]);
 
 const SORT_OPTIONS: ReadonlyArray<{ value: LearningWordSort; label: string }> = [
   { value: 'importOrder', label: '导入顺序' },
@@ -137,13 +189,34 @@ const SORT_OPTIONS: ReadonlyArray<{ value: LearningWordSort; label: string }> = 
   { value: 'familiarity', label: '熟练程度' },
 ];
 
-const VALID_FILTERS = new Set<string>(FILTER_OPTIONS.map((opt) => opt.value));
+const VALID_FILTERS = new Set<string>(ALL_FILTERS.map((opt) => opt.value));
 
 function parseFilterParam(raw: string | null): LearningWordFilter {
   if (raw && VALID_FILTERS.has(raw)) {
     return raw as LearningWordFilter;
   }
   return 'all';
+}
+
+function getExactFilterCount(stats: WordbookStats | null, filter: LearningWordFilter): number | null {
+  if (!stats) return null;
+  switch (filter) {
+    case 'all':
+      return stats.total;
+    case 'learned':
+      return stats.learned;
+    case 'unlearned':
+      return stats.unlearned;
+    case 'unpracticed':
+      return stats.unpracticed;
+    case 'practiced':
+      return stats.practiced;
+    case 'due':
+    case 'mastered':
+    case 'spellingIncorrect':
+      // WordbookStats does not expose these counts; never fabricate counts from current page items.
+      return null;
+  }
 }
 
 function recallStatusTag(status: LearningWordListItem['recallStatus']) {
@@ -157,7 +230,15 @@ function recallStatusTag(status: LearningWordListItem['recallStatus']) {
   }
 }
 
-function MemberDetail({ bookId, wordId, onClose }: { bookId: string; wordId: WordId; onClose: () => void }) {
+function MemberDetail({
+  bookId,
+  wordId,
+  onClose,
+}: {
+  bookId: string;
+  wordId: WordId;
+  onClose: () => void;
+}) {
   const generation = useDataGeneration();
   const { refresh } = useWordbooks();
   const [status, setStatus] = useState<'loading' | 'valid' | 'invalid' | 'error'>('loading');
@@ -170,23 +251,35 @@ function MemberDetail({ bookId, wordId, onClose }: { bookId: string; wordId: Wor
       // This existing read-only preview checks the exact (book, word) key, even
       // for unlearned words. Only consume missing, never retain a reset intent.
       const { missing } = await previewRecallReset(bookId, [wordId]);
-      const matches = !missing.length && await getDataGeneration() === generation;
+      const matches = !missing.length && (await getDataGeneration()) === generation;
       if (revision.current === id) setStatus(matches ? 'valid' : 'invalid');
     } catch (error) {
-      if (revision.current === id) setStatus(error instanceof WordbookError && error.code === 'wordbook-not-found'
-        ? 'invalid' : 'error');
+      if (revision.current === id) {
+        setStatus(
+          error instanceof WordbookError && error.code === 'wordbook-not-found' ? 'invalid' : 'error',
+        );
+      }
     }
   }, [bookId, wordId, generation, refresh]);
   useStudyRefresh(verify);
   if (status === 'valid') return <WordDetail validWordId={wordId} onClose={onClose} />;
-  return <>
-    <NavBar title="词条详情" onBack={onClose} />
-    <div className={styles.page}>
-      {status === 'loading' ? <p role="status">正在核对词本成员…</p> :
-        status === 'invalid' ? <p role="alert">来源词本或成员已失效，请返回词表重新选择。</p> :
-          <><p role="alert">无法核对词本成员。</p><Button onClick={() => void verify()}>重新读取</Button></>}
-    </div>
-  </>;
+  return (
+    <>
+      <NavBar title="词条详情" onBack={onClose} />
+      <div className={styles.page}>
+        {status === 'loading' ? (
+          <p role="status">正在核对词本成员…</p>
+        ) : status === 'invalid' ? (
+          <p role="alert">来源词本或成员已失效，请返回词表重新选择。</p>
+        ) : (
+          <>
+            <p role="alert">无法核对词本成员。</p>
+            <Button onClick={() => void verify()}>重新读取</Button>
+          </>
+        )}
+      </div>
+    </>
+  );
 }
 
 export function WordbookDetailPage() {
@@ -194,28 +287,64 @@ export function WordbookDetailPage() {
   return <WordbookDetail key={bookId} bookId={bookId} />;
 }
 
-export function WordbookDetail({ bookId, embedded = false }: { bookId: string | undefined; embedded?: boolean }) {
+export function WordbookDetail({
+  bookId,
+  embedded = false,
+}: {
+  bookId: string | undefined;
+  embedded?: boolean;
+}) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { state } = useLocation();
   const detailTrigger = useRef<HTMLButtonElement>(null);
+  const savedScrollYRef = useRef<number | null>(null);
+  const previousDetailIdRef = useRef<WordId | null>(null);
+  const secondaryFiltersId = useId();
+
   const source = searchParams.get('book');
   const selectedWord = (embedded ? source === bookId : !source || source === bookId)
-    ? searchParams.get('word') ?? undefined : undefined;
+    ? (searchParams.get('word') ?? undefined)
+    : undefined;
   const detailId = isWordId(selectedWord) ? selectedWord : null;
+
   function showDetail(id: WordId) {
+    if (!detailId) {
+      savedScrollYRef.current = window.scrollY;
+    }
     const params = new URLSearchParams(searchParams);
     if (embedded && bookId) params.set('book', bookId);
     params.set('word', id);
     setSearchParams(params, { replace: !!detailId, state: { fromList: !detailId || state?.fromList } });
   }
+
   function closeDetail() {
-    if (state?.fromList) { void navigate(-1); return; }
+    if (state?.fromList) {
+      void navigate(-1);
+      return;
+    }
     const params = new URLSearchParams(searchParams);
     params.delete('word');
     setSearchParams(params, { replace: true });
   }
+
+  useEffect(() => {
+    const prev = previousDetailIdRef.current;
+    previousDetailIdRef.current = detailId;
+    if (prev && !detailId && savedScrollYRef.current !== null) {
+      const targetY = savedScrollYRef.current;
+      savedScrollYRef.current = null;
+      if (window.matchMedia?.('(max-width: 959px)').matches) {
+        requestAnimationFrame(() => {
+          if (Math.abs(window.scrollY - targetY) > 1) {
+            window.scrollTo(0, targetY);
+          }
+        });
+      }
+    }
+  }, [detailId]);
+
   const { view } = useDictionaryStatus();
   const { books, active, refresh, selectActive } = useWordbooks();
   const { showToast } = useToast();
@@ -235,10 +364,19 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   const trimmedSearch = searchQuery.trim();
   const searchPending = trimmedSearch !== '' && trimmedSearch !== debouncedSearch.trim();
   const filter = parseFilterParam(searchParams.get('filter'));
+  const isSecondaryFilterActive = SECONDARY_FILTER_SET.has(filter);
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => SECONDARY_FILTER_SET.has(filter));
   const [sort, setSort] = useState<LearningWordSort>('importOrder');
   const [direction, setDirection] = useState<'asc' | 'desc'>('asc');
+
+  useEffect(() => {
+    if (isSecondaryFilterActive) {
+      setMoreFiltersOpen(true);
+    }
+  }, [isSecondaryFilterActive]);
+
   const query = useMemo<WordListQuery | null>(
-    () => bookId ? { bookId, search: trimmedSearch, filter, sort, direction } : null,
+    () => (bookId ? { bookId, search: trimmedSearch, filter, sort, direction } : null),
     [bookId, trimmedSearch, filter, sort, direction],
   );
   const queryRef = useRef(query);
@@ -257,6 +395,7 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   const selectedIds = selection?.query === query && page ? selection.ids : NO_SELECTION;
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [settingActive, setSettingActive] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const [renameError, setRenameError] = useState<string | null>(null);
@@ -265,20 +404,34 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   const [deleteBookOpen, setDeleteBookOpen] = useState(false);
   const [deletingBook, setDeletingBook] = useState(false);
 
-  const [transferMode, setTransferMode] = useState<'copy' | 'move' | null>(null);
-  const [pendingMoveTarget, setPendingMoveTarget] = useState<Wordbook | null>(null);
+  const [transferIntent, setTransferIntent] = useState<TransferIntent | null>(null);
+  const [pendingMove, setPendingMove] = useState<PendingMoveIntent | null>(null);
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
 
-  const [pendingStudyAction, setPendingStudyAction] = useState<SelectedStudyAction | null>(
-    null,
-  );
+  const [pendingStudyAction, setPendingStudyAction] = useState<SelectedStudyAction | null>(null);
   const [resetPreview, setResetPreview] = useState<RecallResetPreview | null>(null);
   const [resetNotice, setResetNotice] = useState<string | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
+
   const hasSelection = selectedIds.size > 0;
   const canBatch = listReady && hasSelection && !batchBusy && !resetBusy;
-  const resetTargetsVisible = resetPreview?.wordbookId === query?.bookId &&
+  const transferMatchesCurrentBook = Boolean(
+    transferIntent &&
+      book &&
+      query &&
+      transferIntent.sourceBookId === book.id &&
+      transferIntent.sourceBookId === query.bookId,
+  );
+  const pendingMoveMatchesCurrentBook = Boolean(
+    pendingMove &&
+      book &&
+      query &&
+      pendingMove.sourceBookId === book.id &&
+      pendingMove.sourceBookId === query.bookId,
+  );
+  const resetTargetsVisible =
+    resetPreview?.wordbookId === query?.bookId &&
     resetPreview?.wordIds.every((wordId) => selectedIds.has(wordId));
 
   const bookSeqRef = useRef(0);
@@ -286,6 +439,7 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   const moreSeqRef = useRef(0);
   const loadingMoreLockRef = useRef<symbol | null>(null);
   const refreshingRef = useRef(false);
+  const settingActiveRef = useRef(false);
   const renamingRef = useRef(false);
   const copyingBookRef = useRef(false);
   const deletingBookRef = useRef(false);
@@ -305,8 +459,8 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
 
   const clearSelection = useCallback(() => {
     setSelection(null);
-    setTransferMode(null);
-    setPendingMoveTarget(null);
+    setTransferIntent(null);
+    setPendingMove(null);
     setRemoveConfirmOpen(false);
     setPendingStudyAction(null);
     setResetPreview(null);
@@ -332,20 +486,25 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
     setListResult({ query: target, page: nextPage });
     setSelection((previous) => {
       if (previous?.query !== target) return previous;
-      const ids = new Set(nextPage.items.filter(({ wordId }) => previous.ids.has(wordId)).map(({ wordId }) => wordId));
+      const ids = new Set(
+        nextPage.items.filter(({ wordId }) => previous.ids.has(wordId)).map(({ wordId }) => wordId),
+      );
       return ids.size === previous.ids.size ? previous : { query: target, ids };
     });
   }, []);
 
-  const applyListFailure = useCallback((target: WordListQuery, err: unknown) => {
-    clearSelection();
-    if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
-      setBook(null);
-      setNotFound(true);
-    } else {
-      setListResult({ query: target, error: describeError(err) });
-    }
-  }, [clearSelection]);
+  const applyListFailure = useCallback(
+    (target: WordListQuery, err: unknown) => {
+      clearSelection();
+      if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
+        setBook(null);
+        setNotFound(true);
+      } else {
+        setListResult({ query: target, error: describeError(err) });
+      }
+    },
+    [clearSelection],
+  );
 
   const loadBookMeta = useCallback(async (id: string) => {
     const seq = ++bookSeqRef.current;
@@ -385,7 +544,8 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   const loadFirstPage = useCallback(
     async (target: WordListQuery) => {
       const seq = ++loadSeqRef.current;
-      const isCurrent = () => aliveRef.current && seq === loadSeqRef.current && target === queryRef.current;
+      const isCurrent = () =>
+        aliveRef.current && seq === loadSeqRef.current && target === queryRef.current;
       moreSeqRef.current += 1;
       loadingMoreLockRef.current = null;
       setLoadingMore(false);
@@ -517,8 +677,11 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
 
     const expectedLoadSeq = loadSeqRef.current;
     const moreSeq = ++moreSeqRef.current;
-    const isCurrent = () => aliveRef.current && query === queryRef.current &&
-      loadSeqRef.current === expectedLoadSeq && moreSeqRef.current === moreSeq;
+    const isCurrent = () =>
+      aliveRef.current &&
+      query === queryRef.current &&
+      loadSeqRef.current === expectedLoadSeq &&
+      moreSeqRef.current === moreSeq;
     const token = Symbol('load-more');
     loadingMoreLockRef.current = token;
     setLoadingMore(true);
@@ -533,10 +696,12 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
         const next = await readListPage(query, offset, PAGE_SIZE);
         if (!isCurrent()) return;
         const seen = new Set(items.map((item) => item.wordId));
-        nextPage = next.total !== totalItems || next.items.length === 0 ||
+        nextPage =
+          next.total !== totalItems ||
+          next.items.length === 0 ||
           next.items.some((item) => seen.has(item.wordId))
-          ? await readListPrefix(query, items.length + PAGE_SIZE, isCurrent)
-          : { total: next.total, items: [...items, ...next.items] };
+            ? await readListPrefix(query, items.length + PAGE_SIZE, isCurrent)
+            : { total: next.total, items: [...items, ...next.items] };
       }
       if (isCurrent()) applyListPage(query, nextPage);
     } catch (err: unknown) {
@@ -552,13 +717,24 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   };
 
   const handleSetActive = trackAppWrite(async () => {
-    if (!book) return;
+    if (!book || settingActive || settingActiveRef.current) return;
+    settingActiveRef.current = true;
+    setSettingActive(true);
     setMenuOpen(false);
     try {
       await selectActive(book.id);
-      showToast(`已将「${book.name}」设为当前单词本`);
+      if (aliveRef.current) {
+        showToast(`已将「${book.name}」设为当前学习本`);
+      }
     } catch (err: unknown) {
-      showToast(describeError(err));
+      if (aliveRef.current) {
+        showToast(describeError(err));
+      }
+    } finally {
+      settingActiveRef.current = false;
+      if (aliveRef.current) {
+        setSettingActive(false);
+      }
     }
   });
 
@@ -657,14 +833,30 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   const allVisibleSelected =
     items.length > 0 && items.every((item) => selectedIds.has(item.wordId));
 
-  const toggleSelectAllVisible = () => {
-    if (!query || !listReady || batchBusy || resetBusy) return;
-    setSelection(allVisibleSelected ? null : { query, ids: new Set(items.map((item) => item.wordId)) });
+  const selectAllLoaded = () => {
+    if (!query || !listReady || items.length === 0 || batchBusy || resetBusy) return;
+    setSelection({ query, ids: new Set(items.map((item) => item.wordId)) });
+  };
+
+  const clearSelectedOnly = () => {
+    if (batchBusy || resetBusy) return;
+    clearSelection();
   };
 
   const exitSelectMode = () => {
     setSelectMode(false);
     clearSelection();
+  };
+
+  const openTransferPicker = (mode: 'copy' | 'move') => {
+    if (!book || !query || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
+    setPendingMove(null);
+    setTransferIntent({
+      mode,
+      sourceBookId: book.id,
+      sourceBookName: book.name,
+      wordIds: [...selectedIds],
+    });
   };
 
   const runStudyForSelection = trackAppWrite(async (mode: SelectedStudyAction, switchFirst: boolean) => {
@@ -679,10 +871,12 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
         if (!aliveRef.current || query !== queryRef.current) return;
       }
       if (mode === 'spelling') {
-        const state: SpellingSetupLocation = { entry: { from: 'wordbook', wordbookId: targetBookId, generation, wordIds: ids } };
+        const locationState: SpellingSetupLocation = {
+          entry: { from: 'wordbook', wordbookId: targetBookId, generation, wordIds: ids },
+        };
         setPendingStudyAction(null);
         exitSelectMode();
-        void navigate(spellingPath, { state });
+        void navigate(spellingPath, { state: locationState });
         return;
       }
       const session =
@@ -758,7 +952,9 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   };
 
   const handleConfirmReset = trackAppWrite(async () => {
-    if (!resetPreview || !resetTargetsVisible || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
+    if (!resetPreview || !resetTargetsVisible || !canBatch || batchBusyRef.current || resetBusyRef.current) {
+      return;
+    }
     resetBusyRef.current = true;
     setResetBusy(true);
     setResetNotice(null);
@@ -766,12 +962,15 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
     const currentPreview = resetPreview;
 
     try {
-      const result = await resetWordRecall({
-        wordbookId: currentPreview.wordbookId,
-        wordIds: currentPreview.wordIds,
-        confirmation: currentPreview.confirmation,
-        confirmed: true,
-      }, generation);
+      const result = await resetWordRecall(
+        {
+          wordbookId: currentPreview.wordbookId,
+          wordIds: currentPreview.wordIds,
+          confirmation: currentPreview.confirmation,
+          confirmed: true,
+        },
+        generation,
+      );
       if (!aliveRef.current) return;
       if (query === queryRef.current) {
         setResetPreview(null);
@@ -788,10 +987,7 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
       if (!aliveRef.current || query !== queryRef.current) return;
       if (err instanceof RecallResetError && err.code === 'preview-changed') {
         try {
-          const updatedPreview = await previewRecallReset(
-            targetBookId,
-            currentPreview.wordIds,
-          );
+          const updatedPreview = await previewRecallReset(targetBookId, currentPreview.wordIds);
           if (!aliveRef.current || query !== queryRef.current) return;
           if (updatedPreview.affected.length === 0) {
             setResetPreview(null);
@@ -821,19 +1017,38 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   });
 
   const handleTransferTargetPicked = trackAppWrite(async (destination: Wordbook) => {
-    if (!book || !canBatch || batchBusyRef.current || resetBusyRef.current) return;
-
-    if (transferMode === 'move') {
-      setPendingMoveTarget(destination);
+    if (
+      !book ||
+      !transferIntent ||
+      !transferMatchesCurrentBook ||
+      !canBatch ||
+      batchBusyRef.current ||
+      resetBusyRef.current
+    ) {
       return;
     }
 
-    if (transferMode === 'copy') {
+    if (destination.id === transferIntent.sourceBookId) {
+      showToast('目标单词本不能与来源单词本相同');
+      return;
+    }
+
+    if (transferIntent.mode === 'move') {
+      setPendingMove({
+        sourceBookId: transferIntent.sourceBookId,
+        sourceBookName: transferIntent.sourceBookName,
+        wordIds: transferIntent.wordIds,
+        destination,
+      });
+      return;
+    }
+
+    if (transferIntent.mode === 'copy') {
       batchBusyRef.current = true;
       setBatchBusy(true);
-      const sourceBookId = book.id;
+      const { sourceBookId, wordIds } = transferIntent;
       try {
-        const res = await copyWordbookWords(sourceBookId, destination.id, [...selectedIds], generation);
+        const res = await copyWordbookWords(sourceBookId, destination.id, wordIds, generation);
         if (aliveRef.current) {
           showToast(
             res.alreadyInDestination > 0
@@ -861,15 +1076,21 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   });
 
   const handleConfirmMove = trackAppWrite(async () => {
-    if (!book || !pendingMoveTarget || !canBatch || batchBusyRef.current || resetBusyRef.current) {
+    if (
+      !book ||
+      !pendingMove ||
+      !pendingMoveMatchesCurrentBook ||
+      !canBatch ||
+      batchBusyRef.current ||
+      resetBusyRef.current
+    ) {
       return;
     }
     batchBusyRef.current = true;
     setBatchBusy(true);
-    const sourceBookId = book.id;
-    const destBook = pendingMoveTarget;
+    const { sourceBookId, wordIds, destination: destBook } = pendingMove;
     try {
-      const res = await moveWordbookWords(sourceBookId, destBook.id, [...selectedIds], generation);
+      const res = await moveWordbookWords(sourceBookId, destBook.id, wordIds, generation);
       const parts = [`已移动 ${res.added} 个到「${destBook.name}」`];
       if (res.alreadyInDestination > 0) {
         parts.push(`${res.alreadyInDestination} 个目标本已存在`);
@@ -880,7 +1101,7 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
       }
       if (aliveRef.current) {
         if (query === queryRef.current) {
-          setPendingMoveTarget(null);
+          setPendingMove(null);
           exitSelectMode();
         }
         await Promise.all([reloadBookAndCurrentList(sourceBookId), refresh()]);
@@ -890,7 +1111,7 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
     } catch (err: unknown) {
       if (aliveRef.current) {
         showToast(describeError(err));
-        setPendingMoveTarget(null);
+        setPendingMove(null);
       }
     } finally {
       batchBusyRef.current = false;
@@ -994,337 +1215,559 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
   const isCurrentActive = active?.id === book.id;
   const bookTotal = stats?.total ?? 0;
   const isFiltered = Boolean(trimmedSearch) || filter !== 'all';
+  const recallPercent = stats
+    ? formatPercent(stats.total ? (stats.learned * 100) / stats.total : 0, stats.learned)
+    : '0%';
+  const spellingPercent = stats
+    ? formatPercent(stats.total ? (stats.practiced * 100) / stats.total : 0, stats.practiced)
+    : '0%';
+  const secondaryFilterLabel = isSecondaryFilterActive
+    ? `筛选：${FILTER_LABELS.get(filter) ?? ''}`
+    : '更多筛选';
 
   return (
     <>
       <div className={detailId ? styles.split : undefined}>
         <div className={embedded ? styles.embedded : styles.listPane}>
-        {!embedded && <NavBar title={book.name} fallbackPath="/books"
-          trailing={<IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />} />}
-      <div className={styles.page}>
-        {error && <InlineMessage tone="error">{error}</InlineMessage>}
-        <div>
-          <div className={styles.summary}>
-            {embedded ? (
-              <>
-                {(books.length > 1 || !isCurrentActive) && <strong className={styles.currentBook}>
-                  {isCurrentActive ? book.name : '仅浏览 · ' + book.name}
-                </strong>}
-                {stats && <div className={styles.bookProgress}>
-                  <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />
-                </div>}
-                <IconButton icon="more" aria-label="单词本更多操作" onClick={() => setMenuOpen(true)} />
-              </>
-            ) : (
-              <>
-                <strong>{isCurrentActive ? '当前学习词本' : '仅浏览'}</strong>
-                {stats && <span>已学习 {formatCount(stats.learned)} / {formatCount(stats.total)} 词</span>}
-              </>
-            )}
-          </div>
-          {!embedded && stats && <ProgressBar value={stats.learned} max={stats.total || 1} label="学习进度" />}
-        </div>
-
-        {bookTotal > 0 && (
-          <>
-            <div className={styles.actionRow}>
-              <Button
-                variant="secondary"
-                onClick={() => void navigate(bookImportPath(book.id))}
-              >
-                导入单词
-              </Button>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  if (selectMode) {
-                    exitSelectMode();
-                  } else {
-                    setSelectMode(true);
-                  }
-                }}
-                disabled={batchBusy || resetBusy}
-              >
-                {selectMode ? '完成' : '选择'}
-              </Button>
-            </div>
-
-            <SearchField
-              value={searchQuery}
-              onChange={setSearchQuery}
-              placeholder="在本单词本中搜索单词或释义"
-              aria-label="搜索单词本成员"
+          {!embedded && (
+            <NavBar
+              title={book.name}
+              fallbackPath="/books"
+              trailing={
+                <>
+                  <IconButton
+                    icon="search"
+                    aria-label="查单词"
+                    onClick={() => void navigate('/search')}
+                  />
+                  <IconButton
+                    icon="more"
+                    aria-label="单词本更多操作"
+                    onClick={() => setMenuOpen(true)}
+                  />
+                </>
+              }
             />
+          )}
 
-            <div className={styles.filterScroll} role="group" aria-label="词表状态筛选">
-              {FILTER_OPTIONS.map((opt) => {
-                const activeFilter = filter === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    aria-pressed={activeFilter}
-                    className={[
-                      styles.filterChip,
-                      activeFilter ? styles.filterChipActive : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                    onClick={() => handleSelectFilter(opt.value)}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
+          <div className={styles.page}>
+            {error && <InlineMessage tone="error">{error}</InlineMessage>}
 
-            <div className={styles.sortRow}>
-              <div className={styles.sortSelectWrap}>
-                <label htmlFor="wordlist-sort-select" className={styles.sortLabel}>
-                  排序
-                </label>
-                <select
-                  id="wordlist-sort-select"
-                  aria-label="排序方式"
-                  className={styles.sortSelect}
-                  value={sort}
-                  onChange={(event) => setSort(event.target.value as LearningWordSort)}
-                >
-                  {SORT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+            <section className={styles.overviewCard} aria-label="词本进度概览">
+              <div className={styles.statusRow}>
+                <div className={styles.statusMeta}>
+                  {isCurrentActive ? (
+                    <Tag tone="primary">当前学习词本</Tag>
+                  ) : (
+                    <Tag tone="warning">{embedded ? `仅浏览 · ${book.name}` : '仅浏览'}</Tag>
+                  )}
+                  {stats && (
+                    <span className={styles.totalCount}>共 {formatCount(stats.total)} 词</span>
+                  )}
+                  {!isCurrentActive && active && (
+                    <span className={styles.activeHint}>当前学习本：{active.name}</span>
+                  )}
+                </div>
+                <div className={styles.statusActions}>
+                  {!isCurrentActive && (
+                    <Button
+                      variant="secondary"
+                      compact
+                      busy={settingActive}
+                      disabled={settingActive || deletingBook}
+                      onClick={() => void handleSetActive()}
+                    >
+                      设为当前学习本
+                    </Button>
+                  )}
+                  {embedded && (
+                    <IconButton
+                      icon="more"
+                      aria-label="单词本更多操作"
+                      onClick={() => setMenuOpen(true)}
+                    />
+                  )}
+                </div>
               </div>
-              <button
-                type="button"
-                className={styles.directionBtn}
-                aria-label={`切换排序方向：当前${direction === 'asc' ? '升序' : '降序'}`}
-                onClick={() => setDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
-              >
-                {direction === 'asc' ? '升序 ↑' : '降序 ↓'}
-              </button>
-            </div>
-          </>
-        )}
 
-        {selectMode && (
-          <div className={styles.selectHeader}>
-            <span className={styles.selectCount}>已选 {selectedIds.size}</span>
-            <div className={styles.selectHeaderBtns}>
-              <Button
-                variant="plain"
-                compact
-                disabled={!listReady || items.length === 0 || batchBusy || resetBusy}
-                onClick={toggleSelectAllVisible}
-              >
-                {allVisibleSelected ? '取消全选' : '全选已显示'}
-              </Button>
-              <Button variant="plain" compact disabled={batchBusy || resetBusy} onClick={exitSelectMode}>
-                取消
-              </Button>
-            </div>
-          </div>
-        )}
+              {stats && (
+                <div className={styles.progressGrid}>
+                  <div className={styles.progressItem}>
+                    <div className={styles.progressHead}>
+                      <span>背诵进度</span>
+                      <span>
+                        {formatCount(stats.learned)} / {formatCount(stats.total)}（{recallPercent}）
+                      </span>
+                    </div>
+                    <ProgressBar value={stats.learned} max={stats.total || 1} label="背诵进度" />
+                  </div>
+                  <div className={styles.progressItem}>
+                    <div className={styles.progressHead}>
+                      <span>拼写进度</span>
+                      <span>
+                        {formatCount(stats.practiced)} / {formatCount(stats.total)}（{spellingPercent}）
+                      </span>
+                    </div>
+                    <ProgressBar value={stats.practiced} max={stats.total || 1} label="拼写进度" />
+                  </div>
+                </div>
+              )}
+            </section>
 
-        {bookTotal > 0 && isFiltered && page && (
-          <p className={styles.searchSummary}>共匹配 {formatCount(totalItems)} 条</p>
-        )}
-
-        {bookTotal === 0 ? (
-          <EmptyState
-            icon="book"
-            title="这个单词本还没有单词"
-            description="可以批量导入词表，或在查词时把单词加入本单词本。"
-            actions={
+            {bookTotal > 0 && (
               <>
-                <Button onClick={() => void navigate(bookImportPath(book.id))}>
-                  导入单词
-                </Button>
-                <Button variant="secondary" onClick={() => void navigate('/search')}>
-                  去查词
-                </Button>
-              </>
-            }
-          />
-        ) : listLoading ? (
-          <div className={styles.loadingWrap}>
-            <Spinner size={18} />
-            <span>正在加载词表…</span>
-          </div>
-        ) : currentResult?.error ? (
-          <>
-            <InlineMessage tone="error">{currentResult.error}</InlineMessage>
-            <div className={styles.loadMoreWrap}>
-              <Button variant="secondary" onClick={() => { if (query) void loadFirstPage(query); }}>
-                重试加载词表
-              </Button>
-            </div>
-          </>
-        ) : items.length === 0 ? (
-          <EmptyState
-            icon="search"
-            title="没有匹配的单词"
-            description="尝试更换关键词、调整状态筛选或清空搜索。"
-            actions={
-              isFiltered ? (
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    setSearchQuery('');
-                    handleSelectFilter('all');
-                  }}
-                >
-                  重置筛选与搜索
-                </Button>
-              ) : undefined
-            }
-          />
-        ) : (
-          <div className={styles.listCard}>
-            {items.map((item) => {
-              const id = item.wordId;
-              const checked = selectedIds.has(id);
-              const unmatched = !item.translation;
+                <div className={styles.actionRow}>
+                  <Button
+                    variant="secondary"
+                    onClick={() => void navigate(bookImportPath(book.id))}
+                  >
+                    导入单词
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      if (selectMode) {
+                        exitSelectMode();
+                      } else {
+                        setSelectMode(true);
+                      }
+                    }}
+                    disabled={batchBusy || resetBusy}
+                  >
+                    {selectMode ? '完成' : '选择'}
+                  </Button>
+                </div>
 
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  role={selectMode ? 'checkbox' : undefined}
-                  aria-checked={selectMode ? checked : undefined}
-                  disabled={selectMode && (!listReady || batchBusy || resetBusy)}
-                  className={styles.memberRow}
-                  onClick={event => {
-                    if (selectMode) {
-                      toggleItem(id);
-                    } else {
-                      detailTrigger.current = event.currentTarget;
-                      showDetail(id);
-                    }
-                  }}
-                >
-                  {selectMode && (
-                    <span
-                      className={[styles.checkbox, checked ? styles.checkboxChecked : '']
+                <SearchField
+                  value={searchQuery}
+                  onChange={setSearchQuery}
+                  placeholder="在本单词本中搜索单词或释义"
+                  aria-label="搜索单词本成员"
+                />
+
+                <div className={styles.filterSection} role="group" aria-label="词表状态筛选">
+                  <div className={styles.primaryFilterBar}>
+                    {PRIMARY_FILTERS.map((opt) => {
+                      const activeFilter = filter === opt.value;
+                      const count = getExactFilterCount(stats, opt.value);
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={activeFilter}
+                          className={[
+                            styles.primaryFilterBtn,
+                            activeFilter ? styles.primaryFilterBtnActive : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}
+                          onClick={() => handleSelectFilter(opt.value)}
+                        >
+                          <span>{opt.label}</span>
+                          {count !== null && (
+                            <>
+                              {' '}
+                              <span className={styles.filterCount}>{formatCount(count)}</span>
+                            </>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className={styles.controlsRow}>
+                    <button
+                      type="button"
+                      className={[
+                        styles.moreFilterBtn,
+                        isSecondaryFilterActive ? styles.moreFilterBtnActive : '',
+                      ]
                         .filter(Boolean)
                         .join(' ')}
-                      aria-hidden="true"
+                      aria-expanded={moreFiltersOpen}
+                      aria-controls={secondaryFiltersId}
+                      onClick={() => setMoreFiltersOpen((prev) => !prev)}
                     >
-                      {checked && <Icon name="check" size={14} />}
-                    </span>
+                      <span>{secondaryFilterLabel}</span>
+                      <Icon
+                        name="chevronDown"
+                        size={15}
+                        className={[
+                          styles.moreChevron,
+                          moreFiltersOpen ? styles.moreChevronOpen : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
+                      />
+                    </button>
+
+                    <div className={styles.sortCluster}>
+                      <div className={styles.sortSelectWrap}>
+                        <label htmlFor="wordlist-sort-select" className={styles.sortLabel}>
+                          排序
+                        </label>
+                        <select
+                          id="wordlist-sort-select"
+                          aria-label="排序方式"
+                          className={styles.sortSelect}
+                          value={sort}
+                          onChange={(event) => setSort(event.target.value as LearningWordSort)}
+                        >
+                          {SORT_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <button
+                        type="button"
+                        className={styles.directionBtn}
+                        aria-label={`切换排序方向：当前${direction === 'asc' ? '升序' : '降序'}`}
+                        onClick={() => setDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+                      >
+                        {direction === 'asc' ? '升序 ↑' : '降序 ↓'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {moreFiltersOpen && (
+                    <div id={secondaryFiltersId} className={styles.secondaryFilterPanel}>
+                      <div className={styles.secondaryGroup}>
+                        <span className={styles.secondaryLabel}>背诵</span>
+                        <div className={styles.secondaryChips}>
+                          {SECONDARY_RECALL_FILTERS.map((opt) => {
+                            const activeFilter = filter === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                aria-pressed={activeFilter}
+                                className={[
+                                  styles.filterChip,
+                                  activeFilter ? styles.filterChipActive : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' ')}
+                                onClick={() => handleSelectFilter(opt.value)}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className={styles.secondaryGroup}>
+                        <span className={styles.secondaryLabel}>拼写</span>
+                        <div className={styles.secondaryChips}>
+                          {SECONDARY_SPELLING_FILTERS.map((opt) => {
+                            const activeFilter = filter === opt.value;
+                            const count = getExactFilterCount(stats, opt.value);
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                aria-pressed={activeFilter}
+                                className={[
+                                  styles.filterChip,
+                                  activeFilter ? styles.filterChipActive : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' ')}
+                                onClick={() => handleSelectFilter(opt.value)}
+                              >
+                                <span>{opt.label}</span>
+                                {count !== null && (
+                                  <>
+                                    {' '}
+                                    <span className={styles.chipCount}>{formatCount(count)}</span>
+                                  </>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
                   )}
-                  <span className={styles.memberMain}>
-                    <span className={styles.memberTop}>
-                      <span className={styles.word}>{item.word}</span>
-                      {unmatched && <Tag tone="warning">未匹配</Tag>}
+                </div>
+              </>
+            )}
+
+            {selectMode && (
+              <div className={styles.selectHeader} role="region" aria-label="批量选择控制">
+                <div className={styles.selectTopRow}>
+                  <div className={styles.selectStatus}>
+                    <strong className={styles.selectCount}>已选 {formatCount(selectedIds.size)}</strong>
+                    <span className={styles.selectScope}>
+                      已加载 {formatCount(items.length)} / 共 {formatCount(totalItems)} 项
                     </span>
-                    {item.translation && (
-                      <span className={styles.translation}>{item.translation}</span>
-                    )}
-                    <span className={styles.metaRow}>
-                      {recallStatusTag(item.recallStatus)}
-                      {item.isDue && <Tag tone="warning">待复习</Tag>}
-                      <Tag>{spellingStatusLabel(item.spellingStatus)}</Tag>
-                      {item.nextReviewAt !== null && (
-                        <span className={styles.dueText}>
-                          下次复习 {formatShortDate(item.nextReviewAt)}
+                  </div>
+                  <div className={styles.selectHeaderBtns}>
+                    <Button
+                      variant="plain"
+                      compact
+                      disabled={!listReady || items.length === 0 || allVisibleSelected || batchBusy || resetBusy}
+                      onClick={selectAllLoaded}
+                    >
+                      全选当前已加载
+                    </Button>
+                    <Button
+                      variant="plain"
+                      compact
+                      disabled={!listReady || selectedIds.size === 0 || batchBusy || resetBusy}
+                      onClick={clearSelectedOnly}
+                    >
+                      清空选择
+                    </Button>
+                    <Button
+                      variant="plain"
+                      compact
+                      disabled={batchBusy || resetBusy}
+                      onClick={exitSelectMode}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                </div>
+                {page && items.length < totalItems && (
+                  <p className={styles.selectRangeNote}>
+                    全选仅作用于当前已加载的 {formatCount(items.length)} 项，尚未加载的{' '}
+                    {formatCount(totalItems - items.length)} 项不会被自动纳入批量操作。
+                  </p>
+                )}
+              </div>
+            )}
+
+            {bookTotal > 0 && isFiltered && page && (
+              <p className={styles.searchSummary} role="status">
+                <span>共匹配 {formatCount(totalItems)} 条</span>
+                {trimmedSearch && (
+                  <span className={styles.searchScopeHint}>
+                    {' '}
+                    · 当前搜索结果（上方分类数字为全本统计）
+                  </span>
+                )}
+              </p>
+            )}
+
+            {bookTotal === 0 ? (
+              <EmptyState
+                icon="book"
+                title="这个单词本还没有单词"
+                description="可以手动添加或批量导入词表，或在查词时把单词加入本单词本。"
+                actions={
+                  <>
+                    <Button onClick={() => void navigate(bookImportPath(book.id))}>
+                      导入单词
+                    </Button>
+                    <Button variant="secondary" onClick={() => void navigate('/search')}>
+                      去查词
+                    </Button>
+                  </>
+                }
+              />
+            ) : listLoading ? (
+              <div className={styles.loadingWrap}>
+                <Spinner size={18} />
+                <span>正在加载词表…</span>
+              </div>
+            ) : currentResult?.error ? (
+              <>
+                <InlineMessage tone="error">{currentResult.error}</InlineMessage>
+                <div className={styles.loadMoreWrap}>
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      if (query) void loadFirstPage(query);
+                    }}
+                  >
+                    重试加载词表
+                  </Button>
+                </div>
+              </>
+            ) : items.length === 0 ? (
+              <EmptyState
+                icon="search"
+                title="没有匹配的单词"
+                description="尝试更换关键词、调整状态筛选或清空搜索。"
+                actions={
+                  isFiltered ? (
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setSearchQuery('');
+                        handleSelectFilter('all');
+                      }}
+                    >
+                      重置筛选与搜索
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className={styles.listCard}>
+                {items.map((item) => {
+                  const id = item.wordId;
+                  const checked = selectedIds.has(id);
+                  const unmatched = !item.translation;
+
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role={selectMode ? 'checkbox' : undefined}
+                      aria-checked={selectMode ? checked : undefined}
+                      disabled={selectMode && (!listReady || batchBusy || resetBusy)}
+                      className={styles.memberRow}
+                      onClick={(event) => {
+                        if (selectMode) {
+                          toggleItem(id);
+                        } else {
+                          detailTrigger.current = event.currentTarget;
+                          showDetail(id);
+                        }
+                      }}
+                    >
+                      {selectMode && (
+                        <span
+                          className={[styles.checkbox, checked ? styles.checkboxChecked : '']
+                            .filter(Boolean)
+                            .join(' ')}
+                          aria-hidden="true"
+                        >
+                          {checked && <Icon name="check" size={14} />}
                         </span>
                       )}
-                    </span>
-                  </span>
-                  {!selectMode && (
-                    <Icon name="chevronRight" size={18} className={styles.chevron} />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
+                      <span className={styles.memberMain}>
+                        <span className={styles.memberTop}>
+                          <span className={styles.word}>{item.word}</span>
+                          {unmatched && <Tag tone="warning">未匹配</Tag>}
+                        </span>
+                        {item.translation && (
+                          <span className={styles.translation}>{item.translation}</span>
+                        )}
+                        <span className={styles.metaRow}>
+                          {recallStatusTag(item.recallStatus)}
+                          {item.isDue && <Tag tone="warning">待复习</Tag>}
+                          <Tag>{spellingStatusLabel(item.spellingStatus)}</Tag>
+                          {item.nextReviewAt !== null && (
+                            <span className={styles.dueText}>
+                              下次复习 {formatShortDate(item.nextReviewAt)}
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                      {!selectMode && (
+                        <Icon name="chevronRight" size={18} className={styles.chevron} />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
-        {bookTotal > 0 && page && items.length < totalItems && (
-          <div className={styles.loadMoreWrap}>
-            <Button
-              variant="secondary"
-              busy={loadingMore || refreshing}
-              disabled={!listReady || batchBusy || resetBusy}
-              onClick={() => void handleLoadMore()}
-            >
-              加载更多（已显示 {formatCount(items.length)} / {formatCount(totalItems)}）
-            </Button>
-          </div>
-        )}
+            {bookTotal > 0 && page && items.length < totalItems && (
+              <div className={styles.loadMoreWrap}>
+                <Button
+                  variant="secondary"
+                  busy={loadingMore || refreshing}
+                  disabled={!listReady || batchBusy || resetBusy}
+                  onClick={() => void handleLoadMore()}
+                >
+                  加载更多（已显示 {formatCount(items.length)} / {formatCount(totalItems)}）
+                </Button>
+              </div>
+            )}
 
-        {selectMode && (
-          <div className={styles.stickyBar} role="toolbar" aria-label="批量成员操作">
-            <Button
-              compact
-              disabled={!canBatch}
-              onClick={() => triggerStudyAction('selected')}
-            >
-              学习所选
-            </Button>
-            <Button
-              variant="secondary"
-              compact
-              disabled={!canBatch}
-              onClick={() => triggerStudyAction('early')}
-            >
-              提前复习
-            </Button>
-            <Button variant="secondary" compact disabled={!canBatch} onClick={() => triggerStudyAction('spelling')}>
-              拼写所选
-            </Button>
-            <Button
-              variant="secondary"
-              compact
-              disabled={!canBatch}
-              onClick={() => setTransferMode('copy')}
-            >
-              复制到…
-            </Button>
-            <Button
-              variant="secondary"
-              compact
-              disabled={!canBatch}
-              onClick={() => setTransferMode('move')}
-            >
-              移动到…
-            </Button>
-            <Button
-              variant="dangerTint"
-              compact
-              disabled={!canBatch}
-              onClick={() => void handleOpenResetPreview()}
-            >
-              重置背诵
-            </Button>
-            <Button
-              variant="dangerTint"
-              compact
-              disabled={!canBatch}
-              onClick={() => setRemoveConfirmOpen(true)}
-            >
-              移出
-            </Button>
+            {selectMode && (
+              <div className={styles.stickyBar} role="toolbar" aria-label="批量成员操作">
+                <div className={styles.stickyContext}>
+                  来源词本：「{book.name}」 · 已选 {formatCount(selectedIds.size)} 项
+                </div>
+                <div className={styles.stickyGrid}>
+                  <Button
+                    compact
+                    disabled={!canBatch}
+                    onClick={() => triggerStudyAction('selected')}
+                  >
+                    学习所选
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    compact
+                    disabled={!canBatch}
+                    onClick={() => triggerStudyAction('early')}
+                  >
+                    提前复习
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    compact
+                    disabled={!canBatch}
+                    onClick={() => triggerStudyAction('spelling')}
+                  >
+                    拼写所选
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    compact
+                    disabled={!canBatch}
+                    onClick={() => openTransferPicker('copy')}
+                  >
+                    复制到…
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    compact
+                    disabled={!canBatch}
+                    onClick={() => openTransferPicker('move')}
+                  >
+                    移动到…
+                  </Button>
+                  <Button
+                    variant="dangerTint"
+                    compact
+                    disabled={!canBatch}
+                    onClick={() => void handleOpenResetPreview()}
+                  >
+                    重置背诵
+                  </Button>
+                  <Button
+                    variant="dangerTint"
+                    compact
+                    disabled={!canBatch}
+                    onClick={() => setRemoveConfirmOpen(true)}
+                  >
+                    移出
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
-        )}
-      </div>
-
         </div>
-        {detailId && <ResponsivePanel className={styles.detail} label="词条详情" key={detailId}
-          trigger={detailTrigger} onClose={closeDetail}>
-          <MemberDetail bookId={book.id} wordId={detailId} onClose={closeDetail} />
-        </ResponsivePanel>}
+
+        {detailId && (
+          <ResponsivePanel
+            className={styles.detail}
+            label="词条详情"
+            key={detailId}
+            trigger={detailTrigger}
+            onClose={closeDetail}
+          >
+            <MemberDetail bookId={book.id} wordId={detailId} onClose={closeDetail} />
+          </ResponsivePanel>
+        )}
       </div>
 
       <Sheet open={menuOpen} title={book.name} onClose={() => setMenuOpen(false)}>
         <div className={styles.menuList}>
           {!isCurrentActive && (
             <ListRow
-              title="设为当前单词本"
+              title="设为当前学习本"
               leading={<Icon name="check" size={18} />}
+              disabled={settingActive}
               onClick={() => void handleSetActive()}
             />
           )}
@@ -1341,6 +1784,24 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
             />
           )}
           <ListRow
+            title="导入单词"
+            subtitle="手动添加单个单词、批量粘贴或导入文件"
+            leading={<Icon name="file" size={18} />}
+            onClick={() => {
+              setMenuOpen(false);
+              void navigate(bookImportPath(book.id));
+            }}
+          />
+          <ListRow
+            title="新建自定义词条"
+            subtitle="词典未收录的单词可自行编写释义"
+            leading={<Icon name="plus" size={18} />}
+            onClick={() => {
+              setMenuOpen(false);
+              void navigate('/custom/new');
+            }}
+          />
+          <ListRow
             title="重命名"
             leading={<Icon name="edit" size={18} />}
             onClick={() => {
@@ -1355,14 +1816,6 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
             leading={<Icon name="copy" size={18} />}
             disabled={copyingBook}
             onClick={() => void handleCopyBook()}
-          />
-          <ListRow
-            title="导入单词"
-            leading={<Icon name="file" size={18} />}
-            onClick={() => {
-              setMenuOpen(false);
-              void navigate(bookImportPath(book.id));
-            }}
           />
           <ListRow
             title="删除单词本"
@@ -1485,17 +1938,24 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
       </Sheet>
 
       <WordbookPicker
-        open={transferMode !== null && hasSelection}
-        title={transferMode === 'move' ? '移动到其他单词本' : '复制到其他单词本'}
+        open={Boolean(transferIntent && transferMatchesCurrentBook && hasSelection && !pendingMove)}
+        title={transferIntent?.mode === 'move' ? '移动到其他单词本' : '复制到其他单词本'}
+        subtitle={
+          transferIntent
+            ? `来源词本：「${transferIntent.sourceBookName}」· 已选 ${formatCount(transferIntent.wordIds.length)} 个单词`
+            : undefined
+        }
         excludeId={book.id}
         emptyHint="需要另一个单词本才能操作，可在下方直接新建。"
         onSelect={handleTransferTargetPicked}
-        onClose={() => setTransferMode(null)}
+        onClose={() => setTransferIntent(null)}
       />
 
       <ConfirmDialog
         open={pendingStudyAction !== null && hasSelection}
-        title={pendingStudyAction === 'spelling' ? '切换当前单词本并设置拼写？' : '切换当前单词本并开始学习？'}
+        title={
+          pendingStudyAction === 'spelling' ? '切换当前单词本并设置拼写？' : '切换当前单词本并开始学习？'
+        }
         description={`「${book.name}」目前不是当前学习单词本。确认后将把它设为当前单词本并${selectedStudyLabels[pendingStudyAction ?? 'selected']}（原单词本的未完成断点会保留）。`}
         confirmLabel="切换并开始"
         busy={batchBusy}
@@ -1508,22 +1968,24 @@ export function WordbookDetail({ bookId, embedded = false }: { bookId: string | 
       />
 
       <ConfirmDialog
-        open={pendingMoveTarget !== null && hasSelection}
+        open={Boolean(pendingMove && pendingMoveMatchesCurrentBook && hasSelection)}
         title="移动单词"
         description={
-          pendingMoveTarget
-            ? `将所选 ${selectedIds.size} 个单词移动到「${pendingMoveTarget.name}」？将从「${book.name}」移出，学习记录、笔记和其他单词本不受影响。`
+          pendingMove
+            ? `将所选 ${formatCount(pendingMove.wordIds.length)} 个单词从「${pendingMove.sourceBookName}」移动到「${pendingMove.destination.name}」？移动后会从来源词本移出，学习记录、笔记和其他单词本不受影响。`
             : ''
         }
         confirmLabel="确认移动"
         busy={batchBusy}
         onConfirm={() => void handleConfirmMove()}
-        onCancel={() => setPendingMoveTarget(null)}
+        onCancel={() => {
+          setPendingMove(null);
+        }}
       />
 
       <ConfirmDialog
         open={removeConfirmOpen && hasSelection}
-        title={`从「${book.name}」移出 ${selectedIds.size} 个单词？`}
+        title={`从「${book.name}」移出 ${formatCount(selectedIds.size)} 个单词？`}
         description="仅移出当前单词本的成员关系。学习记录、笔记、自定义词条和其他单词本不受影响。"
         confirmLabel="移出"
         danger

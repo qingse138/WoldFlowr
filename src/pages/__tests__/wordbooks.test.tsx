@@ -368,7 +368,10 @@ describe('单词本管理、切换、成员批量操作、分页与搜索', () =
       availability: { status: 'unavailable', activeVersion: null },
     });
 
-    renderApp('/books');
+    const router = createMemoryRouter([{ path: '*', element: <App /> }], {
+      initialEntries: ['/books'],
+    });
+    render(<RouterProvider router={router} />);
     await user.click(await screen.findByRole('button', { name: '新建单词本' }));
     const createDialog = await screen.findByRole('dialog', { name: '新建单词本' });
     await user.type(within(createDialog).getByLabelText('单词本名称'), '防连点测试本');
@@ -389,7 +392,7 @@ describe('单词本管理、切换、成员批量操作、分页与搜索', () =
     const [created] = await listWordbooks();
     await importWordInput(created.id, { format: 'manual', text: 'abandon' });
 
-    await user.click(await screen.findByRole('button', { name: /^防连点测试本/ }));
+    await act(async () => router.navigate(bookPath(created.id)));
     expect(await screen.findByText('未匹配')).toBeTruthy();
 
     // Enter select mode and select "abandon"

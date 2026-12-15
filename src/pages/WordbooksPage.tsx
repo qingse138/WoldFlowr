@@ -1,26 +1,21 @@
-import { PageTools } from '../components/PageTools';
-import { useDataGeneration } from '../hooks/useDataGeneration';
-import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
-import { bookPath, describeError, formatCount } from '../components/format';
-import { IconButton } from '../components/IconButton';
+import { describeError, formatCount } from '../components/format';
+import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
 import { LargeTitle } from '../components/LargeTitle';
-import { ListRow } from '../components/ListGroup';
+import { PageTools } from '../components/PageTools';
 import { Sheet } from '../components/Sheet';
-import { Tag } from '../components/Tag';
 import { TextField } from '../components/TextField';
 import { useToast } from '../components/Toast';
+import { WordbookBrowserSheet } from '../components/WordbookBrowserSheet';
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useWordbooks } from '../hooks/useWordbooks';
-import {
-  createWordbook,
-  getWordbookStats,
-  type WordbookStats,
-} from '../services/wordbooks';
-import type { WordbookId } from '../types';
+import { trackAppWrite } from '../lib/app-writes';
+import { createWordbook } from '../services/wordbooks';
+import type { Wordbook } from '../types';
 import { WordbookDetail } from './WordbookDetailPage';
 import styles from './WordbooksPage.module.css';
 
@@ -30,48 +25,41 @@ export function WordbooksPage() {
   const { books, active, loading, error, refresh } = useWordbooks();
   const [params] = useSearchParams();
   const sourceId = params.get('book');
-  const browsingId = sourceId || active?.id;
+  const browsingId = sourceId || active?.id || books[0]?.id;
+  const browsingBook = browsingId ? books.find((item) => item.id === browsingId) ?? null : null;
   const { showToast } = useToast();
 
-  const [statsMap, setStatsMap] = useState<Record<WordbookId, WordbookStats>>({});
-  const [opening, setOpening] = useState(false);
+  const [selectorOpen, setSelectorOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
+  const aliveRef = useRef(true);
 
   useEffect(() => {
-    if (books.length === 0) {
-      setStatsMap({});
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectorOpen) {
+      void refresh();
+    }
+  }, [selectorOpen, refresh]);
+
+  const handleSelectBrowsingBook = (selected: Wordbook) => {
+    if (selected.id === browsingId && !params.has('word') && !params.has('filter')) {
       return;
     }
-
-    let alive = true;
-    void Promise.all(
-      books.map(async (book) => {
-        try {
-          const stat = await getWordbookStats(book.id);
-          return [book.id, stat] as const;
-        } catch {
-          return null;
-        }
-      }),
-    ).then((entries) => {
-      if (!alive) return;
-      const next: Record<WordbookId, WordbookStats> = {};
-      for (const entry of entries) {
-        if (entry) {
-          next[entry[0]] = entry[1];
-        }
-      }
-      setStatsMap(next);
-    });
-
-    return () => {
-      alive = false;
-    };
-  }, [books]);
+    if (selected.id === active?.id) {
+      void navigate('/books');
+    } else {
+      void navigate(`/books?book=${encodeURIComponent(selected.id)}`);
+    }
+  };
 
   const handleCreate = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
@@ -82,36 +70,35 @@ export function WordbooksPage() {
     }
     if (creating || creatingRef.current) return;
 
+    const hadBooks = books.length > 0;
     creatingRef.current = true;
     setCreating(true);
     setCreateError(null);
     try {
       const created = await createWordbook(trimmed, generation);
       await refresh();
+      if (!aliveRef.current) return;
       setNewName('');
       setCreateOpen(false);
       showToast(`已创建「${created.name}」`);
+      if (hadBooks) {
+        void navigate(`/books?book=${encodeURIComponent(created.id)}`);
+      }
     } catch (err: unknown) {
-      setCreateError(describeError(err));
+      if (aliveRef.current) {
+        setCreateError(describeError(err));
+      }
     } finally {
       creatingRef.current = false;
-      setCreating(false);
+      if (aliveRef.current) {
+        setCreating(false);
+      }
     }
   });
 
   return (
     <div className={styles.page}>
-      <LargeTitle
-        title="单词本"
-        trailing={<>
-          <PageTools />
-          <IconButton
-            icon="plus"
-            aria-label="新建单词本"
-            onClick={() => setCreateOpen(true)}
-          />
-        </>}
-      />
+      <LargeTitle title="单词本" trailing={<PageTools />} />
 
       {Boolean(error) && (
         <InlineMessage tone="error">{describeError(error)}</InlineMessage>
@@ -129,40 +116,52 @@ export function WordbooksPage() {
       )}
 
       {books.length > 0 && (
-        <div className={styles.books} role="group" aria-label="浏览单词本">
-          {books.map((book) => {
-            const stat = statsMap[book.id];
-            const isCurrent = active?.id === book.id;
-            return (
-              <ListRow
-                key={book.id}
-                chevron
-                onClick={() => {
-                  // Remove actions belonging to the previous book before the route transition.
-                  setOpening(true);
-                  void navigate(bookPath(book.id));
-                }}
-                title={
-                  <span className={styles.bookTitleRow}>
-                    <span>{book.name}</span>
-                    {isCurrent && <Tag tone="primary">当前</Tag>}
-                  </span>
-                }
-                subtitle={
-                  stat
-                    ? `${formatCount(stat.total)} 个单词 · 已学习 ${formatCount(stat.learned)}`
-                    : '正在读取统计…'
-                }
-              />
-            );
-          })}
+        <div className={styles.selectorBar} role="region" aria-label="浏览单词本切换">
+          <button
+            type="button"
+            className={styles.selectorTrigger}
+            aria-label={browsingBook ? `切换浏览单词本：${browsingBook.name}` : '切换浏览单词本'}
+            aria-haspopup="dialog"
+            onClick={() => setSelectorOpen(true)}
+          >
+            <span className={styles.selectorTitle}>
+              <span className={styles.selectorName}>
+                {browsingBook?.name ?? '选择单词本'}
+              </span>
+              <Icon name="chevronDown" size={18} className={styles.selectorChevron} />
+            </span>
+            {books.length > 1 && (
+              <span className={styles.selectorCount}>共 {formatCount(books.length)} 本</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={styles.newBookBtn}
+            aria-label="新建单词本"
+            onClick={() => setCreateOpen(true)}
+          >
+            <Icon name="plus" size={16} />
+            <span>新建词本</span>
+          </button>
         </div>
       )}
 
       {params.has('word') && !sourceId && (
         <InlineMessage tone="warning">此链接缺少来源词本，请从词表重新选择单词。</InlineMessage>
       )}
-      {browsingId && !opening && <WordbookDetail key={browsingId} bookId={browsingId} embedded />}
+
+      {browsingId && <WordbookDetail key={browsingId} bookId={browsingId} embedded />}
+
+      <WordbookBrowserSheet
+        open={selectorOpen}
+        books={books}
+        activeId={active?.id ?? null}
+        browsingId={browsingId ?? null}
+        onSelectBook={handleSelectBrowsingBook}
+        onCreateNew={() => setCreateOpen(true)}
+        onClose={() => setSelectorOpen(false)}
+      />
 
       <Sheet
         open={createOpen}

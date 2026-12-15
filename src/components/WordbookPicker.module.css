@@ -1,7 +1,15 @@
+.subtitle {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
 .list {
   border-radius: 16px;
   border: 1px solid var(--separator);
-  overflow: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: min(42dvh, 320px);
   background: var(--surface-2);
 }
 
