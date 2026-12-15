@@ -555,7 +555,7 @@ export function WordbookDetail({
 
   const isIntentCurrent = useCallback(
     (intent: BatchIntentBase | null, options?: { allowInFlight?: boolean }): boolean => {
-      if (!intent) return false;
+      if (!intent || !aliveRef.current) return false;
       const liveBook = bookRef.current;
       const liveQuery = queryRef.current;
       const liveSelection = selectionStateRef.current;

@@ -133,8 +133,9 @@ export function WordbookPicker({
     try {
       const created = await createWordbook(trimmed, generation);
       await refresh();
-      if (!aliveRef.current) return;
-      setNewName('');
+      if (aliveRef.current) {
+        setNewName('');
+      }
       await onSelect(created);
       if (aliveRef.current) {
         onClose();
