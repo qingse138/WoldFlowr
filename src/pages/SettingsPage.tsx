@@ -269,6 +269,7 @@ export function SettingsPage() {
         <Button variant="plain" onClick={() => select('all')}>展开全部设置</Button>
       </div>
       {editing && <DailyPlanEditor initial="newWordTarget" onClose={() => setEditing(false)}
+        onPartialSaved={() => { refreshPlan(); }}
         onSaved={() => { setEditing(false); refreshPlan(); }} />}
       <div className={styles.details} ref={diagnostics}>
       {show('about') && <AppUpdateCard />}

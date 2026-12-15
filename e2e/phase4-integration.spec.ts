@@ -56,8 +56,8 @@ async function spell(page: Page, answer: string, rating: string) {
 
 async function setRecallGoal(page: Page, kind: '新词' | '复习', value: number) {
   await button(page, `修改今日${kind}计划`).click();
-  const dialog = page.getByRole('dialog', { name: `修改今日${kind}目标` });
-  await dialog.getByRole('spinbutton').fill(String(value));
+  const dialog = page.getByRole('dialog', { name: '每日计划' });
+  await dialog.getByLabel(kind === '新词' ? '今日新词目标' : '今日复习上限').fill(String(value));
   await dialog.getByRole('button', { name: '保存计划' }).click();
   await expect(dialog).toHaveCount(0);
 }
@@ -65,7 +65,7 @@ async function setRecallGoal(page: Page, kind: '新词' | '复习', value: numbe
 async function setSpellingGoal(page: Page, value: number) {
   await button(page, '编辑每日拼写目标').click();
   await page.getByRole('spinbutton', { name: '每日拼写目标' }).fill(String(value));
-  await button(page, '保存目标').click();
+  await button(page, '保存计划').click();
   await expect(page.getByRole('spinbutton', { name: '每日拼写目标' })).toHaveCount(0);
 }
 
@@ -229,7 +229,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await go(page, pages);
   await setRecallGoal(page, '新词', 1);
   await button(page, '调整计划').click();
-  await expect(page.getByRole('dialog').getByText('2 / 1')).toBeVisible();
+  await expect(page.getByRole('dialog').getByText('已完成 2 · 当前目标 1')).toBeVisible();
   await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
   const reduced = await readLearningData(page);
   expectTransition(spelled, reduced, ['dailyPlans']);

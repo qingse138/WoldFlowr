@@ -180,19 +180,19 @@ test('阶段 2C 完整学习闭环：导入、计划、背诵、Again 暂停继�
   await expect(page.getByRole('button', { name: '导入单词' })).toHaveCount(0);
 
   await page.getByRole('button', { name: '修改今日新词计划' }).click();
-  const newPlanDialog = page.getByRole('dialog', { name: '修改今日新词目标' });
+  const newPlanDialog = page.getByRole('dialog', { name: '每日计划' });
   await newPlanDialog.getByLabel('今日新词目标').fill('2');
   await newPlanDialog.getByRole('button', { name: '保存计划' }).click();
   await page.getByRole('button', { name: '调整计划' }).click();
-  await expect(page.getByText('0 / 2')).toBeVisible();
+  await expect(page.getByText('已完成 0 · 当前目标 2')).toBeVisible();
   await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
 
   await page.getByRole('button', { name: '修改今日复习计划' }).click();
-  const revPlanDialog = page.getByRole('dialog', { name: '修改今日复习目标' });
-  await revPlanDialog.getByLabel('今日复习目标').fill('0');
+  const revPlanDialog = page.getByRole('dialog', { name: '每日计划' });
+  await revPlanDialog.getByLabel('今日复习上限').fill('0');
   await revPlanDialog.getByRole('button', { name: '保存计划' }).click();
   await page.getByRole('button', { name: '调整计划' }).click();
-  await expect(page.getByText('0 / 0')).toBeVisible();
+  await expect(page.getByText('已完成 0 · 当前上限 0')).toBeVisible();
   await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
 
   await page.evaluate(() => window.scrollTo(0, 0));

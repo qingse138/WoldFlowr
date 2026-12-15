@@ -194,6 +194,7 @@ export function SpellingPage() {
           {plan && plan.spellingTarget > 0 && <ProgressBar value={plan.completed} max={plan.spellingTarget} label="每日拼写进度" />}
         </section>}
         {goalEdit && <DailyPlanEditor initial="spellingTarget" onClose={() => setGoalEdit(false)}
+          onPartialSaved={() => { void refresh(); }}
           onSaved={() => { setGoalEdit(false); setReadAfterSave(true); void refresh(); }} />}
 
         {data && data.sessions.length > 0 && <Card className={styles.stack}>

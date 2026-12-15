@@ -97,7 +97,7 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect(within(quick).queryByRole('link', { name: /备份/ })).toBeNull();
     expect(screen.getByRole('button', { name: /查单词/ })).toBeTruthy();
     expect(within(quick).getByRole('link', { name: '单词本' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: '今日巩固' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^今日巩固/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: '设置' })).toBeTruthy();
     expect(within(quick).getByRole('link', { name: '拼写' })).toBeTruthy();
     expect(screen.queryByText(/离线词典可用/)).toBeNull();
@@ -148,12 +148,13 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     await waitFor(() => expect(isDisabled(screen.getByRole('button', { name: '调整计划' }))).toBe(false));
     await user.click(await screen.findByRole('button', { name: '调整计划' }));
     // 初始计划 20 / 100，已完成 1 个新词
-    expect(await screen.findByText('1 / 20')).toBeTruthy();
-    expect(screen.getByText('0 / 100')).toBeTruthy();
+    let dialog = await screen.findByRole('dialog', { name: '每日计划' });
+    expect(await within(dialog).findByText('已完成 1 · 当前目标 20')).toBeTruthy();
+    expect(within(dialog).getByText('已完成 0 · 当前上限 100')).toBeTruthy();
 
     // 独立修改今日新词目标为 0（小于已完成 1），已完成记录必须保留
-    let dialog = await screen.findByRole('dialog', { name: '修改今日新词目标' });
     const newInput = within(dialog).getByLabelText('今日新词目标');
+    await waitFor(() => expect((newInput as HTMLInputElement).disabled).toBe(false));
     await user.clear(newInput);
     await user.type(newInput, '0');
     await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
@@ -161,12 +162,13 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
 
     await waitFor(() => expect(isDisabled(screen.getByRole('button', { name: '调整计划' }))).toBe(false));
     await user.click(await screen.findByRole('button', { name: '修改今日复习计划' }));
-    expect(await screen.findByText('1 / 0')).toBeTruthy();
-    expect(screen.getByText('0 / 100')).toBeTruthy();
+    dialog = await screen.findByRole('dialog', { name: '每日计划' });
+    expect(await within(dialog).findByText('已完成 1 · 当前目标 0')).toBeTruthy();
+    expect(within(dialog).getByText('已完成 0 · 当前上限 100')).toBeTruthy();
 
     // 打开今日复习编辑窗后跨过次日凌晨 4:00 日界线 -> 收到 study-date-changed 提示并刷新
-    dialog = await screen.findByRole('dialog', { name: '修改今日复习目标' });
-    const revInput = within(dialog).getByLabelText('今日复习目标');
+    const revInput = within(dialog).getByLabelText('今日复习上限');
+    await waitFor(() => expect((revInput as HTMLInputElement).disabled).toBe(false));
     await user.clear(revInput);
     await user.type(revInput, '35');
 
@@ -174,16 +176,17 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
 
     expect(await within(dialog).findByText(/已进入新的学习日/)).toBeTruthy();
-    expect(within(dialog).getByText(/2026-12-09/)).toBeTruthy();
+    expect(within(dialog).getByText(/当前学习日：2026-12-09/)).toBeTruthy();
 
     // 在新学习日重新保存成功
     await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
     await waitFor(() => {
-      expect(screen.queryByRole('dialog', { name: '修改今日复习目标' })).toBeNull();
+      expect(screen.queryByRole('dialog', { name: '每日计划' })).toBeNull();
     });
     await waitFor(() => expect(isDisabled(screen.getByRole('button', { name: '调整计划' }))).toBe(false));
     await user.click(await screen.findByRole('button', { name: '调整计划' }));
-    expect(await screen.findByText('0 / 35')).toBeTruthy();
+    dialog = await screen.findByRole('dialog', { name: '每日计划' });
+    expect(await within(dialog).findByText('已完成 0 · 当前上限 35')).toBeTruthy();
   });
 
   it('每日剩余额度为 0 时，若存在已到期巩固任务，仍依据 action 启用开始背词并显示实际可学数', async () => {
@@ -277,8 +280,9 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect(isDisabled(screen.getByRole('button', { name: '开始背词' }))).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: '修改今日新词计划' }));
-    const dialog = within(screen.getByRole('dialog', { name: '修改今日新词目标' }));
+    const dialog = within(screen.getByRole('dialog', { name: '每日计划' }));
     const input = dialog.getByLabelText('今日新词目标');
+    await waitFor(() => expect((input as HTMLInputElement).disabled).toBe(false));
     fireEvent.change(input, { target: { value: '7' } });
     act(() => setVisibility('hidden'));
     const readsBeforeHidden = homeReads.count;
@@ -291,8 +295,9 @@ describe('首页正式学习卡片、每日计划与零额度到期巩固', () =
     expect((input as HTMLInputElement).value).toBe('7');
     fireEvent.click(dialog.getByRole('button', { name: '保存计划' }));
     expect((await getDailyRecallPlan()).targets.newWordTarget).toBe(20);
-    expect(dialog.getByText(/请确认后再次保存/)).toBeTruthy();
+    expect(dialog.getByText(/已进入新的学习日（2026-12-08）/)).toBeTruthy();
     fireEvent.click(dialog.getByRole('button', { name: '保存计划' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '每日计划' })).toBeNull());
     await screen.findByText('已学习 1 / 总数 1');
     expect((await getDailyRecallPlan()).completed.new).toBe(0);
     expect((await getDailyRecallPlan()).targets.newWordTarget).toBe(7);

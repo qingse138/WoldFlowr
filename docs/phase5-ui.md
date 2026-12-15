@@ -188,3 +188,51 @@
 - **生产 PWA 关联回归**：`e2e/phase5-ui.spec.ts` **双端 20/20 通过**（Chromium 10/10、WebKit 10/10）；Chromium 跨模块涉词本回归 `e2e/phase4-integration.spec.ts`（非历史归档 2/2）、`e2e/custom-word-save.spec.ts`（14/14）、`e2e/spelling-ui.spec.ts`（涉切本/删本/续练 4/4）全部通过，均 0 失败、0 跳过。
 
 
+
+## 阶段五第三批：学习首页与每日计划交互完善验收
+
+2026-12-16，基于最新已核实 `main`（`2ae84dba6969e4b4565855836e7c7fdcd3b081a8`，PR #19 已合并，CI `49660305368` 成功）在独立分支 `ag/home-plan-refinement` 完成第三批任务。全程仅复用既有前端服务接口，未修改 FSRS-6、Dexie v3、备份格式 v4、13 张用户逻辑表、持久代次机制、公共业务接口、已验收统计与单词本模块或项目依赖。
+
+### 核心交互与数据安全实现
+
+- **每日计划三项目标同屏编辑器（`DailyPlanEditor.tsx`）**：
+  - 同一弹窗同时展示「今日新词目标」「今日复习上限」「每日拼写目标」，每项清晰呈现「已完成 X · 当前目标/上限 Y」、可编辑数字输入框及各自业务语义说明（调低目标不删除已完成记录、复习目标仅为上限非实际到期数、主动选词拼写不受每日目标限制、各词本共用）。
+  - 首页新词、首页复习、拼写页、设置页四个入口共用同一编辑器，并自动聚焦对应字段；使用 `Sheet` 的 `busy` 保护在保存中阻断 Escape、遮罩点击与关闭按钮。
+  - **严格写入边界与精确重试**：未修改字段不纳入草稿且不提交；无实际修改时零数据库写入；同时修改新词与复习目标合并为单个 `updateDailyRecallPlan` patch；仅修改拼写目标时不调用背诵写服务；同时修改背诵与拼写目标时按固定顺序（先背诵、后拼写）执行两个独立事务。第一步成功第二步失败时明确展示已保存与未保存项（绝不伪装回滚），清除已保存草稿、保留未成功草稿并重读持久化结果，重试仅提交未成功字段，不重复覆盖已保存字段或他页更新。
+  - **跨学习日与完整恢复保护**：后台刷新或保存期间跨学习日（含修改学习日边界）绝不自动将旧学习日草稿写入新学习日，先展示新学习日实际计划并要求用户二次确认或放弃草稿；完整恢复（含无广播代次递增）后锁定编辑器并拒绝旧代次写入，绝不借用新代次继续提交旧草稿。
+- **首页今日巩固实时状态（`HomePage.tsx`）**：
+  - 独立异步复用 `getConsolidationCandidates()` 与 `listResumableConsolidationSessions()`，与主背诵任务解耦，绝不阻塞主学习入口。
+  - 准确区分「今天还没有可巩固的单词」「可巩固 N 词」「有未完成的巩固轮次」「有往日未完成的巩固断点」，不将今日候选词数与历史未完成轮次相加，不自行计算候选资格，不自动创建会话或续练断点。
+  - 读取失败时保留可用入口并在右侧展示「状态读取失败」与独立「重试」按钮，不伪造 0 词、不永久加载；按请求序号、词本标识、学习日与持久代次隔离快速切本、A→B→A、迟到读取、跨学习日及有无广播恢复场景。
+- **学习首页体验完善（`HomePage.tsx` & `HomePage.module.css`）**：
+  - 保留既有信息架构与 `getHomeReviewForecast()` 只读快照，增加紧凑计划进度行明确区分今日目标/已完成/剩余计划量与大号真实可学习任务；宽屏（`>=960px`）存在未完成自选学习时自动采用主次双栏布局，无自选任务时维持聚焦单栏。
+
+### 既有接口限制与非阻塞技术债登记
+
+- **跨事务一致性限制（记录不扩接口）**：现有公共接口 `updateDailyRecallPlan` 与 `updateDailySpellingPlan` 分别在两个独立 IndexedDB 事务中提交，前端不宣称跨事务原子性，改以确定执行顺序、明确部分保存反馈、实时重读持久化状态与精确重试未成功字段保障数据一致性。
+- **既有技术债 `IMPORT-P3-1`（来自 PR #19 最终复验，仅登记，本轮未修改导入模块）**：`ImportPage` 在创建目标词本期间离页，迟到 `onSelect` 回调可能重新导航至导入页。
+
+### 生产构建截图（17 张）
+
+执行 `npm run build` 后运行 `node e2e/home-plan-screenshots.mjs`（真实 ECDICT 词典与生产构建预览，逐张校验零横向溢出与零页面异常），截图保存于 `docs/screenshots/home-plan-refinement/`：
+
+| 场景 | 320 × 568 | 390 × 844 | 820 × 1180 | 1180 × 820 | 1440 × 900 |
+| --- | --- | --- | --- | --- | --- |
+| 首页正常状态 | [320x568](screenshots/home-plan-refinement/320x568-home-normal.png) | [390x844](screenshots/home-plan-refinement/390x844-home-normal.png) | [820x1180](screenshots/home-plan-refinement/820x1180-home-normal.png) | [1180x820](screenshots/home-plan-refinement/1180x820-home-normal.png) | [1440x900](screenshots/home-plan-refinement/1440x900-home-normal.png) |
+| 首页无任务状态 | — | [390x844](screenshots/home-plan-refinement/390x844-home-no-task.png) | — | — | — |
+| 首页可巩固状态 | — | [390x844](screenshots/home-plan-refinement/390x844-home-consolidatable.png) | — | — | — |
+| 首页未完成巩固状态 | — | [390x844](screenshots/home-plan-refinement/390x844-home-consolidation-unfinished.png) | — | — | — |
+| 三项目标编辑器 | [320x568](screenshots/home-plan-refinement/320x568-plan-editor.png) | [390x844](screenshots/home-plan-refinement/390x844-plan-editor.png) | — | [1180x820](screenshots/home-plan-refinement/1180x820-plan-editor.png) | — |
+| 部分保存失败状态 | — | [390x844](screenshots/home-plan-refinement/390x844-plan-editor-partial-failure.png) | — | — | — |
+| 宽屏带未完成自选双栏 | — | — | — | [1180x820](screenshots/home-plan-refinement/1180x820-home-wide-resume.png) | [1440x900](screenshots/home-plan-refinement/1440x900-home-wide-resume.png) |
+| 深色模式（首页 / 宽屏 / 编辑器） | — | [首页](screenshots/home-plan-refinement/390x844-home-dark.png) / [编辑器](screenshots/home-plan-refinement/390x844-plan-editor-dark.png) | — | — | [宽屏](screenshots/home-plan-refinement/1440x900-home-dark-wide.png) |
+
+### 自动化验证结果
+
+- **Vitest 单元与集成测试**：`npm test` 全部通过（49 个测试文件 **383/383 通过**，保留原 371 项业务测试，新增 12 项确定性回归覆盖三项同屏编辑、单项/无修改保存、0 值与非法输入、调低目标保留已完成记录、跨标签页未修改字段隔离、部分保存成功与精确重试、第一步失败中止、改边界跨日重新确认、恢复后旧代次拒绝、防重复点击与 `Sheet` busy 保护、三入口聚焦、巩固四态区分、巩固失败不阻塞主入口与重试恢复、A→B→A 切本与迟到读取隔离）。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + Service Worker precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**。
+- **生产 PWA 双端回归（Chromium + WebKit）**：
+  - `e2e/home-plan-refinement.spec.ts` **双端 8/8 通过**（Chromium 4/4、WebKit 4/4，0 失败、0 跳过），真实 IndexedDB 逐值核对 13 张用户逻辑表与持久代次。
+  - `e2e/phase5-ui.spec.ts` **双端 20/20 通过**（Chromium 10/10、WebKit 10/10，0 失败、0 跳过）。
+- **生产 PWA Chromium 跨模块回归**：`e2e/consolidation-ui.spec.ts` **7/7**、`e2e/spelling-ui.spec.ts` **20/20**、`e2e/phase4-integration.spec.ts` **2/2**（1 项历史构建归档用例按无环境变量规则跳过），均 0 失败。

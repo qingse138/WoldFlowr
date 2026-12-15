@@ -94,7 +94,7 @@ test('UI-P1-1 背诵抽屉隔离背景评分，关闭后只写入一次', async 
   expect(JSON.parse(reviews[0].id).slice(0, 5)).toEqual(['recall-v1', session.id, 0, 'word:v1:abandon', 'new']);
   expect(rows(after, 'learningSessions')).toMatchObject([{ id: session.id, position: 1 }]);
   await button(page, '返回首页').click();
-  await button(page, '今日巩固').click();
+  await button(page, /^今日巩固/).click();
   await button(page, '开始练习').click();
   await button(page, '显示释义').click();
   await expect(button(page, '熟练')).toBeVisible();
@@ -198,7 +198,7 @@ test('UI-P2-1 正常广播和无广播完整恢复后三次轮询，旧计划仍
   await go(old, pages);
   await button(old, '调整计划').click();
   const dialog = old.getByRole('dialog');
-  await dialog.getByRole('spinbutton').fill('67');
+  await dialog.getByLabel('今日新词目标').fill('67');
   await restore(page, pages, file);
   const restored = await readLearningData(page);
   expect(restored.generation).toBe(1);
@@ -218,7 +218,7 @@ test('UI-P2-1 正常广播和无广播完整恢复后三次轮询，旧计划仍
   }
   const [fresh] = await Promise.all([context.waitForEvent('page'), reopen.click()]);
   await expect(fresh.getByText(/跨本复习 · 已到期 0 词/)).toBeVisible();
-  await expect(dialog.getByRole('spinbutton')).toHaveValue('67');
+  await expect(dialog.getByLabel('今日新词目标')).toHaveValue('67');
   await unchanged(page, restored);
 });
 
@@ -235,7 +235,7 @@ test('UI-P3-1 零额度的当日重置词仍可作为新词进入，正常重复
   await expect(page.getByText('到期巩固 1')).toBeVisible();
   await button(page, '调整计划').click();
   const dialog = page.getByRole('dialog');
-  await dialog.getByRole('spinbutton').fill('0');
+  await dialog.getByLabel('今日新词目标').fill('0');
   await button(dialog, '保存计划').click();
   await expect(dialog).toHaveCount(0);
   await go(page, pages, '/books');
