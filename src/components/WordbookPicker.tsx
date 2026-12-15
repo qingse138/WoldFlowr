@@ -39,6 +39,7 @@ export function WordbookPicker({
   const [creating, setCreating] = useState(false);
   const [selectingId, setSelectingId] = useState<WordbookId | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const firstOption = useRef<HTMLButtonElement>(null);
   const busyRef = useRef(false);
 
   useEffect(() => {
@@ -95,15 +96,16 @@ export function WordbookPicker({
   });
 
   return (
-    <Sheet open={open} title={title} onClose={onClose}>
+    <Sheet initialFocus={firstOption} open={open} title={title} onClose={onClose}>
       {visibleBooks.length > 0 ? (
         <div className={styles.list} role="listbox" aria-label={title}>
-          {visibleBooks.map((book) => {
+          {visibleBooks.map((book, index) => {
             const isActive = active?.id === book.id;
             const isSelected = selectedId === book.id;
             return (
               <button
                 key={book.id}
+                ref={index === 0 ? firstOption : undefined}
                 type="button"
                 role="option"
                 aria-selected={isSelected}

@@ -1,6 +1,6 @@
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -166,6 +166,15 @@ function renderMeaningLine(line: string, index: number, className: string) {
       {line}
     </p>
   );
+}
+
+// WebKit does not focus buttons on pointer activation. Give the dialog a
+// reliable return target for both pointer and keyboard entry.
+function openDialog(open: () => void) {
+  return (event: MouseEvent<HTMLButtonElement>) => {
+    event.currentTarget.focus({ preventScroll: true });
+    open();
+  };
 }
 
 export function WordDetailPage() {
@@ -738,7 +747,7 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
               <Button
                 variant="dangerTint"
                 compact
-                onClick={() => setDeleteCustomOpen(true)}
+                onClick={openDialog(() => setDeleteCustomOpen(true))}
               >
                 删除自定义词条
               </Button>
@@ -873,7 +882,7 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
                   variant="dangerTint"
                   compact
                   disabled={savingNote || deletingNote}
-                  onClick={() => setNoteToDelete(note)}
+                  onClick={openDialog(() => setNoteToDelete(note))}
                 >
                   删除笔记
                 </Button>
@@ -889,7 +898,7 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
                   variant="dangerTint"
                   compact
                   disabled={savingNote || deletingNote}
-                  onClick={() => setNoteToDelete(note)}
+                  onClick={openDialog(() => setNoteToDelete(note))}
                 >
                   清理空白笔记
                 </Button>
@@ -1085,7 +1094,7 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
 
         <div className={styles.bottomActions}>
           {onClose ? (
-            <Button variant="secondary" fullWidth onClick={() => setPickerOpen(true)}>加入其他单词本…</Button>
+            <Button variant="secondary" fullWidth onClick={openDialog(() => setPickerOpen(true))}>加入其他单词本…</Button>
           ) : active ? (
             <>
               <Button fullWidth busy={addingActive} onClick={() => void handleAddActive()}>
@@ -1094,13 +1103,13 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
               <Button
                 variant="secondary"
                 fullWidth
-                onClick={() => setPickerOpen(true)}
+                onClick={openDialog(() => setPickerOpen(true))}
               >
                 加入其他单词本…
               </Button>
             </>
           ) : (
-            <Button fullWidth onClick={() => setPickerOpen(true)}>
+            <Button fullWidth onClick={openDialog(() => setPickerOpen(true))}>
               加入单词本…
             </Button>
           )}

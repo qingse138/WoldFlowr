@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readFile, writeFile } from 'node:fs/promises';
 import { buildRealDictFixture } from './dict-fixture';
 import { test, type PagesFixture } from './pwa-server';
-import { createBook, readLearningData, software } from './pwa-ui';
+import { createBook, lockStore, readLearningData, releaseStore, software } from './pwa-ui';
 import type { BackupTables } from '../src/types/backup';
 
 test.use({ actionTimeout: 15_000 });
@@ -599,4 +599,187 @@ test('UI-P2-2 只读预测交付期间评分、时钟、日界、移出、切本
   await go(page, pages);
   await expect(page.getByText(expectedForecast(restored, time))).toBeVisible({ timeout: 60_000 });
   await unchanged(page, restored);
+});
+
+async function focusInside(dialog: Locator) {
+  expect(await dialog.evaluate(el => el.contains(document.activeElement))).toBe(true);
+}
+
+async function cycle(page: Page, dialog: Locator) {
+  await focusInside(dialog);
+  for (const key of ['Tab', 'Shift+Tab']) {
+    const start = await page.evaluateHandle(() => document.activeElement);
+    let wrapped = false;
+    for (let i = 0; i < 12 && !wrapped; i++) {
+      await page.keyboard.press(key);
+      await focusInside(dialog);
+      wrapped = await start.evaluate(el => el === document.activeElement);
+    }
+    expect(wrapped).toBe(true);
+    await start.dispose();
+  }
+}
+
+test('UI-P1-1 嵌套选择器隔离笔记草稿，关闭后只按明确操作保存和加入', async ({ page, pages }) => {
+  await page.addInitScript(() => {
+    const put = IDBObjectStore.prototype.put;
+    let committed = 0;
+    Object.defineProperty(window, 'notePuts', { get: () => committed });
+    IDBObjectStore.prototype.put = function (...args) {
+      if (this.name === 'user3_wordNotes') this.transaction.addEventListener('complete', () => committed++);
+      return put.apply(this, args);
+    };
+  });
+  const puts = () => page.evaluate(() => Reflect.get(window, 'notePuts'));
+  await setup(page, pages);
+  await page.setViewportSize(wide);
+  await go(page, pages, '/books');
+  await button(page, '新建单词本').click();
+  await page.getByLabel('单词本名称').fill('目标本');
+  await button(page, '创建单词本').click();
+  await expect(button(page, /^目标本/)).toBeVisible();
+  await button(page, /^abandon/).click();
+  const panel = page.locator('aside[aria-label="词条详情"]');
+  const trigger = button(panel, '加入其他单词本…');
+  const picker = page.getByRole('dialog', { name: '选择目标单词本' });
+  const search = page.getByLabel('搜索单词本成员');
+  const note = page.getByLabel('笔记', { exact: true });
+  const text = '仍在另一个模态之后的草稿';
+  await button(panel, '添加笔记').click();
+  await note.fill(text);
+  const save = button(panel, '保存笔记');
+  const hiddenSave = await save.elementHandle();
+  const before = await readLearningData(page);
+  expect(Object.keys(before.stores)).toHaveLength(13);
+  await trigger.press('Enter');
+  await expect(picker).toBeVisible();
+  await focusInside(picker);
+  for (const key of ['Shift+Tab', 'Shift+Tab', 'Space']) {
+    await page.keyboard.press(key);
+    await focusInside(picker);
+  }
+  const afterKeys = await readLearningData(page);
+  expect(afterKeys).toEqual(before);
+  expect(await puts()).toBe(0);
+  await cycle(page, picker);
+  const blocked = async () => {
+    expect(await hiddenSave.evaluate(el => {
+      (el as HTMLElement).focus();
+      return el !== document.activeElement && !!el.closest('[inert]');
+    })).toBe(true);
+    await focusInside(picker);
+  };
+  await blocked();
+  await panel.focus();
+  await focusInside(picker);
+  await page.setViewportSize(phone);
+  await expect(panel).toHaveAttribute('aria-modal', 'true');
+  await blocked();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  await expect(note).toHaveValue(text);
+  expect(await search.evaluate(el => !!el.closest('[inert]'))).toBe(true);
+  await trigger.click();
+  await cycle(page, picker);
+  await page.setViewportSize(wide);
+  await expect(panel).toHaveAttribute('role', 'complementary');
+  await blocked();
+  await button(picker, '关闭').click();
+  await expect(trigger).toBeFocused();
+  await expect(page.locator('[inert]')).toHaveCount(0);
+  await search.focus();
+  await expect(search).toBeFocused();
+  await expect(note).toHaveValue(text);
+  await trigger.press('Enter');
+  await expect(picker).toBeVisible();
+  if (test.info().project.use.hasTouch) await page.touchscreen.tap(10, 10);
+  else await page.mouse.click(10, 10);
+  await expect(trigger).toBeFocused();
+  const afterAttempts = await readLearningData(page);
+  expect(afterAttempts).toEqual(before);
+  expect(await puts()).toBe(0);
+  await save.click();
+  await expect(button(panel, '删除笔记')).toBeVisible();
+  const saved = await readLearningData(page);
+  expect(await puts()).toBe(1);
+  expect(changed(before, saved)).toEqual(['wordNotes']);
+  expect(saved.generation).toBe(before.generation);
+  expect(rows(saved, 'wordNotes')).toEqual([{ wordId: 'word:v1:abandon', text, examples: [], updatedAt: at }]);
+  await trigger.press('Enter');
+  await picker.getByRole('option', { name: /^目标本/ }).click();
+  await expect(picker).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  const joined = await readLearningData(page);
+  expect(changed(saved, joined)).toEqual(['wordbookMembers']);
+  const members = rows(saved, 'wordbookMembers');
+  const target = rows(saved, 'wordbooks').find(row => row.name === '目标本')!;
+  expect(rows(joined, 'wordbookMembers')).toHaveLength(members.length + 1);
+  expect(rows(joined, 'wordbookMembers')).toEqual(expect.arrayContaining([...members,
+    expect.objectContaining({ wordId: 'word:v1:abandon', wordbookId: target.id })]));
+  expect(joined.generation).toBe(before.generation);
+  await writeFile(test.info().outputPath('nested.json'), JSON.stringify({ before, afterKeys, afterAttempts,
+    saved, joined, notePuts: await puts() }));
+});
+
+test('UI-P1-1 嵌套删除确认只关闭顶层，忙碌时不接受 Escape 或遮罩关闭', async ({ page, pages }) => {
+  await setup(page, pages);
+  await go(page, pages, '/custom/new?word=zzmodal');
+  await page.getByLabel('单词', { exact: true }).fill('zzmodal');
+  await page.getByLabel('中文释义（选填）').fill('模态验证');
+  await page.getByRole('checkbox', { name: /同时加入当前单词本/ }).check();
+  await button(page, '创建词条').click();
+  await expect(page.getByRole('heading', { name: 'zzmodal', exact: true })).toBeVisible();
+  await go(page, pages, '/books');
+  const row = button(page, /^zzmodal/);
+  await row.click();
+  const panel = page.locator('aside[aria-label="词条详情"]');
+  await button(panel, '添加笔记').click();
+  await page.getByLabel('笔记', { exact: true }).fill('保留');
+  await button(panel, '保存笔记').click();
+  const remove = button(panel, '删除笔记');
+  await expect(remove).toBeVisible();
+  const before = await readLearningData(page);
+  for (const name of ['删除笔记', '删除自定义词条']) {
+    const trigger = button(panel, name);
+    const dialog = page.getByRole('dialog', { name, exact: true });
+    await trigger.press('Enter');
+    await expect(button(dialog, '取消')).toBeFocused();
+    await cycle(page, dialog);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(panel).toHaveAttribute('aria-modal', 'true');
+    await page.setViewportSize(wide);
+    await trigger.click();
+    await expect(button(dialog, '取消')).toBeFocused();
+    await cycle(page, dialog);
+    await page.setViewportSize(phone);
+    await expect(panel).toHaveAttribute('aria-modal', 'true');
+    await button(dialog, '取消').click();
+    await expect(trigger).toBeFocused();
+    await unchanged(page, before);
+  }
+  await remove.press('Enter');
+  const dialog = page.getByRole('dialog', { name: '删除笔记' });
+  await lockStore(page, 'wordNotes');
+  try {
+    await button(dialog, '删除').click();
+    await expect(button(dialog, '取消')).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await page.mouse.click(10, 10);
+    await page.keyboard.press('Tab');
+    await expect(dialog).toBeVisible();
+    await focusInside(dialog);
+  } finally {
+    await releaseStore(page);
+  }
+  await expect(button(panel, '添加笔记')).toBeVisible();
+  await expect(panel).toBeFocused();
+  const deleted = await readLearningData(page);
+  expect(changed(before, deleted)).toEqual(['wordNotes']);
+  expect(rows(deleted, 'wordNotes')).toHaveLength(0);
+  expect(deleted.generation).toBe(before.generation);
+  await page.keyboard.press('Escape');
+  await expect(row).toBeFocused();
+  await expect(page.locator('[inert]')).toHaveCount(0);
 });
