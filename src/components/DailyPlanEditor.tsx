@@ -70,6 +70,13 @@ type DayChangeNotice = {
   message: string;
 };
 
+type SavedBadge = {
+  studyDate: StudyDate;
+  value: number;
+};
+
+type SavedBadgeMap = Partial<Record<PlanField, SavedBadge>>;
+
 type RefreshResult =
   | { status: 'ok'; snapshot: PlanSnapshot }
   | { status: 'generation-changed' }
@@ -117,13 +124,15 @@ export function DailyPlanEditor({
   const [readError, setReadError] = useState('');
   const [generationBlocked, setGenerationBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [recentlySaved, setRecentlySaved] = useState<PlanField[]>([]);
+  const [recentlySaved, setRecentlySaved] = useState<SavedBadgeMap>({});
+  const [pendingPostCommitVerify, setPendingPostCommitVerify] = useState(false);
 
   const savingRef = useRef(false);
   const sequenceRef = useRef(0);
   const aliveRef = useRef(true);
   const hasPartialSavedRef = useRef(false);
   const generationBlockedRef = useRef(false);
+  const pendingPostCommitVerifyRef = useRef(false);
   const focusedInitialRef = useRef(false);
 
   const newWordInputRef = useRef<HTMLInputElement>(null);
@@ -146,10 +155,12 @@ export function DailyPlanEditor({
   // Highest-priority terminal state once generation drift is detected.
   const enterGenerationBlocked = useCallback((hadPriorCommit: boolean) => {
     generationBlockedRef.current = true;
+    pendingPostCommitVerifyRef.current = false;
     if (!aliveRef.current) return;
     setGenerationBlocked(true);
+    setPendingPostCommitVerify(false);
     setSnapshot(null);
-    setRecentlySaved([]);
+    setRecentlySaved({});
     setReadError('');
     setDayChangeNotice(null);
     setFeedback({
@@ -211,6 +222,32 @@ export function DailyPlanEditor({
         setDayChangeNotice((previous) =>
           previous && previous.targetDay !== nextSnapshot.studyDate ? null : previous,
         );
+        // Prune saved badges that no longer match the current study date or persisted target value (NEW-P2-1).
+        setRecentlySaved((previous) => {
+          let changed = false;
+          const next: SavedBadgeMap = {};
+          for (const key of FIELD_ORDER) {
+            const badge = previous[key];
+            if (!badge) continue;
+            if (badge.studyDate === nextSnapshot.studyDate && badge.value === nextSnapshot.targets[key]) {
+              next[key] = badge;
+            } else {
+              changed = true;
+            }
+          }
+          return changed ? next : previous;
+        });
+        // If we were waiting to verify an already-committed save after a transient generation-read error (NEW-P3-1),
+        // confirm the latest read-only snapshot without re-submitting any writes.
+        if (pendingPostCommitVerifyRef.current) {
+          pendingPostCommitVerifyRef.current = false;
+          setPendingPostCommitVerify(false);
+          onPartialSaved?.();
+          setFeedback({
+            kind: 'info',
+            message: '已重新核对最新计划，刚才提交的修改已生效（未重复提交）。',
+          });
+        }
         return { status: 'ok', snapshot: nextSnapshot };
       } catch (error) {
         if (!aliveRef.current || id !== sequenceRef.current) return { status: 'stale' };
@@ -223,7 +260,7 @@ export function DailyPlanEditor({
         return { status: 'error', message };
       }
     },
-    [generation, enterGenerationBlocked],
+    [generation, enterGenerationBlocked, onPartialSaved],
   );
 
   useStudyRefresh(refresh);
@@ -305,7 +342,12 @@ export function DailyPlanEditor({
       delete copy[key];
       return copy;
     });
-    setRecentlySaved((previous) => previous.filter((item) => item !== key));
+    setRecentlySaved((previous) => {
+      if (!previous[key]) return previous;
+      const copy = { ...previous };
+      delete copy[key];
+      return copy;
+    });
     if (feedback?.kind === 'info') {
       setFeedback(null);
     }
@@ -413,6 +455,7 @@ export function DailyPlanEditor({
 
     const expectedStudyDate = snapshot.studyDate;
     const savedInThisAttempt: PlanField[] = [];
+    const committedValues: Partial<Record<PlanField, number>> = {};
     const failedFields: PlanField[] = [];
     let committedRecallResult: DailyRecallPlan | null = null;
     let failureError: unknown = null;
@@ -427,6 +470,12 @@ export function DailyPlanEditor({
             expectedGeneration,
           );
           savedInThisAttempt.push(...recallFieldsToSave);
+          for (const key of recallFieldsToSave) {
+            committedValues[key] =
+              key === 'newWordTarget'
+                ? committedRecallResult.targets.newWordTarget
+                : committedRecallResult.targets.reviewTarget;
+          }
           hasPartialSavedRef.current = true;
         } catch (error) {
           failureError = error;
@@ -441,6 +490,7 @@ export function DailyPlanEditor({
         try {
           await updateDailySpellingPlan(spellingToSave, expectedStudyDate, expectedGeneration);
           savedInThisAttempt.push('spellingTarget');
+          committedValues.spellingTarget = spellingToSave;
           hasPartialSavedRef.current = true;
         } catch (error) {
           failureError = error;
@@ -451,7 +501,7 @@ export function DailyPlanEditor({
       if (!aliveRef.current) return;
 
       if (failureError === null) {
-        // Post-commit generation check in case a silent restore happened before UI feedback.
+        // Post-commit generation check in case a silent restore happened before UI feedback (NEW-P3-1).
         try {
           const liveGen = await getDataGeneration();
           if (!aliveRef.current) return;
@@ -459,11 +509,27 @@ export function DailyPlanEditor({
             enterGenerationBlocked(true);
             return;
           }
-        } catch {
-          // If read-only generation check fails transiently, still proceed with normal post-save reload.
+        } catch (verifyError) {
+          if (!aliveRef.current) return;
+          if (generationBlockedRef.current) {
+            enterGenerationBlocked(true);
+            return;
+          }
+          // Do NOT call onSaved() with unverified status; clear committed drafts to prevent re-submitting writes.
+          pendingPostCommitVerifyRef.current = true;
+          setPendingPostCommitVerify(true);
+          setDrafts({});
+          setRecentlySaved({});
+          setReadError(describeError(verifyError));
+          setFeedback({
+            kind: 'error',
+            message:
+              '计划修改已提交，但核对最新数据代次失败，尚无法确认当前状态。请点击「重新读取」核对最新计划（仅只读核对，不会重复提交）。',
+          });
+          return;
         }
         setDrafts({});
-        setRecentlySaved([]);
+        setRecentlySaved({});
         onSaved();
         return;
       }
@@ -516,7 +582,7 @@ export function DailyPlanEditor({
         }
         setDrafts(confirmedDrafts);
         // Never carry old-day saved badges onto a new study date snapshot.
-        setRecentlySaved([]);
+        setRecentlySaved({});
         setDayChangeNotice(
           nextDay
             ? {
@@ -541,16 +607,44 @@ export function DailyPlanEditor({
 
       if (savedInThisAttempt.length > 0) {
         if (refreshed.status === 'ok') {
-          if (refreshed.snapshot.studyDate === expectedStudyDate) {
-            setRecentlySaved((previous) => Array.from(new Set([...previous, ...savedInThisAttempt])));
-          } else {
-            setRecentlySaved([]);
+          const nextSnap = refreshed.snapshot;
+          const matchingSaved: SavedBadgeMap = {};
+          const externallyUpdatedFields: PlanField[] = [];
+          if (nextSnap.studyDate === expectedStudyDate) {
+            for (const key of savedInThisAttempt) {
+              const committedVal = committedValues[key];
+              if (committedVal !== undefined && nextSnap.targets[key] === committedVal) {
+                matchingSaved[key] = { studyDate: expectedStudyDate, value: committedVal };
+              } else {
+                externallyUpdatedFields.push(key);
+              }
+            }
           }
+          setRecentlySaved((previous) => {
+            const merged: SavedBadgeMap = {};
+            for (const key of FIELD_ORDER) {
+              const candidate = matchingSaved[key] ?? previous[key];
+              if (
+                candidate &&
+                candidate.studyDate === nextSnap.studyDate &&
+                candidate.value === nextSnap.targets[key]
+              ) {
+                merged[key] = candidate;
+              }
+            }
+            return merged;
+          });
+          const extraNote =
+            nextSnap.studyDate !== expectedStudyDate
+              ? `当前已进入新学习日（${nextSnap.studyDate}），上方展示为新学习日实际目标。`
+              : externallyUpdatedFields.length > 0
+                ? `${formatFieldNames(externallyUpdatedFields)}随后已有外部更新，上方展示为最新实际目标。`
+                : '';
           setFeedback({
             kind: 'partial',
             savedFields: savedInThisAttempt,
             failedFields,
-            message: `已保存：${formatFieldNames(savedInThisAttempt)}（已生效，不会回滚）。未保存：${formatFieldNames(failedFields)}（${reason}）。可重试仅保存未成功项目。`,
+            message: `已保存：${formatFieldNames(savedInThisAttempt)}（已生效，不会回滚）。${extraNote}未保存：${formatFieldNames(failedFields)}（${reason}）。可重试仅保存未成功项目。`,
           });
         } else {
           // P2-1: Recall committed, spelling failed, and post-write refresh also failed.
@@ -584,7 +678,7 @@ export function DailyPlanEditor({
                 : previous,
             );
           }
-          setRecentlySaved([]);
+          setRecentlySaved({});
           setFeedback({
             kind: 'partial',
             savedFields: savedInThisAttempt,
@@ -607,7 +701,7 @@ export function DailyPlanEditor({
 
   const studyDateLabel = generationBlocked ? null : (snapshot?.studyDate ?? recall?.studyDate ?? null);
   const hasDrafts = Object.keys(drafts).length > 0;
-  const submitDisabled = !snapshot || Boolean(readError) || generationBlocked || busy;
+  const submitDisabled = !snapshot || Boolean(readError) || generationBlocked || pendingPostCommitVerify || busy;
 
   return (
     <Sheet
@@ -677,7 +771,14 @@ export function DailyPlanEditor({
             const meta = FIELD_META[key];
             const completed = getFieldCompleted(key);
             const persistedTarget = getFieldPersistedTarget(key);
-            const isSaved = !generationBlocked && !snapshot?.unverified && recentlySaved.includes(key);
+            const badge = recentlySaved[key];
+            const isSaved =
+              !generationBlocked &&
+              !snapshot?.unverified &&
+              snapshot !== null &&
+              badge !== undefined &&
+              badge.studyDate === snapshot.studyDate &&
+              badge.value === snapshot.targets[key];
             const isPendingDraft =
               !generationBlocked &&
               drafts[key] !== undefined &&
@@ -714,7 +815,7 @@ export function DailyPlanEditor({
                   value={getFieldValue(key)}
                   hint={meta.hint}
                   error={fieldErrors[key]}
-                  disabled={busy || !snapshot || generationBlocked}
+                  disabled={busy || !snapshot || generationBlocked || pendingPostCommitVerify}
                   onChange={(event) => handleFieldChange(key, event.target.value)}
                 />
               </div>

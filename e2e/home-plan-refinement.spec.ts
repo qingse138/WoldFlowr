@@ -171,6 +171,7 @@ test('今日巩固真实状态摘要（无候选、可巩固、今日未完成�
   await button(page, /^熟练/).click();
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
   await button(page, '返回首页').click();
+  await expect(button(page, '继续背词')).toBeVisible();
   await expect(button(page, /^今日巩固/)).toContainText('可巩固 1 词');
 
   // 3. 开始一轮巩固后中途退出 -> 同时区分今日候选与未完成巩固轮次
@@ -292,6 +293,7 @@ test('PR #20 审查回归：草稿恢复原值不覆盖他页更新 + 同词本�
   await button(page, /^熟练/).click();
   await expect(page.getByRole('heading', { name: 'ability', exact: true })).toBeVisible();
   await button(page, '返回首页').click();
+  await expect(button(page, '继续背词')).toBeVisible();
   await expect(button(page, /^今日巩固/)).toContainText('可巩固 1 词');
 
   await page.evaluate(async () => {

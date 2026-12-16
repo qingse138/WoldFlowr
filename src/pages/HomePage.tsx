@@ -1,6 +1,8 @@
 import { PageTools } from '../components/PageTools';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
+import { now } from '../lib/clock';
+import { studyDateAt } from '../lib/study-day';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
@@ -242,6 +244,8 @@ export function HomePage() {
               const boundaryChanged =
                 query.dayBoundary !== undefined &&
                 liveSettings.dayBoundaryMinutes !== query.dayBoundary;
+              const expectedStudyDate = studyDateAt(now(), liveSettings.dayBoundaryMinutes);
+              const studyDateStale = candidates.studyDate !== expectedStudyDate;
 
               let futureSessionDetected = false;
               let todayResumableCount = 0;
@@ -260,7 +264,13 @@ export function HomePage() {
                 }
               }
 
-              if (bookMismatch || foreignSessionDetected || boundaryChanged || futureSessionDetected) {
+              if (
+                bookMismatch ||
+                foreignSessionDetected ||
+                boundaryChanged ||
+                futureSessionDetected ||
+                studyDateStale
+              ) {
                 setConsolidation({ kind: 'loading', query });
                 if (bookMismatch) {
                   await refresh();
@@ -278,7 +288,7 @@ export function HomePage() {
                   query,
                   message: missingBook
                     ? '当前单词本已不存在，请刷新核对'
-                    : futureSessionDetected || boundaryChanged
+                    : futureSessionDetected || boundaryChanged || studyDateStale
                       ? '学习日上下文已变化，请重试'
                       : '当前词本状态已变化，请重试',
                 });

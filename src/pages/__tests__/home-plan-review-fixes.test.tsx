@@ -6,6 +6,7 @@ import { db } from '../../db/instance';
 import * as consolidationSessions from '../../services/consolidation-sessions';
 import * as dailyRecallPlanService from '../../services/daily-recall-plan';
 import { getDailyRecallPlan, updateDailyRecallPlan } from '../../services/daily-recall-plan';
+import * as dataGenerationService from '../../services/data-generation';
 import { getDataGeneration } from '../../services/data-generation';
 import * as homeLearning from '../../services/home-learning';
 import { rateRecall, startRecallSession } from '../../services/recall-sessions';
@@ -518,5 +519,240 @@ describe('PR #20 独立审查定向修复回归测试（CE-1 至 CE-8）', () =>
     await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '每日计划' })).toBeNull());
     expect((await getDailyRecallPlan()).targets.newWordTarget).toBe(11);
+  });
+
+  it('NB-4a (NEW-P2-1A)：部分保存成功后跨学习日，旧日已保存徽标必须清除且不显示在新日目标上，未保存草稿完整保留', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 8, 23, 50, 0));
+
+    const user = userEvent.setup();
+    await seedDictionary([{ word: 'apple', translation: 'n. 苹果' }]);
+    const book = await createWordbook('NB4A本');
+    await addWordbookWords(book.id, ['word:v1:apple']);
+
+    vi.spyOn(spellingSessions, 'updateDailySpellingPlan').mockRejectedValueOnce(new Error('拼写临时失败'));
+
+    renderApp('/');
+    const { dialog, newInput, spellingInput } = await openHomePlanDialog(user);
+    await user.clear(newInput);
+    await user.type(newInput, '14');
+    await user.clear(spellingInput);
+    await user.type(spellingInput, '22');
+
+    await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
+    expect(await within(dialog).findByText('已保存')).toBeTruthy();
+    expect(within(dialog).getByText('已完成 0 · 当前目标 14')).toBeTruthy();
+    expect(spellingInput.value).toBe('22');
+
+    // 跨入新学习日 2026-12-09 并后台刷新
+    vi.setSystemTime(new Date(2026, 11, 9, 5, 0, 0));
+    act(() => setVisibility('visible'));
+
+    expect(await within(dialog).findByText(/当前学习日：2026-12-09/)).toBeTruthy();
+    expect(within(dialog).getByText('已完成 0 · 当前目标 20')).toBeTruthy();
+    // 旧日已保存徽标必须清除，绝不挂在新日目标上
+    expect(within(dialog).queryByText('已保存')).toBeNull();
+    // 未保存的拼写草稿完整保留，且进入跨日确认态
+    expect(spellingInput.value).toBe('22');
+    expect(within(dialog).getByText(/编辑时的学习日为 2026-12-08/)).toBeTruthy();
+  });
+
+  it('NB-4b (NEW-P2-1B)：部分保存成功后他页更新已保存目标，当前页刷新清除旧已保存徽标，重试仍仅提交拼写不覆盖他页更新', async () => {
+    const user = userEvent.setup();
+    await seedDictionary([{ word: 'apple', translation: 'n. 苹果' }]);
+    const book = await createWordbook('NB4B本');
+    await addWordbookWords(book.id, ['word:v1:apple']);
+
+    const realRecall = dailyRecallPlanService.updateDailyRecallPlan;
+    const realSpelling = spellingSessions.updateDailySpellingPlan;
+    const recallSpy = vi.spyOn(dailyRecallPlanService, 'updateDailyRecallPlan').mockImplementation(realRecall);
+    let failSpellingOnce = true;
+    const spellingSpy = vi.spyOn(spellingSessions, 'updateDailySpellingPlan').mockImplementation(
+      async (target, day, gen) => {
+        if (failSpellingOnce) {
+          failSpellingOnce = false;
+          throw new Error('拼写写入失败');
+        }
+        return realSpelling(target, day, gen);
+      },
+    );
+
+    renderApp('/');
+    const { dialog, newInput, spellingInput } = await openHomePlanDialog(user);
+    await user.clear(newInput);
+    await user.type(newInput, '14');
+    await user.clear(spellingInput);
+    await user.type(spellingInput, '25');
+
+    await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
+    expect(await within(dialog).findByText('已保存')).toBeTruthy();
+
+    // 另一标签页将已保存的新词目标改为 66，当前页刷新
+    const liveGen = await getDataGeneration();
+    await realRecall({ newWordTarget: 66 }, undefined, liveGen);
+    recallSpy.mockClear();
+
+    act(() => setVisibility('visible'));
+    expect(await within(dialog).findByText('已完成 0 · 当前目标 66')).toBeTruthy();
+    // 他页修改后的最新数值绝不继续标为「已保存」
+    expect(within(dialog).queryByText('已保存')).toBeNull();
+    expect(spellingInput.value).toBe('25');
+
+    // 重试仅提交拼写，绝不覆盖 66
+    await user.click(within(dialog).getByRole('button', { name: '重试未保存项' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '每日计划' })).toBeNull());
+    expect(recallSpy).not.toHaveBeenCalled();
+    expect(spellingSpy).toHaveBeenCalledTimes(2);
+    expect((await getDailyRecallPlan()).targets.newWordTarget).toBe(66);
+    expect((await spellingSessions.getDailySpellingPlan()).spellingTarget).toBe(25);
+  });
+
+  it('NB-5 (NEW-P2-2)：自然跨日、空断点、日界未变且主数据失败时，识别旧日巩固候选并有限重试或报错，绝不展示旧日可巩固数', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 8, 23, 55, 0));
+
+    const user = userEvent.setup();
+    await seedDictionary([{ word: 'apple', translation: 'n. 苹果' }]);
+    const book = await createWordbook('NB5本');
+    await addWordbookWords(book.id, ['word:v1:apple']);
+
+    // 在 12-08 完成 1 词背诵形成旧日候选
+    const recall = await startRecallSession(book.id);
+    if (recall?.state !== 'ready') throw new Error('expected ready');
+    await rateRecall({
+      sessionId: recall.session.id,
+      operationId: recall.current.operationId,
+      rating: 'Easy',
+      activeDurationMs: 1000,
+    });
+    const staleCandidates = await consolidationSessions.getConsolidationCandidates();
+    expect(staleCandidates.studyDate).toBe('2026-12-08');
+    expect(staleCandidates.items).toHaveLength(1);
+
+    // 推进到次日 2026-12-09，主数据读取失败，断点列表为空，候选服务持续返回旧日快照
+    vi.setSystemTime(new Date(2026, 11, 9, 5, 0, 0));
+    vi.spyOn(homeLearning, 'getHomeLearningData').mockRejectedValue(new Error('主数据失败'));
+    const realGetCandidates = consolidationSessions.getConsolidationCandidates;
+    let returnStaleDay = true;
+    const candSpy = vi
+      .spyOn(consolidationSessions, 'getConsolidationCandidates')
+      .mockImplementation(async (opts) => {
+        if (returnStaleDay) return staleCandidates;
+        return realGetCandidates(opts);
+      });
+
+    renderApp('/');
+    // 经有限重试后进入可重试错误态，绝不展示旧日「可巩固 1 词」，不无限加载
+    expect(await screen.findByText('状态读取失败')).toBeTruthy();
+    expect(screen.queryByText('可巩固 1 词')).toBeNull();
+    expect(candSpy.mock.calls.length).toBeLessThanOrEqual(6);
+
+    // 恢复返回新学习日候选 -> 点击重试展示新日状态「今天还没有可巩固的单词」
+    returnStaleDay = false;
+    await user.click(screen.getByRole('button', { name: '重试读取今日巩固状态' }));
+    expect(await screen.findByText('今天还没有可巩固的单词')).toBeTruthy();
+  });
+
+  it('NB-1 (NEW-P3-1)：两事务提交成功后发生无广播恢复且代次复核读失败 -> 不调 onSaved，不出现矛盾提示，重读进入恢复锁定且零重复写入', async () => {
+    const user = userEvent.setup();
+    await seedDictionary([{ word: 'apple', translation: 'n. 苹果' }]);
+    const book = await createWordbook('NB1本');
+    await addWordbookWords(book.id, ['word:v1:apple']);
+
+    const realRecall = dailyRecallPlanService.updateDailyRecallPlan;
+    const realSpelling = spellingSessions.updateDailySpellingPlan;
+    const realGetGen = dataGenerationService.getDataGeneration;
+    const recallSpy = vi.spyOn(dailyRecallPlanService, 'updateDailyRecallPlan').mockImplementation(realRecall);
+    let triggerSilentRestoreAndFailVerify = false;
+    const spellingSpy = vi.spyOn(spellingSessions, 'updateDailySpellingPlan').mockImplementation(
+      async (target, day, gen) => {
+        const res = await realSpelling(target, day, gen);
+        // 两事务全部提交后，发生无广播恢复，并令紧接着的代次复核读取失败一次
+        await db.runtimeState.put({ id: 'generation', value: (gen ?? 0) + 1 });
+        triggerSilentRestoreAndFailVerify = true;
+        return res;
+      },
+    );
+    vi.spyOn(dataGenerationService, 'getDataGeneration').mockImplementation(async () => {
+      if (triggerSilentRestoreAndFailVerify) {
+        triggerSilentRestoreAndFailVerify = false;
+        throw new Error('模拟代次复核读取失败');
+      }
+      return realGetGen();
+    });
+
+    // 在拼写页打开编辑器，复现原始反例
+    renderApp('/spelling');
+    const editBtn = await screen.findByRole('button', { name: '编辑每日拼写目标' });
+    await waitFor(() => expect((editBtn as HTMLButtonElement).disabled).toBe(false));
+    await user.click(editBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: '每日计划' });
+    const newInput = within(dialog).getByLabelText('今日新词目标') as HTMLInputElement;
+    const spellingInput = within(dialog).getByLabelText('每日拼写目标') as HTMLInputElement;
+    await waitFor(() => expect(newInput.disabled).toBe(false));
+
+    await user.clear(newInput);
+    await user.type(newInput, '18');
+    await user.clear(spellingInput);
+    await user.type(spellingInput, '24');
+    await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
+
+    // 弹窗未关闭（未调用 onSaved），提示提交后核对失败且引导只读重新读取
+    expect(await within(dialog).findByText(/计划修改已提交，但核对最新数据代次失败/)).toBeTruthy();
+    expect(screen.queryByText(/已更新今日拼写目标/)).toBeNull();
+    expect((within(dialog).getByRole('button', { name: '保存计划' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 点击「重新读取」-> 只执行读操作，检测到代次变化后进入最高优先级恢复锁定，且绝不重复提交写事务
+    await user.click(within(dialog).getByRole('button', { name: '重新读取' }));
+    expect(await within(dialog).findByText(/先前提交的修改可能已被恢复覆盖/)).toBeTruthy();
+    expect(within(dialog).queryByText(/已重新核对最新计划/)).toBeNull();
+    expect(recallSpy).toHaveBeenCalledTimes(1);
+    expect(spellingSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('NEW-P3-1 普通恢复路径：两事务成功后代次复核临时读失败（未恢复），重新读取成功核对且绝不重复提交写事务', async () => {
+    const user = userEvent.setup();
+    await seedDictionary([{ word: 'apple', translation: 'n. 苹果' }]);
+    const book = await createWordbook('NB1普通本');
+    await addWordbookWords(book.id, ['word:v1:apple']);
+
+    const realRecall = dailyRecallPlanService.updateDailyRecallPlan;
+    const realSpelling = spellingSessions.updateDailySpellingPlan;
+    const realGetGen = dataGenerationService.getDataGeneration;
+    const recallSpy = vi.spyOn(dailyRecallPlanService, 'updateDailyRecallPlan').mockImplementation(realRecall);
+    let failVerifyOnce = false;
+    const spellingSpy = vi.spyOn(spellingSessions, 'updateDailySpellingPlan').mockImplementation(
+      async (target, day, gen) => {
+        const res = await realSpelling(target, day, gen);
+        failVerifyOnce = true;
+        return res;
+      },
+    );
+    vi.spyOn(dataGenerationService, 'getDataGeneration').mockImplementation(async () => {
+      if (failVerifyOnce) {
+        failVerifyOnce = false;
+        throw new Error('模拟代次复核临时读失败');
+      }
+      return realGetGen();
+    });
+
+    renderApp('/');
+    const { dialog, newInput, spellingInput } = await openHomePlanDialog(user);
+    await user.clear(newInput);
+    await user.type(newInput, '17');
+    await user.clear(spellingInput);
+    await user.type(spellingInput, '23');
+    await user.click(within(dialog).getByRole('button', { name: '保存计划' }));
+
+    expect(await within(dialog).findByText(/计划修改已提交，但核对最新数据代次失败/)).toBeTruthy();
+
+    // 点击「重新读取」-> 只读核对成功，展示最新持久值与清晰核对反馈，零重复写入
+    await user.click(within(dialog).getByRole('button', { name: '重新读取' }));
+    expect(await within(dialog).findByText(/已重新核对最新计划，刚才提交的修改已生效/)).toBeTruthy();
+    expect(within(dialog).getByText('已完成 0 · 当前目标 17')).toBeTruthy();
+    expect(within(dialog).getByText('已完成 0 · 当前目标 23')).toBeTruthy();
+    expect(recallSpy).toHaveBeenCalledTimes(1);
+    expect(spellingSpy).toHaveBeenCalledTimes(1);
   });
 });
