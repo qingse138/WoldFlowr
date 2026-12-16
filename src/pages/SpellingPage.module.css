@@ -94,7 +94,13 @@ fieldset.stack {
 .extra { background: var(--danger-tint); color: var(--danger); }
 .extra .character { text-decoration: line-through; }
 
-.round { max-width: 620px; }
+.round {
+  width: 100%;
+  max-width: 620px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
 .round .question {
   background: transparent;
   border: none;
@@ -116,3 +122,38 @@ fieldset.stack {
 }
 .sessionMeta { display: flex; justify-content: space-between; width: 100%; font-size: 14px; color: var(--text-2); }
 .field + .field { margin-top: 12px; }
+
+.bookSwitcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--touch);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.bookSwitcher span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bookSwitcher svg {
+  flex-shrink: 0;
+  color: var(--text-2);
+}
+
+.bookSwitcher:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.goalSummary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--text-subhead);
+  color: var(--text-2);
+}

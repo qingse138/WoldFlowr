@@ -4,10 +4,9 @@ import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { formatDuration } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
-import { NavBar } from '../components/NavBar';
 import { ProgressBar } from '../components/ProgressBar';
 import {
-  describeSpellingError, reopenSpellingHome, spellingPath, spellingRatingLabels, type SpellingSetupLocation,
+  describeSpellingError, formatSpellingAccuracy, reopenSpellingHome, spellingPath, spellingRatingLabels, type SpellingSetupLocation,
 } from '../components/spelling-ui';
 import practice from '../components/StudyPractice.module.css';
 import { useDataGeneration } from '../hooks/useDataGeneration';
@@ -224,11 +223,20 @@ function SpellingRound({ id }: { id: string }) {
   const completionLabel = view?.state === 'completed' ? '查看总结' : '继续下一题';
   const staleNotice = notice?.kind === 'conflict';
 
-  return <>
-    <NavBar title="拼写练习" showBack={false} trailing={
-      <Button compact variant="plain" disabled={busy || savedAwaitingRead || notice?.kind === 'retry'} onClick={exit}>退出练习</Button>
-    } />
-    <div className={`${practice.page} ${styles.round}`}>
+  const progressText = view
+    ? !shownFeedback && summary && !pendingReconciliation
+      ? '拼写总结'
+      : `${Math.min(view.session.position + Number(view.state === 'ready' && !shownFeedback), view.session.queue.length)} / ${view.session.queue.length} 题`
+    : '拼写练习';
+
+  return <div className={practice.workspace}>
+    <div className={practice.lesson}>
+      <header className={practice.lessonHeader}>
+        <Button compact variant="plain" aria-label="退出练习" disabled={busy || savedAwaitingRead || notice?.kind === 'retry'} onClick={exit}>‹ 退出</Button>
+        <span className={practice.lessonHeaderProgress}>{progressText}</span>
+        <span className={practice.lessonHeaderSpacer} aria-hidden="true" />
+      </header>
+      <div className={`${practice.page} ${styles.round}`}>
       {notice && notice.kind !== 'saved' && <InlineMessage tone="error">
         {notice.message}{staleNotice && notice.synced && !reading && !readError && ' 已同步最新进度。'}
       </InlineMessage>}
@@ -243,8 +251,6 @@ function SpellingRound({ id }: { id: string }) {
       {expired && <Button onClick={reopenSpellingHome}>重新打开首页</Button>}
       {!view && reading && !readError && <p className={practice.loadingWrap} role="status">正在读取拼写断点…</p>}
       {view && <section className={practice.progressSection} aria-label="本轮拼写进度">
-        <p>{Math.min(view.session.position + Number(view.state === 'ready' && !shownFeedback), view.session.queue.length)}
-          {' / '}{view.session.queue.length} 题</p>
         <ProgressBar value={view.session.position} max={view.session.queue.length} label="本轮拼写进度" />
         {view.state !== 'completed' && view.session.studyDate !== view.currentStudyDate &&
           <InlineMessage tone="info">正在续练 {view.session.studyDate} 的轮次。新评分计入 {view.currentStudyDate}。</InlineMessage>}
@@ -288,7 +294,7 @@ function SpellingRound({ id }: { id: string }) {
         <h2 className={styles.heading}>拼写总结</h2>
         {view?.state === 'book-deleted' && <InlineMessage tone="warning">原单词本已删除，已提交的评分仍保留。</InlineMessage>}
         <p>已评分 {summary.scoredCount} 题 · {summary.uniqueWordCount} 个不同单词</p>
-        <p>正确率 {summary.accuracy === null ? '暂无' : `${Math.round(summary.accuracy * 100)}%`}
+        <p>正确率 {formatSpellingAccuracy(summary.accuracy, summary.correctCount, summary.scoredCount)}
           {' · '}有效用时 {formatDuration(summary.activeDurationMs)}</p>
         <ul className={styles.ratings}>
           {Object.entries(summary.ratings).map(([rating, count]) => <li key={rating}>
@@ -300,6 +306,7 @@ function SpellingRound({ id }: { id: string }) {
           <Button variant="secondary" disabled={blocked} onClick={() => backToSetup()}>返回拼写</Button>
         </div>
       </Card>}
+      </div>
     </div>
-  </>;
+  </div>;
 }

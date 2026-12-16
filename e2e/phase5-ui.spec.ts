@@ -99,8 +99,11 @@ test('UI-P1-1 背诵抽屉隔离背景评分，关闭后只写入一次', async 
   await button(page, '显示释义').click();
   await expect(button(page, '熟练')).toBeVisible();
   const independent = await readLearningData(page);
-  await expect(button(page, '词表')).toHaveCount(0);
+  await expect(button(page, '词表')).toHaveCount(1);
+  await button(page, '词表').click();
+  await expect(page.getByRole('dialog', { name: '本轮巩固词表' })).toBeVisible();
   await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', { name: '本轮巩固词表' })).toHaveCount(0);
   await unchanged(page, independent);
 });
 

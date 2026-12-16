@@ -35,10 +35,11 @@ interface StudyCardProps {
   revealCard?: () => void;
   retryDetails: () => void;
   openWord: () => void;
+  onEditNote?: () => void;
 }
 
 export function StudyCard({
-  wordText, accent, details, detailError, isDetailReady, isRevealed, revealCard, retryDetails, openWord,
+  wordText, accent, details, detailError, isDetailReady, isRevealed, revealCard, retryDetails, openWord, onEditNote,
 }: StudyCardProps) {
   const dict = details?.dictionary ?? null;
   const custom = details?.custom ?? null;
@@ -240,6 +241,15 @@ export function StudyCard({
               )}
 
               <div className={styles.detailLinkRow}>
+                {onEditNote && (
+                  <Button
+                    variant="plain"
+                    compact
+                    onClick={onEditNote}
+                  >
+                    {hasNoteContent ? '编辑笔记' : '添加笔记'}
+                  </Button>
+                )}
                 <Button
                   variant="plain"
                   compact

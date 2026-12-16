@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
+import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
 import { DailyPlanEditor } from '../components/DailyPlanEditor';
 import { LargeTitle } from '../components/LargeTitle';
@@ -183,15 +184,40 @@ export function SpellingPage() {
         {!data && loading && <p role="status" className={practice.loadingWrap}>正在读取拼写计划和断点…</p>}
         {data && <section className={styles.stack}>
           <div className={styles.session}>
-            <p>{data.bookName ? `当前词本：${data.bookName}` : <>请在<Link to="/books">单词本</Link>创建或选择词本。</>}</p>
-            <Button variant="secondary" compact disabled={disabled || !ready} onClick={() => setPickerOpen(true)}>切换词本</Button>
+            {data.bookName ? (
+              <button
+                type="button"
+                className={styles.bookSwitcher}
+                disabled={disabled || !ready}
+                aria-label="切换词本"
+                onClick={() => setPickerOpen(true)}
+              >
+                <span>{data.bookName}</span>
+                <Icon name="chevronDown" size={18} />
+              </button>
+            ) : (
+              <>
+                <p>请在<Link to="/books">单词本</Link>创建或选择词本。</p>
+                <Button variant="secondary" compact disabled={disabled || !ready} onClick={() => setPickerOpen(true)}>切换词本</Button>
+              </>
+            )}
+            <Button variant="plain" compact disabled={disabled || !data || Boolean(readError)} aria-label="编辑每日拼写目标"
+              onClick={() => setGoalEdit(true)}>调整计划</Button>
           </div>
-          <div className={styles.session}>
-            {plan && <p>今日已完成 {plan.completed} / {plan.spellingTarget} 词</p>}
-          <Button variant="plain" disabled={disabled || !ready} aria-label="编辑每日拼写目标"
-            onClick={() => setGoalEdit(true)}>调整计划</Button>
-          </div>
-          {plan && plan.spellingTarget > 0 && <ProgressBar value={plan.completed} max={plan.spellingTarget} label="每日拼写进度" />}
+          {plan && (
+            <div className={styles.goalSummary}>
+              <p>
+                {plan.spellingTarget === 0
+                  ? plan.completed > 0
+                    ? `未设每日目标（今日已拼写 ${plan.completed} 词）`
+                    : '未设每日目标'
+                  : plan.remaining === 0
+                    ? `每日目标已完成 · 今日已完成 ${plan.completed} / ${plan.spellingTarget} 词`
+                    : `今日已完成 ${plan.completed} / ${plan.spellingTarget} 词`}
+              </p>
+              {plan.spellingTarget > 0 && <ProgressBar value={plan.completed} max={plan.spellingTarget} label="每日拼写进度" />}
+            </div>
+          )}
         </section>}
         {goalEdit && <DailyPlanEditor initial="spellingTarget" onClose={() => setGoalEdit(false)}
           onPartialSaved={() => { void refresh(); }}
@@ -261,7 +287,7 @@ export function SpellingPage() {
             {!ready && !readError && <p role="status">正在读取可练习单词…</p>}
             {ready && <div aria-live="polite">
               {mismatched ? null : selection === 'daily' && plan?.remaining === 0
-                ? <p>{plan.spellingTarget ? '今日拼写额度已用完' : '未设每日目标'}，可调整计划或更换选词范围。</p>
+                ? <p>{plan.spellingTarget ? '每日目标已完成（今日拼写额度已用完）' : '当前每日拼写目标为 0'}，可调整计划或更换选词范围。</p>
                 : <>
                   {data.candidates.wordIds.length > 0 && <p>可练习 {data.candidates.wordIds.length} 词</p>}
                   {data.candidates.unavailableWordIds.length > 0 &&

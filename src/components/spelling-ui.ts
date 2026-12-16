@@ -2,7 +2,21 @@ import { SpellingError } from '../services/spelling-sessions';
 import type { DataGeneration } from '../services/data-generation';
 import type { SpellingRating, WordbookId, WordId } from '../types';
 import type { SpellingHintKind, SpellingPrompt, SpellingRequest, SpellingSelection } from '../types/spelling';
-import { describeError } from './format';
+import { describeError, formatCount } from './format';
+
+const spellingPercentFormatter = new Intl.NumberFormat('zh-CN', {
+  style: 'percent',
+  maximumFractionDigits: 1,
+});
+
+export function formatSpellingAccuracy(
+  accuracy: number | null,
+  correctCount: number,
+  scoredCount: number,
+): string {
+  if (accuracy === null || scoredCount === 0) return '无评分记录';
+  return `${spellingPercentFormatter.format(accuracy)}（答对 ${formatCount(correctCount)} / 共 ${formatCount(scoredCount)} 题）`;
+}
 
 export const spellingPath = '/spelling';
 export const spellingFromHome = { entry: { from: 'home' } } as const;

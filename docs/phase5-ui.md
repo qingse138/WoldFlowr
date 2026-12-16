@@ -236,3 +236,61 @@
   - `e2e/home-plan-refinement.spec.ts` **双端 8/8 通过**（Chromium 4/4、WebKit 4/4，0 失败、0 跳过），真实 IndexedDB 逐值核对 13 张用户逻辑表与持久代次。
   - `e2e/phase5-ui.spec.ts` **双端 20/20 通过**（Chromium 10/10、WebKit 10/10，0 失败、0 跳过）。
 - **生产 PWA Chromium 跨模块回归**：`e2e/consolidation-ui.spec.ts` **7/7**、`e2e/spelling-ui.spec.ts` **20/20**、`e2e/phase4-integration.spec.ts` **2/2**（1 项历史构建归档用例按无环境变量规则跳过），均 0 失败。
+
+
+---
+
+## 阶段五第四批：背诵、拼写与今日巩固体验完善验收
+
+- **分支与基线**：`ag/study-experience-refinement`，基线 `main` `e3173719705af658cd75b50edffef25d31129a60`（PR #20 已合并，main CI `49726643855` 与 Pages `49726643761` 均成功）。
+- **边界遵守**：全程未修改 FSRS-6、Dexie v3（原生版本 30）、备份格式 v4、13 张用户逻辑表、持久代次机制、公共业务接口、核心服务、已验收统计/单词本/首页计划模块或项目依赖。
+
+### 关键实现与交互边界
+
+1. **背诵模块（`RecallSummaryPage`、`RecallWorkspace`、`QuickNoteSheet`、`StudyCard`、`RecallStudyPage`）**：
+   - 总结页保留「继续学习」「返回首页」，新增纯导航零写入的「今日巩固」「拼写练习」入口；针对异本、已删除起始词本（含已完成会话通过只读 `getWordbook` 核实）及历史学习日展示清晰上下文提示。
+   - 本轮词表严格区分当前词、真实已答词与尚未作答词，展开后按每批 20 词按需加载已答词简短释义，重复当前词未翻面前严格隔离释义与详情入口；词条查看通过 `Sheet` + `WordDetail` 弹层实现，关闭后保持当前题目、翻面状态、学习断点与原 `operationId`；词条读取失败仅在列表项局部报错与重试，不阻塞正常背诵。
+   - 翻面后提供 `QuickNoteSheet` 轻量笔记编辑，保留原笔记文本及自定义例句、不推进队列、无修改零写入、失败保留草稿重试、绑定原 `WordId` 与代次、切词/离页自动卸载防错写、写前核对最新笔记快照防止覆盖他页未修改字段、恢复后代次失效拒绝写入。
+   - 桌面键盘快捷键支持空格翻面与 `1`–`4` 评分（直接调用既有 `handleRate`），在输入框/文本域/可编辑区、笔记编辑、任意顶层模态（`hasOpenModalLayer()` + `[aria-modal="true"]`）、窄屏词表抽屉、提交中、保存后重读失败、代次失效、未翻面、组合输入、按键重复及按钮原生焦点下全部安全屏蔽。
+2. **拼写模块（`SpellingPage`、`SpellingRoundPage`、`SpellingPresentation`、`spelling-ui.ts`）**：
+   - 首页目标为 0 时顶部清晰展示「未设每日目标」，明确区分未设目标、每日目标已完成、所选范围无候选词与存在未完成轮次；统一词本下拉切换样式并复用 `WordbookPicker` 与安全切本流程。
+   - 答题页顶栏退出调整至左上角（`‹ 退出`，`aria-label="退出练习"`），继续沿用 `leaveSpellingSession` 与断点保护；桌面细指针环境按新题 `operationId` 仅首次安全聚焦输入框，移动端粗指针不自动聚焦，重渲染/迟到读取/弹窗关闭不抢焦点。
+   - 总结页复用与统计页一致的一位小数精度及样本量口径（如 `66.7%（答对 2 / 共 3 题）`），无评分时显示「无评分记录」。
+3. **今日巩固模块（`ConsolidationPage`、`ConsolidationRoundPage`、`ConsolidationSummary`、`useConsolidationLaunch`）**：
+   - 选择页新增统一词本切换入口，切本立即失效旧候选、旧断点与未提交启动意图，不自动恢复异本轮次。
+   - 练习页统一专注顶栏（左上角 `‹ 退出`、中间真实进度、右侧可选辅助词表 `ResponsivePanel`），词表基于现有服务契约安全展示「当前待答 / 待继续练习 / 已退出待办说明」，绝不以 `snapshot - pending` 宣称全部已评分，绝不调用 `rateRecall`。
+   - 总结页统一「开始新一轮」「返回今日巩固」「返回首页」按钮样式，禁止自动开启新轮次。
+
+### 非阻塞技术债与第八批接口缺口登记
+
+- **PR #20 复验非阻塞技术债（仅登记，本轮未修改每日计划模块）**：
+  - `PLAN-P3-1`：计划保存后代次复核失败，随后跨日或他页修改，重新读取成功后的固定提示文案不够精确；实际数据正确且无额外写入。
+- **因现有核心接口边界延期至第八批的功能（未修改核心服务、未伪造数据）**：
+  1. 本轮拼错词 `WordId` 集合只读接口（拼写总结一键重练本轮错词延期）。
+  2. 拼写轮次真实已答集合只读接口（`SpellingSession.queue.slice(0, position)` 含跳过/失效项，暂不新增不可靠的拼写回顾栏）。
+  3. 今日巩固轮次真实已评分 `WordId` 集合只读接口（巩固词表当前采用契约安全的待办与退出说明展示）。
+  4. `saveWordNote` 事务内 `expected?: WordNote | null` 乐观锁参数（当前前端通过写前快照校验阻断跨页覆盖，严格事务内 CAS 留待第八批确认）。
+  5. 放弃或删除未完成拼写/巩固轮次写接口、拼写状态重置接口。
+
+### 生产构建截图索引（20 张，5 视口 + 深色模式，0 报错、0 横向溢出）
+
+目录：`docs/screenshots/study-experience-refinement/`（由 `node e2e/study-experience-screenshots.mjs` 生成）
+
+| 场景 | 截图文件 |
+| --- | --- |
+| 背诵正面（320 / 390） | `320x568-recall-front.png`、`390x844-recall-front.png` |
+| 背诵翻面与轻量笔记 | `390x844-recall-revealed.png`、`390x844-recall-quick-note.png` |
+| 背诵本轮词表（窄屏抽屉 / 宽屏双栏 / 深色） | `390x844-recall-round-list-drawer.png`、`1180x820-recall-wide-round-list.png`、`1440x900-recall-wide-round-list.png`、`1180x820-recall-wide-dark.png` |
+| 背诵总结（390 / 820） | `390x844-recall-summary.png`、`820x1180-recall-summary.png` |
+| 今日巩固（选择页 / 宽屏练习+词表 / 总结） | `390x844-consolidation-home.png`、`1180x820-consolidation-wide-round.png`、`390x844-consolidation-summary.png` |
+| 拼写（目标为0首页 / 多端答题 / 反馈 / 总结浅深色） | `390x844-spelling-home-zero-target.png`、`390x844-spelling-question.png`、`820x1180-spelling-question.png`、`1440x900-spelling-question.png`、`390x844-spelling-feedback.png`、`390x844-spelling-summary.png`、`390x844-spelling-summary-dark.png` |
+
+### 自动化验证结果
+
+- **Vitest 单元与集成测试**：`npm test` 全部通过（51 个测试文件 **404/404 通过**，保留原 397 项 + 新增 7 项确定性回归）。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + Service Worker precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**。
+- **生产 PWA 双端回归（Chromium + WebKit）**：
+  - `e2e/study-experience-refinement.spec.ts` **双端 6/6 通过**（Chromium 3/3、WebKit 3/3，0 失败、0 跳过），真实 IndexedDB 逐表核对 13 张用户逻辑表与持久代次（纯导航/词表展开/无效快捷键零写入、合法笔记仅写 `wordNotes`、三模块评分与统计完全隔离）。
+  - `e2e/phase5-ui.spec.ts` **双端 20/20 通过**（Chromium 10/10、WebKit 10/10，0 失败、0 跳过）。
+- **生产 PWA Chromium 跨模块回归**：`e2e/spelling-ui.spec.ts` **20/20**、`e2e/consolidation-ui.spec.ts` **7/7** 均通过（0 失败、0 跳过）。

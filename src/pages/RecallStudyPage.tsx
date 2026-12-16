@@ -1,6 +1,12 @@
+import { QuickNoteSheet } from '../components/QuickNoteSheet';
 import { RecallWorkspace } from '../components/RecallWorkspace';
+import { Sheet } from '../components/Sheet';
 import { useDataGeneration } from '../hooks/useDataGeneration';
+import { hasOpenModalLayer } from '../hooks/useModalLayer';
 import { trackAppWrite } from '../lib/app-writes';
+import { getWordSpelling } from '../lib/word-identity';
+import { DataGenerationError } from '../services/data-generation';
+import { WordDetail } from './WordDetailPage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -122,6 +128,10 @@ export function RecallStudyPage() {
   const [submitting, setSubmitting] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [switchingBook, setSwitchingBook] = useState(false);
+  const [noteEditorOpen, setNoteEditorOpen] = useState(false);
+  const [noteSheetVersion, setNoteSheetVersion] = useState(0);
+  const [viewingWordId, setViewingWordId] = useState<WordId | null>(null);
+  const [generationBlocked, setGenerationBlocked] = useState(false);
 
   const submittingRef = useRef(false);
   const resumingRef = useRef(false);
@@ -188,11 +198,12 @@ export function RecallStudyPage() {
     paused: submitting || isPostScoreLocked || Boolean(detailError),
   });
 
-  // Clear transient submit error whenever the presented card operation changes
+  // Clear transient submit error and close quick note editor whenever the presented card operation changes
   useEffect(() => {
     if (lastOperationIdRef.current !== currentOperationId) {
       lastOperationIdRef.current = currentOperationId;
       setSubmitError(null);
+      setNoteEditorOpen(false);
     }
   }, [currentOperationId]);
 
@@ -321,6 +332,9 @@ export function RecallStudyPage() {
           setSessionView(null);
           setNotFound(true);
         } else {
+          if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+            setGenerationBlocked(true);
+          }
           setSessionView(null);
           setLoadError(describeError(err));
         }
@@ -362,6 +376,9 @@ export function RecallStudyPage() {
     setResuming(false);
     setSwitchingBook(false);
     setReloadingAfterScore(false);
+    setNoteEditorOpen(false);
+    setViewingWordId(null);
+    setGenerationBlocked(false);
 
     void loadSession(sessionId, nextEpoch);
   }, [sessionId, loadSession, setSessionView]);
@@ -455,6 +472,9 @@ export function RecallStudyPage() {
         setPostScoreReloadFailure(null);
         setNotFound(true);
       } else {
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setGenerationBlocked(true);
+        }
         setPostScoreReloadFailure({
           ...failure,
           message: describeError(err),
@@ -545,6 +565,9 @@ export function RecallStudyPage() {
           setSubmitError(describeError(err));
         }
       } else {
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setGenerationBlocked(true);
+        }
         setSubmitError(describeError(err));
       }
       return;
@@ -570,6 +593,9 @@ export function RecallStudyPage() {
         setSessionView(null);
         setNotFound(true);
       } else {
+        if (reloadErr instanceof DataGenerationError && reloadErr.code === 'generation-changed') {
+          setGenerationBlocked(true);
+        }
         setPostScoreReloadFailure({
           sessionId: targetSessionId,
           operationId: targetOpId,
@@ -619,6 +645,9 @@ export function RecallStudyPage() {
         setSessionView(null);
         setNotFound(true);
       } else {
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setGenerationBlocked(true);
+        }
         setSubmitError(describeError(err));
       }
     } finally {
@@ -686,6 +715,105 @@ export function RecallStudyPage() {
     }
     return map;
   }, [activeSessionView]);
+
+  const shortcutStateRef = useRef({
+    isReady: false,
+    isRevealed: false,
+    canReveal: false,
+    canRate: false,
+    blocked: true,
+    onReveal: () => {},
+    onRate: (_rating: RecallRating) => {},
+  });
+
+  shortcutStateRef.current = {
+    isReady: activeSessionView?.state === 'ready',
+    isRevealed,
+    canReveal:
+      activeSessionView?.state === 'ready' &&
+      !isRevealed &&
+      !isPostScoreLocked &&
+      !detailError &&
+      !generationBlocked &&
+      !submitting,
+    canRate:
+      activeSessionView?.state === 'ready' &&
+      isRevealed &&
+      isDetailReady &&
+      !detailError &&
+      !submitting &&
+      !submittingRef.current &&
+      !isPostScoreLocked &&
+      !generationBlocked,
+    blocked: noteEditorOpen || viewingWordId !== null || generationBlocked,
+    onReveal: () => {
+      if (activeSessionView?.state === 'ready') {
+        setRevealedOpId(activeSessionView.current.operationId);
+      }
+    },
+    onRate: (rating: RecallRating) => {
+      void handleRate(rating);
+    },
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.repeat ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey
+      ) {
+        return;
+      }
+
+      const state = shortcutStateRef.current;
+      if (!state.isReady || state.blocked) return;
+      if (hasOpenModalLayer() || document.querySelector('[aria-modal="true"]')) return;
+
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.closest('input, textarea, select, [contenteditable]'))
+      ) {
+        return;
+      }
+
+      if (event.code === 'Space' || event.key === ' ') {
+        if (
+          target instanceof Element &&
+          target.closest('button, a[href], summary, [role="button"], [role="link"]')
+        ) {
+          return;
+        }
+        if (state.canReveal) {
+          event.preventDefault();
+          state.onReveal();
+        }
+        return;
+      }
+
+      if (event.shiftKey) return;
+
+      let rating: RecallRating | null = null;
+      if (event.key === '1') rating = 'Again';
+      else if (event.key === '2') rating = 'Hard';
+      else if (event.key === '3') rating = 'Good';
+      else if (event.key === '4') rating = 'Easy';
+
+      if (rating && state.canRate) {
+        event.preventDefault();
+        state.onRate(rating);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const navTrailing = (
     <Button
@@ -1003,84 +1131,174 @@ export function RecallStudyPage() {
           ? '跨词本复习'
           : null;
 
+  const answeredIds = session.queue.slice(0, session.position).map((item) => item.wordId);
+  const unansweredCount = Math.max(0, session.queue.length - session.position - 1);
+  const canEditNote =
+    isRevealed &&
+    isDetailReady &&
+    !detailError &&
+    !isPostScoreLocked &&
+    !submitting &&
+    !generationBlocked;
+
   return (
-    <RecallWorkspace answered={session.queue.slice(0, session.position).map(item => item.wordId)}
-      current={current.wordId} total={session.queue.length} onExit={() => void navigate('/')}>
-      <div className={`${styles.page} ${styles.focusPage}`}>
-        <section className={styles.progressSection} aria-label="学习进度">
-          <div className={styles.progressTop}>
-            <div className={styles.badges}>
-              <Tag tone={taskTone}>{recallTaskLabel(current.task)}</Tag>
-              {sourceBadge && <Tag>{sourceBadge}</Tag>}
+    <>
+      <RecallWorkspace
+        answered={answeredIds}
+        current={current.wordId}
+        unansweredCount={unansweredCount}
+        isCurrentRevealed={isRevealed}
+        dictionaryVersion={dictView.activeVersion}
+        onOpenWordDetail={(id) => setViewingWordId(id)}
+        total={session.queue.length}
+        onExit={() => void navigate('/')}
+      >
+        <div className={`${styles.page} ${styles.focusPage}`}>
+          <section className={styles.progressSection} aria-label="学习进度">
+            <div className={styles.progressTop}>
+              <div className={styles.badges}>
+                <Tag tone={taskTone}>{recallTaskLabel(current.task)}</Tag>
+                {sourceBadge && <Tag>{sourceBadge}</Tag>}
+              </div>
             </div>
-          </div>
 
-          <ProgressBar
-            value={session.position}
-            max={Math.max(1, session.queue.length)}
-            label="本轮背诵进度"
+            <ProgressBar
+              value={session.position}
+              max={Math.max(1, session.queue.length)}
+              label="本轮背诵进度"
+            />
+
+            <div className={styles.remainingRow}>
+              <span>剩余新词 {formatCount(pendingCounts.new)}</span>
+              <span>剩余复习 {formatCount(pendingCounts.review)}</span>
+              {pendingCounts.earlyReview > 0 && (
+                <span>剩余提前复习 {formatCount(pendingCounts.earlyReview)}</span>
+              )}
+            </div>
+          </section>
+
+          {isPostScoreLocked && postScoreReloadFailure && (
+            <div className={styles.reloadBanner} role="alert">
+              <InlineMessage tone={postScoreReloadFailure.scoreSaved ? 'warning' : 'error'}>
+                {postScoreReloadFailure.scoreSaved
+                  ? `本次评分已保存，但重新读取会话失败：${postScoreReloadFailure.message}。已锁定旧评分入口，请重新读取以继续。`
+                  : `当前卡片状态已更新，但重新读取会话失败：${postScoreReloadFailure.message}。已锁定旧评分入口，请重新读取会话。`}
+              </InlineMessage>
+              <div className={styles.reloadBannerActions}>
+                <Button
+                  busy={reloadingAfterScore}
+                  onClick={() => void handleRetryPostScoreReload()}
+                >
+                  重新读取会话
+                </Button>
+                <Button
+                  variant="secondary"
+                  disabled={reloadingAfterScore}
+                  onClick={() => void navigate('/')}
+                >
+                  返回首页
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {submitError && !isPostScoreLocked && (
+            <InlineMessage tone="error">{submitError}</InlineMessage>
+          )}
+
+          <StudyCard
+            key={current.operationId}
+            wordText={wordText}
+            accent={settings?.pronunciation ?? 'en-GB'}
+            details={readyDetails}
+            detailError={detailError}
+            isDetailReady={isDetailReady}
+            isRevealed={isRevealed}
+            revealCard={revealCard}
+            retryDetails={() => void loadWordDetail(current.wordId, false)}
+            openWord={() => void navigate(wordPath(current.wordId))}
+            onEditNote={
+              canEditNote
+                ? () => {
+                    setNoteSheetVersion((v) => v + 1);
+                    setNoteEditorOpen(true);
+                  }
+                : undefined
+            }
           />
 
-          <div className={styles.remainingRow}>
-            <span>剩余新词 {formatCount(pendingCounts.new)}</span>
-            <span>剩余复习 {formatCount(pendingCounts.review)}</span>
-            {pendingCounts.earlyReview > 0 && (
-              <span>剩余提前复习 {formatCount(pendingCounts.earlyReview)}</span>
-            )}
-          </div>
-        </section>
+          {isRevealed && !detailError && isDetailReady && (
+            <>
+              <StudyRatingButtons
+                intervals={previewMap}
+                busy={submitting}
+                disabled={isPostScoreLocked || generationBlocked}
+                onRate={(rating) => void handleRate(rating)}
+              />
+              <p className={styles.shortcutHint}>
+                快捷键：1 不认识 · 2 模糊 · 3 认识 · 4 熟练
+              </p>
+            </>
+          )}
+          {!isRevealed && !detailError && !isPostScoreLocked && !generationBlocked && (
+            <p className={styles.shortcutHint}>快捷键：空格显示释义</p>
+          )}
+        </div>
+      </RecallWorkspace>
 
-        {isPostScoreLocked && postScoreReloadFailure && (
-          <div className={styles.reloadBanner} role="alert">
-            <InlineMessage tone={postScoreReloadFailure.scoreSaved ? 'warning' : 'error'}>
-              {postScoreReloadFailure.scoreSaved
-                ? `本次评分已保存，但重新读取会话失败：${postScoreReloadFailure.message}。已锁定旧评分入口，请重新读取以继续。`
-                : `当前卡片状态已更新，但重新读取会话失败：${postScoreReloadFailure.message}。已锁定旧评分入口，请重新读取会话。`}
-            </InlineMessage>
-            <div className={styles.reloadBannerActions}>
-              <Button
-                busy={reloadingAfterScore}
-                onClick={() => void handleRetryPostScoreReload()}
-              >
-                重新读取会话
-              </Button>
-              <Button
-                variant="secondary"
-                disabled={reloadingAfterScore}
-                onClick={() => void navigate('/')}
-              >
-                返回首页
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {submitError && !isPostScoreLocked && (
-          <InlineMessage tone="error">{submitError}</InlineMessage>
-        )}
-
-        <StudyCard
-          key={current.operationId}
+      {noteEditorOpen && (
+        <QuickNoteSheet
+          key={`${current.operationId}:${current.wordId}:${noteSheetVersion}`}
+          open={noteEditorOpen}
+          wordId={current.wordId}
           wordText={wordText}
-          accent={settings?.pronunciation ?? 'en-GB'}
-          details={readyDetails}
-          detailError={detailError}
-          isDetailReady={isDetailReady}
-          isRevealed={isRevealed}
-          revealCard={revealCard}
-          retryDetails={() => void loadWordDetail(current.wordId, false)}
-          openWord={() => void navigate(wordPath(current.wordId))}
+          generation={generation}
+          initialNote={readyDetails?.note ?? null}
+          onClose={() => setNoteEditorOpen(false)}
+          onSaved={(savedWordId, savedNote) => {
+            setDetailState((prev) =>
+              prev && prev.status === 'ready' && prev.wordId === savedWordId && prev.data
+                ? { ...prev, data: { ...prev.data, note: savedNote } }
+                : prev,
+            );
+            showToast(savedNote ? '笔记已保存' : '已删除笔记');
+          }}
+          onConflictRefresh={(targetId, latestNote) => {
+            setDetailState((prev) =>
+              prev && prev.status === 'ready' && prev.wordId === targetId && prev.data
+                ? { ...prev, data: { ...prev.data, note: latestNote } }
+                : prev,
+            );
+          }}
+          onGenerationExpired={() => setGenerationBlocked(true)}
         />
+      )}
 
-        {isRevealed && !detailError && isDetailReady && (
-          <StudyRatingButtons
-            intervals={previewMap}
-            busy={submitting}
-            disabled={isPostScoreLocked}
-            onRate={(rating) => void handleRate(rating)}
+      <Sheet
+        open={viewingWordId !== null}
+        title={viewingWordId ? `词条详情 · ${getWordSpelling(viewingWordId)}` : '词条详情'}
+        onClose={() => {
+          const closedId = viewingWordId;
+          setViewingWordId(null);
+          if (closedId && closedId === currentWordId) {
+            void loadWordDetail(closedId, true);
+          }
+        }}
+      >
+        {viewingWordId && (
+          <WordDetail
+            key={viewingWordId}
+            validWordId={viewingWordId}
+            onClose={() => {
+              const closedId = viewingWordId;
+              setViewingWordId(null);
+              if (closedId && closedId === currentWordId) {
+                void loadWordDetail(closedId, true);
+              }
+            }}
           />
         )}
-      </div>
-    </RecallWorkspace>
+      </Sheet>
+    </>
   );
 }

@@ -32,7 +32,11 @@ async function setGoal(page: Page, target: number) {
   await page.getByRole('button', { name: '编辑每日拼写目标' }).click();
   await page.getByRole('spinbutton', { name: '每日拼写目标' }).fill(String(target));
   await page.getByRole('button', { name: '保存计划' }).click();
-  await expect(page.getByText(new RegExp(`已完成 \\d+ / ${target} 词`))).toBeVisible();
+  if (target === 0) {
+    await expect(page.getByText(/未设每日目标/)).toBeVisible();
+  } else {
+    await expect(page.getByText(new RegExp(`已完成 \\d+ / ${target} 词`))).toBeVisible();
+  }
 }
 
 async function chooseManual(page: Page, word: RegExp) {
@@ -77,7 +81,7 @@ test('日计划、逐字符反馈、提示刷新与退出、离线续练及全�
   const baseline = await readLearningData(page);
   await page.goto(pages.url + '#/');
   await page.getByRole('link', { name: '拼写', exact: true }).click();
-  await expect(page.getByText('当前词本：手机测试词本')).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换词本' })).toContainText('手机测试词本');
   await expect(start(page)).toBeDisabled();
   await setGoal(page, 2);
   const configured = await readLearningData(page);
@@ -463,7 +467,7 @@ test('跨日续练、额度变化、切本、移除成员及删除原词本', as
   await setup(peer, pages);
   await peer.getByRole('button', { name: '切换词本' }).click();
   await peer.getByRole('option', { name: /^另一本/ }).click();
-  await expect(peer.getByText('当前词本：另一本')).toBeVisible();
+  await expect(peer.getByRole('button', { name: '切换词本' })).toContainText('另一本');
   const switched = await readLearningData(page);
   expect(Object.keys(switched.stores)).toHaveLength(13);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
@@ -473,7 +477,7 @@ test('跨日续练、额度变化、切本、移除成员及删除原词本', as
 
   await peer.getByRole('button', { name: '切换词本' }).click();
   await peer.getByRole('option', { name: new RegExp(`^${book.name}`) }).click();
-  await expect(peer.getByText(`当前词本：${book.name}`)).toBeVisible();
+  await expect(peer.getByRole('button', { name: '切换词本' })).toContainText(book.name);
   await peer.goto(bookUrl);
   await peer.getByRole('button', { name: '选择', exact: true }).click();
   await peer.getByRole('checkbox', { name: /^ability/ }).click();
@@ -662,7 +666,7 @@ test('已完成轮次切本或删本仅清除反馈，切回时原页面只显�
   async function switchBook(name: string) {
     await peer.getByRole('button', { name: '切换词本' }).click();
     await peer.getByRole('option', { name: new RegExp(`^${name}`) }).click();
-    await expect(peer.getByText(`当前词本：${name}`)).toBeVisible();
+    await expect(peer.getByRole('button', { name: '切换词本' })).toContainText(name);
   }
 
   async function reloadSummary() {

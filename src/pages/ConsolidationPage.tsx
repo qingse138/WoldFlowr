@@ -6,12 +6,15 @@ import {
   consolidationFromHome, consolidationNotice, consolidationRoundPath, describeConsolidationError, orderLabels, selectionLabels,
 } from '../components/consolidation-ui';
 import { formatCount } from '../components/format';
+import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import practice from '../components/StudyPractice.module.css';
+import { WordbookPicker } from '../components/WordbookPicker';
 import { useConsolidationLaunch } from '../hooks/useConsolidationLaunch';
 import { useStudyRefresh } from '../hooks/useStudyRefresh';
 import { useDataGeneration } from '../hooks/useDataGeneration';
+import { useWordbooks } from '../hooks/useWordbooks';
 import {
   getConsolidationCandidates, listResumableConsolidationSessions, startConsolidationSession,
 } from '../services/consolidation-sessions';
@@ -33,14 +36,23 @@ export function ConsolidationPage() {
   const navigate = useNavigate();
   const { state } = useLocation();
   const generation = useDataGeneration();
+  const { selectActive } = useWordbooks();
   const [setup, setSetup] = useState<Setup | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selection, setSelection] = useState<ConsolidationSelection>('all');
   const [order, setOrder] = useState<ConsolidationOrder>('wordbook');
+  const [pickerOpen, setPickerOpen] = useState(false);
   const query = useRef(0);
+  const alive = useRef(true);
 
-  useEffect(() => () => { query.current++; }, []);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      query.current++;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     const id = ++query.current;
@@ -87,7 +99,19 @@ export function ConsolidationPage() {
         {!setup && loading && <p role="status" className={practice.loadingWrap}>正在读取今日候选和断点…</p>}
         {setup && !setup.bookName && <InlineMessage tone="warning">请先在<Link to="/">首页</Link>选择单词本。</InlineMessage>}
         {setup && setup.bookName && <>
-          <p className={practice.remainingRow}>{setup.bookName} · 学习日 {setup.candidates.studyDate}</p>
+          <div className={styles.bookHeader}>
+            <button
+              type="button"
+              className={styles.bookSwitcher}
+              disabled={disabled}
+              aria-label="切换词本"
+              onClick={() => setPickerOpen(true)}
+            >
+              <span>{setup.bookName}</span>
+              <Icon name="chevronDown" size={18} />
+            </button>
+            <span className={styles.studyDateTag}>学习日 {setup.candidates.studyDate}</span>
+          </div>
           {setup.sessions.length > 0 && <Card className={styles.stack}>
             <h2 className={styles.heading}>未完成的练习</h2>
             <ul className={styles.stack}>
@@ -133,6 +157,24 @@ export function ConsolidationPage() {
           </Card>
         </>}
       </div>
+      <WordbookPicker
+        open={pickerOpen && !launch.blocked}
+        title="切换当前单词本"
+        selectedId={setup?.candidates.wordbookId ?? null}
+        allowCreate={false}
+        emptyHint="请先在单词本页面创建词本。"
+        onClose={() => setPickerOpen(false)}
+        onSelect={async (book) => {
+          query.current++;
+          launch.reset();
+          setSetup(null);
+          setError(null);
+          await selectActive(book.id);
+          if (alive.current) {
+            void refresh();
+          }
+        }}
+      />
     </>
   );
 }

@@ -4,6 +4,7 @@ import { Card } from '../components/Card';
 import { InlineMessage } from '../components/InlineMessage';
 import { TextField } from '../components/TextField';
 import { describeSpellingError, hintLabels, spellingRatingLabels } from '../components/spelling-ui';
+import { hasOpenModalLayer } from '../hooks/useModalLayer';
 import { usePresentationTimer } from '../hooks/usePresentationTimer';
 import { useSettings } from '../hooks/useSettings';
 import { useSpeech } from '../hooks/speech';
@@ -43,6 +44,10 @@ export function SpellingQuestionCard({ question, disabled, onHint, onSubmit }: {
   onSubmit: (answer: string, activeDurationMs: number) => void;
 }) {
   const form = useRef<HTMLFormElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+
   useEffect(() => {
     const viewport = window.visualViewport;
     const adjust = () => {
@@ -58,6 +63,23 @@ export function SpellingQuestionCard({ question, disabled, onHint, onSubmit }: {
     viewport?.addEventListener('resize', adjust);
     return () => viewport?.removeEventListener('resize', adjust);
   }, []);
+
+  // Desktop-only auto-focus once per new question operationId.
+  // Never steals focus on re-renders, late reads, modal close, background resume, or coarse/touch devices.
+  useEffect(() => {
+    if (disabledRef.current) return;
+    if (typeof document === 'undefined' || document.visibilityState === 'hidden') return;
+    if (hasOpenModalLayer() || document.querySelector('[aria-modal="true"]')) return;
+    const isFineDesktop =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: fine)').matches &&
+      !window.matchMedia('(pointer: coarse)').matches;
+    if (!isFineDesktop) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && !form.current?.contains(active)) return;
+    inputRef.current?.focus({ preventScroll: true });
+  }, [question.operationId]);
   const [answer, setAnswer] = useState('');
   const timer = usePresentationTimer({ operationId: question.operationId, paused: disabled });
   const { prompt, hintsUsed } = question;
@@ -74,7 +96,7 @@ export function SpellingQuestionCard({ question, disabled, onHint, onSubmit }: {
       event.preventDefault();
       if (!disabled) onSubmit(answer, timer.snapshotAndPause());
     }}>
-      <TextField label="拼写答案" value={answer} onChange={event => setAnswer(event.target.value)}
+      <TextField inputRef={inputRef} label="拼写答案" value={answer} onChange={event => setAnswer(event.target.value)}
         enterKeyHint="done" disabled={disabled} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} lang="en" />
       <Button type="submit" disabled={disabled}>提交答案</Button>
     </form>

@@ -48,6 +48,7 @@ export interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
   label?: string;
   hint?: string;
   error?: string;
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
 }
 
 export function TextArea({
@@ -56,6 +57,7 @@ export function TextArea({
   error,
   id,
   className,
+  textareaRef,
   ...props
 }: TextAreaProps) {
   const generatedId = useId();
@@ -68,7 +70,7 @@ export function TextArea({
           {label}
         </label>
       )}
-      <textarea id={fieldId} className={styles.textarea} {...props} />
+      <textarea ref={textareaRef} id={fieldId} className={styles.textarea} {...props} />
       {error ? (
         <p className={styles.error} role="alert">
           {error}

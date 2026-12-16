@@ -59,5 +59,11 @@ export function useConsolidationLaunch(onRefresh: () => void) {
     }
   }
 
-  return { launch, busy, retrying, error, blocked };
+  function reset() {
+    retry.current = null;
+    setRetrying(false);
+    setError(null);
+  }
+
+  return { launch, reset, busy, retrying, error, blocked };
 }

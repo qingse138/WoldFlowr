@@ -14,6 +14,10 @@ const layers: Layer[] = [];
 const owned = new Set<HTMLElement>();
 let observer: MutationObserver | undefined;
 
+export function hasOpenModalLayer(): boolean {
+  return layers.some((layer) => layer.options.current.modal !== false);
+}
+
 // Only the top layer determines the blocked background. Keep common ancestors'
 // siblings inert across transitions, and never release another owner's inert.
 function syncBackground() {
