@@ -392,7 +392,8 @@ describe('阶段五第三批：每日计划编辑器重构与首页今日巩固�
 
     // 2. 拼写页入口 -> 聚焦每日拼写目标
     const spellingView = renderApp('/spelling');
-    const editGoalBtn = await screen.findByRole('button', { name: '编辑每日拼写目标' });
+    await screen.findByText(/未设每日目标/);
+    const editGoalBtn = screen.getByRole('button', { name: '编辑每日拼写目标' });
     await waitFor(() => expect((editGoalBtn as HTMLButtonElement).disabled).toBe(false));
     await user.click(editGoalBtn);
     const spellingDialog = await screen.findByRole('dialog', { name: '每日计划' });

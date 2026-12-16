@@ -133,6 +133,8 @@ export function DailyPlanEditor({
   const hasPartialSavedRef = useRef(false);
   const generationBlockedRef = useRef(false);
   const pendingPostCommitVerifyRef = useRef(false);
+  const onPartialSavedRef = useRef(onPartialSaved);
+  onPartialSavedRef.current = onPartialSaved;
   const focusedInitialRef = useRef(false);
 
   const newWordInputRef = useRef<HTMLInputElement>(null);
@@ -242,7 +244,7 @@ export function DailyPlanEditor({
         if (pendingPostCommitVerifyRef.current) {
           pendingPostCommitVerifyRef.current = false;
           setPendingPostCommitVerify(false);
-          onPartialSaved?.();
+          onPartialSavedRef.current?.();
           setFeedback({
             kind: 'info',
             message: '已重新核对最新计划，刚才提交的修改已生效（未重复提交）。',
@@ -260,7 +262,7 @@ export function DailyPlanEditor({
         return { status: 'error', message };
       }
     },
-    [generation, enterGenerationBlocked, onPartialSaved],
+    [generation, enterGenerationBlocked],
   );
 
   useStudyRefresh(refresh);

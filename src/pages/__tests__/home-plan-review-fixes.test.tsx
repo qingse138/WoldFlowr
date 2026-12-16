@@ -683,7 +683,8 @@ describe('PR #20 独立审查定向修复回归测试（CE-1 至 CE-8）', () =>
 
     // 在拼写页打开编辑器，复现原始反例
     renderApp('/spelling');
-    const editBtn = await screen.findByRole('button', { name: '编辑每日拼写目标' });
+    await screen.findByText(/未设每日目标/);
+    const editBtn = screen.getByRole('button', { name: '编辑每日拼写目标' });
     await waitFor(() => expect((editBtn as HTMLButtonElement).disabled).toBe(false));
     await user.click(editBtn);
 
