@@ -1,7 +1,106 @@
-.editor { display: grid; gap: 16px; }
-.editor p { color: var(--text-2); font-size: 14px; }
-.editor [role=alert] { color: var(--warning); }
-.fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
-.fields button { padding: 10px 2px; border-radius: 12px; font-size: 14px; overflow-wrap: anywhere; }
-.fields strong { display: block; font-size: 16px; }
-.fields [aria-pressed=true] { background: var(--primary-tint); color: var(--primary); }
+.editor {
+  display: grid;
+  gap: 14px;
+}
+
+.meta {
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.fieldList {
+  display: grid;
+  gap: 12px;
+}
+
+.fieldCard {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--surface-2, var(--bg-2));
+  border: 1px solid var(--separator);
+}
+
+.fieldFocused {
+  border-color: var(--primary);
+}
+
+.fieldHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fieldStats {
+  font-size: 13px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.savedTag,
+.draftTag {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.savedTag {
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+
+.draftTag {
+  background: var(--warning-tint, rgba(217, 119, 6, 0.14));
+  color: var(--warning);
+}
+
+.alertBox,
+.partialBox,
+.infoBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.alertBox {
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--warning);
+}
+
+.partialBox {
+  background: rgba(217, 119, 6, 0.14);
+  color: var(--text);
+  border: 1px solid var(--warning);
+}
+
+.infoBox {
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+
+.footnote {
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.actions > button:first-child {
+  flex-shrink: 0;
+}

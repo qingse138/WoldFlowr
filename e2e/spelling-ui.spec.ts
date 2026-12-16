@@ -31,7 +31,7 @@ async function seed(page: Page, pages: PagesFixture) {
 async function setGoal(page: Page, target: number) {
   await page.getByRole('button', { name: '编辑每日拼写目标' }).click();
   await page.getByRole('spinbutton', { name: '每日拼写目标' }).fill(String(target));
-  await page.getByRole('button', { name: '保存目标' }).click();
+  await page.getByRole('button', { name: '保存计划' }).click();
   await expect(page.getByText(new RegExp(`已完成 \\d+ / ${target} 词`))).toBeVisible();
 }
 
@@ -60,7 +60,7 @@ test('日计划、逐字符反馈、提示刷新与退出、离线续练及全�
   await seed(page, pages);
   await page.goto(pages.url + '#/');
   await page.getByRole('button', { name: '修改今日新词计划' }).click();
-  const recallPlan = page.getByRole('dialog', { name: '修改今日新词目标' });
+  const recallPlan = page.getByRole('dialog', { name: '每日计划' });
   await recallPlan.getByLabel('今日新词目标').fill('7');
   await recallPlan.getByRole('button', { name: '保存计划' }).click();
   await expect(recallPlan).toHaveCount(0);

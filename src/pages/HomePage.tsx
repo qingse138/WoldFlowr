@@ -1,6 +1,8 @@
 import { PageTools } from '../components/PageTools';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
+import { now } from '../lib/clock';
+import { studyDateAt } from '../lib/study-day';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
@@ -29,6 +31,11 @@ import { useSettings } from '../hooks/useSettings';
 import { useWordbooks } from '../hooks/useWordbooks';
 import { isBackupReminderDue } from '../services/backup';
 import {
+  getConsolidationCandidates,
+  listResumableConsolidationSessions,
+} from '../services/consolidation-sessions';
+import { DataGenerationError, getDataGeneration, type DataGeneration } from '../services/data-generation';
+import {
   getHomeLearningData,
   listResumableRecallSessions,
   type HomeLearningData,
@@ -36,8 +43,9 @@ import {
 } from '../services/home-learning';
 import { RecallError } from '../services/recall-queue';
 import { getRecallSession, startRecallSession } from '../services/recall-sessions';
+import { getSettings } from '../services/settings';
 import { createWordbook, WordbookError } from '../services/wordbooks';
-import type { WordbookId } from '../types';
+import type { StudyDate, WordbookId } from '../types';
 import styles from './HomePage.module.css';
 
 type HomeQuery = { wordbookId: WordbookId | null; blocked: boolean };
@@ -52,6 +60,56 @@ type HomeRequest = {
   readAgain: boolean;
   promise: Promise<HomeLearningData | null>;
 };
+type ConsolidationQuery = {
+  wordbookId: WordbookId | null;
+  blocked: boolean;
+  generation: DataGeneration;
+  dayBoundary: number | undefined;
+};
+type ConsolidationRequest = {
+  query: ConsolidationQuery;
+  readAgain: boolean;
+  promise: Promise<void>;
+};
+type ConsolidationStatus =
+  | {
+      kind: 'loading';
+      query: ConsolidationQuery;
+    }
+  | {
+      kind: 'ready';
+      query: ConsolidationQuery;
+      studyDate: StudyDate;
+      candidateCount: number;
+      todayResumableCount: number;
+      pastResumableCount: number;
+    }
+  | {
+      kind: 'error';
+      query: ConsolidationQuery;
+      message: string;
+      reopen?: boolean;
+    };
+
+const MAX_CONSOLIDATION_MISMATCH_RETRIES = 2;
+
+function formatConsolidationSummary(status: Extract<ConsolidationStatus, { kind: 'ready' }>): string {
+  const { candidateCount, todayResumableCount, pastResumableCount } = status;
+  if (candidateCount === 0 && todayResumableCount === 0 && pastResumableCount === 0) {
+    return '今天还没有可巩固的单词';
+  }
+  const parts: string[] = [];
+  if (candidateCount > 0) {
+    parts.push(`可巩固 ${formatCount(candidateCount)} 词`);
+  }
+  if (todayResumableCount > 0) {
+    parts.push('有未完成的巩固轮次');
+  }
+  if (pastResumableCount > 0) {
+    parts.push('有往日未完成的巩固断点');
+  }
+  return parts.join(' · ');
+}
 
 const HOME_REFRESH_INTERVAL_MS = 30_000;
 async function withSettingsRetry<T>(operation: () => Promise<T>): Promise<T> {
@@ -88,6 +146,7 @@ export function HomePage() {
   const creatingRef = useRef(false);
 
   const [editing, setEditing] = useState<PlanField | null>(null);
+  const [consolidation, setConsolidation] = useState<ConsolidationStatus | null>(null);
 
   const activeId = currentBook?.id ?? null;
   const retention = settings?.desiredRetention;
@@ -97,17 +156,184 @@ export function HomePage() {
     () => ({ wordbookId: activeId, blocked: loading || switchingBook }),
     [activeId, loading, switchingBook, retention, dayBoundary, reviewAcross],
   );
+  const consolidationQuery = useMemo<ConsolidationQuery>(
+    () => ({ wordbookId: activeId, blocked: loading || switchingBook, generation, dayBoundary }),
+    [activeId, loading, switchingBook, generation, dayBoundary],
+  );
   const queryRef = useRef(homeQuery);
   queryRef.current = homeQuery;
+  const consolidationQueryRef = useRef(consolidationQuery);
+  consolidationQueryRef.current = consolidationQuery;
   const requestRef = useRef<HomeRequest | null>(null);
+  const consolidationRequestRef = useRef<ConsolidationRequest | null>(null);
+  const daySyncGuardRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
 
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      consolidationRequestRef.current = null;
     };
   }, []);
+
+  const fetchConsolidationStatus = useCallback(
+    (mode: 'refresh' | 'invalidate' = 'refresh'): Promise<void> => {
+      const query = consolidationQueryRef.current;
+      const targetBookId = query.wordbookId;
+      if (!aliveRef.current || query.blocked || switchingBookRef.current || !targetBookId) {
+        consolidationRequestRef.current = null;
+        if (aliveRef.current) setConsolidation(null);
+        return Promise.resolve();
+      }
+
+      if (mode === 'invalidate') {
+        setConsolidation({ kind: 'loading', query });
+      }
+
+      const pending = consolidationRequestRef.current;
+      if (pending?.query === query) {
+        if (mode === 'invalidate') pending.readAgain = true;
+        return pending.promise;
+      }
+
+      const ownsQuery = (): boolean =>
+        aliveRef.current &&
+        consolidationRequestRef.current === request &&
+        consolidationQueryRef.current === query &&
+        !switchingBookRef.current;
+
+      if (mode === 'refresh') {
+        setConsolidation((previous) =>
+          previous && previous.query === query && previous.kind === 'ready'
+            ? previous
+            : { kind: 'loading', query },
+        );
+      }
+
+      const request: ConsolidationRequest = {
+        query,
+        readAgain: false,
+        promise: Promise.resolve().then(async () => {
+          let mismatchRetries = 0;
+          try {
+            while (ownsQuery()) {
+              request.readAgain = false;
+              const [candidates, sessions] = await Promise.all([
+                getConsolidationCandidates(),
+                listResumableConsolidationSessions(),
+              ]);
+              // Post-read context & generation verification (captures silent restore / concurrent book switch).
+              const [liveSettings, liveGeneration] = await Promise.all([
+                getSettings(),
+                getDataGeneration(),
+              ]);
+              if (!ownsQuery()) return;
+              if (request.readAgain) continue;
+
+              if (candidates.generation !== query.generation || liveGeneration !== query.generation) {
+                throw new DataGenerationError('generation-changed');
+              }
+
+              const bookMismatch =
+                candidates.wordbookId !== targetBookId ||
+                liveSettings.activeWordbookId !== targetBookId;
+              const foreignSessionDetected = sessions.some(
+                (session) => session.wordbookId !== targetBookId,
+              );
+              const boundaryChanged =
+                query.dayBoundary !== undefined &&
+                liveSettings.dayBoundaryMinutes !== query.dayBoundary;
+              const expectedStudyDate = studyDateAt(now(), liveSettings.dayBoundaryMinutes);
+              const studyDateStale = candidates.studyDate !== expectedStudyDate;
+
+              let futureSessionDetected = false;
+              let todayResumableCount = 0;
+              let pastResumableCount = 0;
+              if (!foreignSessionDetected) {
+                for (const session of sessions) {
+                  if (session.studyDate > candidates.studyDate) {
+                    futureSessionDetected = true;
+                    break;
+                  }
+                  if (session.studyDate === candidates.studyDate) {
+                    todayResumableCount += 1;
+                  } else {
+                    pastResumableCount += 1;
+                  }
+                }
+              }
+
+              if (
+                bookMismatch ||
+                foreignSessionDetected ||
+                boundaryChanged ||
+                futureSessionDetected ||
+                studyDateStale
+              ) {
+                setConsolidation({ kind: 'loading', query });
+                if (bookMismatch) {
+                  await refresh();
+                  if (!ownsQuery()) return;
+                }
+                if (request.readAgain) continue;
+                if (mismatchRetries < MAX_CONSOLIDATION_MISMATCH_RETRIES) {
+                  mismatchRetries += 1;
+                  continue;
+                }
+                const missingBook =
+                  candidates.wordbookId === null || liveSettings.activeWordbookId === null;
+                setConsolidation({
+                  kind: 'error',
+                  query,
+                  message: missingBook
+                    ? '当前单词本已不存在，请刷新核对'
+                    : futureSessionDetected || boundaryChanged || studyDateStale
+                      ? '学习日上下文已变化，请重试'
+                      : '当前词本状态已变化，请重试',
+                });
+                return;
+              }
+
+              setConsolidation({
+                kind: 'ready',
+                query,
+                studyDate: candidates.studyDate,
+                candidateCount: candidates.items.length,
+                todayResumableCount,
+                pastResumableCount,
+              });
+              return;
+            }
+          } catch (err: unknown) {
+            if (!ownsQuery()) return;
+            if (err instanceof DataGenerationError) {
+              setConsolidation({
+                kind: 'error',
+                query,
+                message: '数据已恢复，请重新打开首页核对',
+                reopen: true,
+              });
+              return;
+            }
+            setConsolidation({
+              kind: 'error',
+              query,
+              message: describeError(err),
+            });
+          } finally {
+            if (consolidationRequestRef.current === request) {
+              consolidationRequestRef.current = null;
+            }
+          }
+        }),
+      };
+
+      consolidationRequestRef.current = request;
+      return request.promise;
+    },
+    [refresh],
+  );
 
   const fetchHomeData = useCallback((mode: 'refresh' | 'invalidate' = 'refresh') => {
     const query = queryRef.current;
@@ -180,14 +406,20 @@ export function HomePage() {
   }, [homeQuery, fetchHomeData]);
 
   useEffect(() => {
+    void fetchConsolidationStatus();
+  }, [consolidationQuery, fetchConsolidationStatus]);
+
+  useEffect(() => {
     const pollIfVisible = () => {
       if (document.visibilityState === 'visible') {
         void fetchHomeData();
+        void fetchConsolidationStatus('refresh');
       }
     };
     const refreshOnReturn = () => {
       if (document.visibilityState === 'visible') {
         void fetchHomeData('invalidate');
+        void fetchConsolidationStatus('invalidate');
       }
     };
     const timer = window.setInterval(pollIfVisible, HOME_REFRESH_INTERVAL_MS);
@@ -198,7 +430,7 @@ export function HomePage() {
       document.removeEventListener('visibilitychange', refreshOnReturn);
       window.removeEventListener('pageshow', refreshOnReturn);
     };
-  }, [fetchHomeData]);
+  }, [fetchHomeData, fetchConsolidationStatus]);
 
   const currentSnapshot = snapshot?.query === homeQuery ? snapshot : null;
   const homeData = currentSnapshot?.data ?? null;
@@ -206,6 +438,64 @@ export function HomePage() {
   const active = homeData?.wordbook ?? currentBook;
   const homeReady = Boolean(homeData) && pendingQuery !== homeQuery && !homeQuery.blocked;
   const canUseHomeData = () => homeReady && !switchingBookRef.current && requestRef.current?.query !== homeQuery;
+
+  const matchedConsolidation =
+    consolidation && consolidation.query === consolidationQuery ? consolidation : null;
+  const homeStudyDate = homeData?.plan.studyDate ?? null;
+  const consStudyDate = matchedConsolidation?.kind === 'ready' ? matchedConsolidation.studyDate : null;
+  const consolidationOlderThanHome = Boolean(
+    homeStudyDate && consStudyDate && consStudyDate < homeStudyDate,
+  );
+  const homeOlderThanConsolidation = Boolean(
+    homeStudyDate && consStudyDate && homeStudyDate < consStudyDate,
+  );
+
+  useEffect(() => {
+    if (consolidationOlderThanHome && homeStudyDate && consStudyDate) {
+      const key = `cons:${homeStudyDate}:${consStudyDate}`;
+      if (daySyncGuardRef.current !== key) {
+        daySyncGuardRef.current = key;
+        void fetchConsolidationStatus('invalidate');
+      }
+      return;
+    }
+    if (homeOlderThanConsolidation && homeStudyDate && consStudyDate) {
+      const key = `home:${homeStudyDate}:${consStudyDate}`;
+      if (daySyncGuardRef.current !== key) {
+        daySyncGuardRef.current = key;
+        void fetchHomeData('invalidate');
+      }
+      return;
+    }
+    if (homeStudyDate && consStudyDate && homeStudyDate === consStudyDate) {
+      daySyncGuardRef.current = null;
+    }
+  }, [
+    consolidationOlderThanHome,
+    homeOlderThanConsolidation,
+    homeStudyDate,
+    consStudyDate,
+    fetchConsolidationStatus,
+    fetchHomeData,
+  ]);
+
+  const currentConsolidation =
+    matchedConsolidation && !consolidationOlderThanHome ? matchedConsolidation : null;
+  const consolidationSummaryText =
+    currentConsolidation?.kind === 'ready'
+      ? formatConsolidationSummary(currentConsolidation)
+      : currentConsolidation?.kind === 'error'
+        ? currentConsolidation.reopen
+          ? '数据已恢复，请重新打开首页'
+          : currentConsolidation.message === '当前单词本已不存在，请刷新核对'
+            ? '当前单词本已不存在'
+            : '状态读取失败'
+        : '正在读取巩固状态…';
+  const showConsolidationRetry =
+    currentConsolidation?.kind === 'error' && !currentConsolidation.reopen;
+  const hasResumeCard = Boolean(
+    currentSnapshot && (currentSnapshot.resumable.length > 0 || currentSnapshot.resumeError),
+  );
   const handleSelectBook = trackAppWrite(async (bookId: WordbookId) => {
     switchingBookRef.current = true;
     setSwitchingBook(true);
@@ -323,7 +613,7 @@ export function HomePage() {
   });
 
   return (
-    <div className={styles.page}>
+    <div className={[styles.page, hasResumeCard ? styles.pageWide : ''].filter(Boolean).join(' ')}>
       <header className={styles.row}>
         {active ? <button type="button" className={styles.bookSwitcher} disabled={switchingBook}
           aria-label={`切换当前单词本：${active.name}`} onClick={() => setPickerOpen(true)}>
@@ -337,6 +627,7 @@ export function HomePage() {
       )}
 
       {!loading && active && (
+        <div className={hasResumeCard ? styles.mainGrid : styles.mainSingle}>
         <section className={styles.today}>
           <div className={styles.row}>
             <h1>今天</h1>
@@ -351,6 +642,17 @@ export function HomePage() {
             onClick={() => setEditing('reviewTarget')}>
             当前可复习 {available ? formatCount(available.review) : '…'} 词
           </button>
+          {plan && (
+            <p className={styles.planSummary}>
+              <span>
+                今日新词 {formatCount(plan.completed.new)} / {formatCount(plan.targets.newWordTarget)}（剩余 {formatCount(plan.remaining.new)}）
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                复习上限 {formatCount(plan.completed.review)} / {formatCount(plan.targets.reviewTarget)}（剩余 {formatCount(plan.remaining.review)}）
+              </span>
+            </p>
+          )}
           {homeData && <ReviewForecast home={homeData} />}
           {homeError && <InlineMessage tone="error">{homeError}
             <Button variant="plain" disabled={pendingQuery === homeQuery} onClick={() => void fetchHomeData()}>重新读取</Button>
@@ -358,9 +660,38 @@ export function HomePage() {
           {statusBanner && <p>{statusBanner}</p>}
           <Button fullWidth className={styles.start} disabled={!homeReady || startingStudy || action === 'none'}
             aria-busy={startingStudy || undefined} onClick={() => void handleStudyAction()}>{ctaLabel}</Button>
-          <button className={styles.consolidate} onClick={() => void navigate(consolidationPath, { state: consolidationFromHome })}>
-            今日巩固 <Icon name="chevronRight" size={18} />
-          </button>
+          <div className={styles.consolidateRow}>
+            <button
+              type="button"
+              className={styles.consolidate}
+              onClick={() => void navigate(consolidationPath, { state: consolidationFromHome })}
+            >
+              <span className={styles.consolidateMain}>
+                <span className={styles.consolidateTitle}>今日巩固</span>
+                <span
+                  className={
+                    currentConsolidation?.kind === 'error'
+                      ? styles.consolidateSummaryError
+                      : styles.consolidateSummary
+                  }
+                >
+                  {consolidationSummaryText}
+                </span>
+              </span>
+              <Icon name="chevronRight" size={18} />
+            </button>
+            {showConsolidationRetry && (
+              <Button
+                variant="plain"
+                compact
+                className={styles.consolidateRetry}
+                aria-label="重试读取今日巩固状态"
+                onClick={() => void fetchConsolidationStatus('invalidate')}
+              >
+                重试
+              </Button>
+            )}
+          </div>
           <button className={styles.progress} aria-label="词表" disabled={!homeReady}
             onClick={() => { if (canUseHomeData()) void navigate(bookPath(active.id)); }}>
             <span className={styles.row}>
@@ -374,46 +705,47 @@ export function HomePage() {
             </span>
           </button>
         </section>
-      )}
 
-      {currentSnapshot && (currentSnapshot.resumable.length > 0 || currentSnapshot.resumeError) && (
-        <Card className={styles.resumeCard}>
-          <section aria-labelledby="custom-recall-resume">
-            <h2 id="custom-recall-resume" className={styles.resumeTitle}>未完成的自选学习</h2>
-            {currentSnapshot.resumeError && (
-              <InlineMessage tone="error">
-                读取自选学习断点失败。{currentSnapshot.resumeError}
-              </InlineMessage>
-            )}
-            <ul className={styles.resumeList}>
-              {currentSnapshot.resumable.map((saved) => {
-                const label = saved.source === 'selected' ? '指定词学习' : '提前复习';
-                const pending = saved.pending.new + saved.pending.review + saved.pending.earlyReview;
-                return (
-                  <li key={saved.sessionId} className={styles.resumeRow}>
-                    <div className={styles.resumeCopy}>
-                      <strong>{label} · {saved.wordbookName}</strong>
-                      <span>
-                        {formatCount(pending)} 词待继续 · {formatDateTime(saved.updatedAt)}
-                        {saved.wordbookId !== active?.id ? ' · 需切回原单词本' : ''}
-                      </span>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      aria-label={`继续${label} · ${saved.wordbookName}`}
-                      disabled={!homeReady}
-                      onClick={() => {
-                        if (canUseHomeData()) void navigate(studyPath(saved.sessionId));
-                      }}
-                    >
-                      继续
-                    </Button>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        </Card>
+        {hasResumeCard && currentSnapshot && (
+          <Card className={styles.resumeCard}>
+            <section aria-labelledby="custom-recall-resume">
+              <h2 id="custom-recall-resume" className={styles.resumeTitle}>未完成的自选学习</h2>
+              {currentSnapshot.resumeError && (
+                <InlineMessage tone="error">
+                  读取自选学习断点失败。{currentSnapshot.resumeError}
+                </InlineMessage>
+              )}
+              <ul className={styles.resumeList}>
+                {currentSnapshot.resumable.map((saved) => {
+                  const label = saved.source === 'selected' ? '指定词学习' : '提前复习';
+                  const pending = saved.pending.new + saved.pending.review + saved.pending.earlyReview;
+                  return (
+                    <li key={saved.sessionId} className={styles.resumeRow}>
+                      <div className={styles.resumeCopy}>
+                        <strong>{label} · {saved.wordbookName}</strong>
+                        <span>
+                          {formatCount(pending)} 词待继续 · {formatDateTime(saved.updatedAt)}
+                          {saved.wordbookId !== active?.id ? ' · 需切回原单词本' : ''}
+                        </span>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        aria-label={`继续${label} · ${saved.wordbookName}`}
+                        disabled={!homeReady}
+                        onClick={() => {
+                          if (canUseHomeData()) void navigate(studyPath(saved.sessionId));
+                        }}
+                      >
+                        继续
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          </Card>
+        )}
+        </div>
       )}
 
       {!loading && active && progress && progress.total === 0 && (
@@ -506,8 +838,20 @@ export function HomePage() {
         </form>
       </Sheet>
 
-      {editing && <DailyPlanEditor initial={editing} recall={homeData?.plan} onClose={() => setEditing(null)}
-        onSaved={() => { setEditing(null); void fetchHomeData('invalidate'); }} />}
+      {editing && (
+        <DailyPlanEditor
+          initial={editing}
+          recall={homeData?.plan}
+          onClose={() => setEditing(null)}
+          onPartialSaved={() => {
+            void fetchHomeData('invalidate');
+          }}
+          onSaved={() => {
+            setEditing(null);
+            void fetchHomeData('invalidate');
+          }}
+        />
+      )}
     </div>
   );
 }

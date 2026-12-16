@@ -1,6 +1,7 @@
 import {
   useId,
   type InputHTMLAttributes,
+  type RefObject,
   type TextareaHTMLAttributes,
 } from 'react';
 import styles from './TextField.module.css';
@@ -9,6 +10,7 @@ export interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: string;
   hint?: string;
   error?: string;
+  inputRef?: RefObject<HTMLInputElement | null>;
 }
 
 export function TextField({
@@ -17,6 +19,7 @@ export function TextField({
   error,
   id,
   className,
+  inputRef,
   ...props
 }: TextFieldProps) {
   const generatedId = useId();
@@ -29,7 +32,7 @@ export function TextField({
           {label}
         </label>
       )}
-      <input id={fieldId} className={styles.input} {...props} />
+      <input ref={inputRef} id={fieldId} className={styles.input} {...props} />
       {error ? (
         <p className={styles.error} role="alert">
           {error}
