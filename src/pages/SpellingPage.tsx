@@ -18,9 +18,10 @@ import practice from '../components/StudyPractice.module.css';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefresh';
 import { useWordbooks } from '../hooks/useWordbooks';
 import { DataGenerationError, type DataGeneration } from '../services/data-generation';
+import { getActiveDictionaryVersion } from '../services/dictionary-init';
 import { listLearningWords } from '../services/learning-word-list';
 import {
   createSpellingRequestId, getSpellingCandidates, listResumableSpellingSessions, resumeSpellingSession,
@@ -100,7 +101,10 @@ export function SpellingPage() {
   const actionEpochRef = useRef(0);
   const retryRef = useRef<PendingAction | null>(null);
   const lastContextRef = useRef<ActionContext | null | undefined>(undefined);
-  const settledDictVersionRef = useRef<string | null | undefined>(undefined);
+  const loadingRef = useRef(true);
+  const readErrorRef = useRef<string | null>(null);
+  const [loadedDictVersion, setLoadedDictVersion] = useState<string | null | undefined>(undefined);
+  const handledDictVersionRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
     alive.current = true;
@@ -118,8 +122,11 @@ export function SpellingPage() {
 
   const refresh = useCallback(async () => {
     const id = ++sequence.current;
+    loadingRef.current = true;
     setLoading(true);
+    let dictVersionAtStart: string | null = null;
     try {
+      dictVersionAtStart = await getActiveDictionaryVersion().catch(() => null);
       const [candidates, list] = await Promise.all([getSpellingCandidates(options), listResumableSpellingSessions()]);
       if (candidates.generation !== generation || list.generation !== generation) throw new DataGenerationError('generation-changed');
       const book = candidates.wordbookId ? await getWordbook(candidates.wordbookId) : null;
@@ -143,8 +150,10 @@ export function SpellingPage() {
         setRetry(null);
         setActionError(null);
       }
+      setLoadedDictVersion(dictVersionAtStart);
       setData({ options, candidates, bookName: book?.name ?? null,
         sessions: list.sessions.filter(session => session.wordbookId === book?.id) });
+      readErrorRef.current = null;
       setReadError(null);
       setReadAfterSave(false);
     } catch (error) {
@@ -156,25 +165,38 @@ export function SpellingPage() {
         setActionError(null);
         setExpired(true);
       }
-      setReadError(describeSpellingError(error));
+      setLoadedDictVersion(prev => (prev === undefined ? dictVersionAtStart : prev));
+      const message = describeSpellingError(error);
+      readErrorRef.current = message;
+      setReadError(message);
     } finally {
-      if (id === sequence.current) setLoading(false);
+      if (id === sequence.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
   }, [generation, options]);
 
-  useStudyRefresh(refresh);
+  const refreshState: StudyRefreshState = data
+    ? data.candidates.wordbookId === null || data.bookName !== null
+      ? { status: 'ready', wordbookId: data.candidates.wordbookId, studyDate: data.candidates.plan.studyDate }
+      : { status: 'unmatched' }
+    : readError
+      ? { status: 'unmatched' }
+      : { status: 'loading' };
+  useStudyRefresh(refresh, refreshState);
 
   useEffect(() => {
-    if (dictionary.checking) return;
-    if (settledDictVersionRef.current === undefined) {
-      settledDictVersionRef.current = dictionary.activeVersion;
+    if (dictionary.checking || expired) return;
+    if (loadedDictVersion === undefined) return;
+    if (loadedDictVersion === dictionary.activeVersion) {
+      handledDictVersionRef.current = dictionary.activeVersion;
       return;
     }
-    if (settledDictVersionRef.current !== dictionary.activeVersion) {
-      settledDictVersionRef.current = dictionary.activeVersion;
-      void refresh();
-    }
-  }, [dictionary.checking, dictionary.activeVersion, refresh]);
+    if (handledDictVersionRef.current === dictionary.activeVersion) return;
+    handledDictVersionRef.current = dictionary.activeVersion;
+    void refresh();
+  }, [dictionary.checking, dictionary.activeVersion, loadedDictVersion, expired, refresh]);
   const bookId = data?.candidates.wordbookId ?? null;
   const ids = manual?.bookId === bookId ? manual.ids : noWords;
   const mismatched = selection === 'manual' && manual !== null && manual.bookId !== bookId;
@@ -185,7 +207,15 @@ export function SpellingPage() {
   const ready = data?.options === options && !loading && !readError;
 
   async function run(action: PendingAction) {
-    if (running.current || expired) return;
+    if (
+      running.current ||
+      expired ||
+      loadingRef.current ||
+      readErrorRef.current !== null ||
+      !sameActionContext(action.context, lastContextRef.current ?? null)
+    ) {
+      return;
+    }
     running.current = true;
     const myEpoch = actionEpochRef.current;
     const isCurrent = () => alive.current && myEpoch === actionEpochRef.current;
@@ -260,7 +290,7 @@ export function SpellingPage() {
           <Button variant="secondary" busy={loading} onClick={() => void refresh()}>重新读取</Button>}
         {actionError && <InlineMessage tone="error">{actionError}</InlineMessage>}
         {retry && <div className={styles.actions}>
-          <Button variant="secondary" busy={busy} disabled={expired} onClick={() => void run(retry)}>重试保存</Button>
+          <Button variant="secondary" busy={busy} disabled={expired || loading || Boolean(readError)} onClick={() => void run(retry)}>重试保存</Button>
           <Button variant="plain" disabled={busy} onClick={() => { retryRef.current = null; setRetry(null); setActionError(null); void refresh(); }}>取消重试</Button>
         </div>}
         {!data && loading && <p role="status" className={practice.loadingWrap}>正在读取拼写计划和断点…</p>}

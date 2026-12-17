@@ -12,7 +12,7 @@ import { NavBar } from '../components/NavBar';
 import practice from '../components/StudyPractice.module.css';
 import { WordbookPicker } from '../components/WordbookPicker';
 import { useConsolidationLaunch } from '../hooks/useConsolidationLaunch';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefresh';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useWordbooks } from '../hooks/useWordbooks';
 import {
@@ -92,7 +92,14 @@ export function ConsolidationPage() {
   }, [generation, syncContext, markGenerationExpired]);
 
   refreshRef.current = refresh;
-  useStudyRefresh(refresh);
+  const refreshState: StudyRefreshState = setup
+    ? setup.candidates.wordbookId === null || setup.bookName !== null
+      ? { status: 'ready', wordbookId: setup.candidates.wordbookId, studyDate: setup.candidates.studyDate }
+      : { status: 'unmatched' }
+    : error
+      ? { status: 'unmatched' }
+      : { status: 'loading' };
+  useStudyRefresh(refresh, refreshState);
   const counts = { new: 0, review: 0, all: setup?.candidates.items.length ?? 0 };
   for (const item of setup?.candidates.items ?? []) {
     for (const task of item.tasks) counts[task]++;

@@ -14,7 +14,7 @@ import { StudyRatingButtons } from '../components/StudyRatingButtons';
 import styles from '../components/StudyPractice.module.css';
 import { Tag } from '../components/Tag';
 import { getWordSpelling } from '../lib/word-identity';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefresh';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { usePresentationTimer } from '../hooks/usePresentationTimer';
@@ -118,7 +118,16 @@ function ConsolidationRound({ id }: { id: string }) {
     }
   }, [generation, id]);
 
-  useStudyRefresh(refresh);
+  const refreshState: StudyRefreshState = view
+    ? view.state === 'ready' || view.state === 'awaiting-continuation' || view.state === 'no-pending-words'
+      ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
+      : view.state === 'completed' || view.state === 'book-deleted'
+        ? { status: 'ready', studyDate: view.currentStudyDate }
+        : { status: 'unmatched' }
+    : readError
+      ? { status: 'unmatched' }
+      : { status: 'loading' };
+  useStudyRefresh(refresh, refreshState);
 
   function writeCheckpoint(view: ConsolidationView, run: CheckpointWrite['run']) {
     void refresh({ checkpoint: checkpointKey(view), run });

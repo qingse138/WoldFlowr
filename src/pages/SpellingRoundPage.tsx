@@ -11,8 +11,9 @@ import {
 import practice from '../components/StudyPractice.module.css';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefresh';
 import { DataGenerationError, type DataGeneration } from '../services/data-generation';
+import { getActiveDictionaryVersion } from '../services/dictionary-init';
 import {
   getSpellingHint, getSpellingRoundSnapshot, leaveSpellingSession, resumeSpellingSession,
   SpellingError, submitSpellingAnswer, type SpellingRoundSnapshot, type SpellingSessionView,
@@ -85,7 +86,10 @@ function SpellingRound({ id }: { id: string }) {
   const [writing, setWriting] = useState(false);
   const active = useRef(true);
   const locked = useRef(false);
+  const pendingRefresh = useRef(false);
   const readSequence = useRef(0);
+  const [loadedDictVersion, setLoadedDictVersion] = useState<string | null | undefined>(undefined);
+  const handledDictVersionRef = useRef<string | null | undefined>(undefined);
   const feedbackReference = useRef<FeedbackReference | null | undefined>(undefined);
   if (feedbackReference.current === undefined) {
     feedbackReference.current = restoreFeedbackReference(location?.feedback, id, generation);
@@ -93,6 +97,8 @@ function SpellingRound({ id }: { id: string }) {
   const view = snapshot?.view;
   const busy = reading || writing;
   const expired = notice?.kind === 'expired';
+  const expiredRef = useRef(expired);
+  expiredRef.current = expired;
   const blocked = busy || Boolean(readError) || expired;
   const shownFeedback = readError ? null : snapshot?.feedback;
   const savedAwaitingRead = notice?.kind === 'saved';
@@ -105,11 +111,15 @@ function SpellingRound({ id }: { id: string }) {
   const read = useCallback(async () => {
     const request = ++readSequence.current;
     const reference = feedbackReference.current;
+    pendingRefresh.current = false;
     setReading(true);
     setNotice(current => current?.kind === 'conflict' && current.synced ? { ...current, synced: false } : current);
+    let dictVersionAtStart: string | null = null;
     try {
+      dictVersionAtStart = await getActiveDictionaryVersion().catch(() => null);
       const next = await getSpellingRoundSnapshot(id, generation, reference?.operationId);
       if (request !== readSequence.current) return;
+      setLoadedDictVersion(dictVersionAtStart);
       if (reference === feedbackReference.current) {
         setSnapshot(next);
         if (reference && !next.feedback) {
@@ -131,12 +141,15 @@ function SpellingRound({ id }: { id: string }) {
     } catch (error) {
       if (request !== readSequence.current) return;
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        expiredRef.current = true;
+        pendingRefresh.current = false;
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
         setReadError(null);
       } else {
+        setLoadedDictVersion(prev => (prev === undefined ? dictVersionAtStart : prev));
         setReadError(describeSpellingError(error));
       }
     } finally {
@@ -145,22 +158,36 @@ function SpellingRound({ id }: { id: string }) {
   }, [id, generation]);
 
   const refresh = useCallback(() => {
-    if (!locked.current && !expired) void read();
-  }, [read, expired]);
-  useStudyRefresh(refresh);
-
-  const settledDictVersionRef = useRef<string | null | undefined>(undefined);
-  useEffect(() => {
-    if (dictionary.checking) return;
-    if (settledDictVersionRef.current === undefined) {
-      settledDictVersionRef.current = dictionary.activeVersion;
+    if (expiredRef.current || expired) return;
+    if (locked.current) {
+      pendingRefresh.current = true;
       return;
     }
-    if (settledDictVersionRef.current !== dictionary.activeVersion) {
-      settledDictVersionRef.current = dictionary.activeVersion;
-      refresh();
+    void read();
+  }, [read, expired]);
+
+  const refreshState: StudyRefreshState = view
+    ? view.state === 'ready' || view.state === 'quota-reached'
+      ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
+      : view.state === 'completed' || view.state === 'book-deleted'
+        ? { status: 'ready', studyDate: view.currentStudyDate }
+        : { status: 'unmatched' }
+    : readError
+      ? { status: 'unmatched' }
+      : { status: 'loading' };
+  useStudyRefresh(refresh, refreshState);
+
+  useEffect(() => {
+    if (dictionary.checking || expired) return;
+    if (loadedDictVersion === undefined) return;
+    if (loadedDictVersion === dictionary.activeVersion) {
+      handledDictVersionRef.current = dictionary.activeVersion;
+      return;
     }
-  }, [dictionary.checking, dictionary.activeVersion, refresh]);
+    if (handledDictVersionRef.current === dictionary.activeVersion) return;
+    handledDictVersionRef.current = dictionary.activeVersion;
+    refresh();
+  }, [dictionary.checking, dictionary.activeVersion, loadedDictVersion, expired, refresh]);
 
   function saveFeedbackReference(reference: FeedbackReference | null) {
     feedbackReference.current = reference;
@@ -175,22 +202,27 @@ function SpellingRound({ id }: { id: string }) {
   }
 
   async function write(action: Write) {
-    if (locked.current || expired) return;
+    if (locked.current || expiredRef.current || expired) return;
     locked.current = true;
     readSequence.current++;
     setReading(false);
     setWriting(true);
     setNotice(null);
+    let exited = false;
     try {
       await action.run();
       if (!active.current) return;
-      if (!action.exits) {
+      if (action.exits) {
+        exited = true;
+      } else {
         setNotice({ kind: 'saved', submitsAnswer: action.submitsAnswer === true });
         await read();
       }
     } catch (error) {
       if (!active.current) return;
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        expiredRef.current = true;
+        pendingRefresh.current = false;
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
         feedbackReference.current = null;
@@ -207,6 +239,10 @@ function SpellingRound({ id }: { id: string }) {
     } finally {
       locked.current = false;
       if (active.current) setWriting(false);
+      if (pendingRefresh.current && active.current && !exited && !expiredRef.current) {
+        pendingRefresh.current = false;
+        void read();
+      }
     }
   }
 
