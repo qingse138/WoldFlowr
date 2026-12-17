@@ -146,8 +146,21 @@ function SpellingRound({ id }: { id: string }) {
 
   const refresh = useCallback(() => {
     if (!locked.current && !expired) void read();
-  }, [read, expired, dictionary.activeVersion]);
+  }, [read, expired]);
   useStudyRefresh(refresh);
+
+  const settledDictVersionRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (dictionary.checking) return;
+    if (settledDictVersionRef.current === undefined) {
+      settledDictVersionRef.current = dictionary.activeVersion;
+      return;
+    }
+    if (settledDictVersionRef.current !== dictionary.activeVersion) {
+      settledDictVersionRef.current = dictionary.activeVersion;
+      refresh();
+    }
+  }, [dictionary.checking, dictionary.activeVersion, refresh]);
 
   function saveFeedbackReference(reference: FeedbackReference | null) {
     feedbackReference.current = reference;

@@ -120,26 +120,5 @@
 }
 
 .linkButton {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  min-height: var(--touch);
-  padding: 0 var(--space-4);
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--border-subtle);
-  color: var(--text);
-  font-size: var(--text-body);
-  font-weight: 600;
   text-decoration: none;
-  transition: opacity 120ms ease;
-}
-
-.linkButton:hover {
-  opacity: 0.9;
-}
-
-.linkButton:active {
-  opacity: 0.78;
 }

@@ -250,7 +250,7 @@
 1. **背诵模块（`RecallSummaryPage`、`RecallWorkspace`、`QuickNoteSheet`、`StudyCard`、`RecallStudyPage`）**：
    - 总结页保留「继续学习」「返回首页」，新增纯导航零写入的「今日巩固」「拼写练习」入口；针对异本、已删除起始词本（含已完成会话通过只读 `getWordbook` 核实）及历史学习日展示清晰上下文提示。
    - 本轮词表严格区分当前词、真实已答词与尚未作答词，展开后按每批 20 词按需加载已答词简短释义，重复当前词未翻面前严格隔离释义与详情入口；词条查看通过 `Sheet` + `WordDetail` 弹层实现，关闭后保持当前题目、翻面状态、学习断点与原 `operationId`；词条读取失败仅在列表项局部报错与重试，不阻塞正常背诵。
-   - 翻面后提供 `QuickNoteSheet` 轻量笔记编辑，保留原笔记文本及自定义例句、不推进队列、无修改零写入、失败保留草稿重试、绑定原 `WordId` 与代次、切词/离页自动卸载防错写、写前核对最新笔记快照防止覆盖他页未修改字段、恢复后代次失效拒绝写入。
+   - 翻面后提供 `QuickNoteSheet` 轻量笔记编辑，保留原笔记文本及自定义例句、不推进队列、无修改零写入、失败保留草稿重试、绑定原 `WordId` 与代次、切词/离页自动卸载防错写；保存前与删除冲突重读后均顺序复核 `getDataGeneration()`（优先于普通笔记冲突，防止无广播恢复将新代次笔记刷入旧卡片），删除冲突重读失败保留原快照与父卡片并提供只读重试，不伪造空笔记。写前快照比对仅降低非并发陈旧写入，并非完整的并发覆盖保护（见下方 `NOTE-P1-1`）。
    - 桌面键盘快捷键支持空格翻面与 `1`–`4` 评分（直接调用既有 `handleRate`），在输入框/文本域/可编辑区、笔记编辑、任意顶层模态（`hasOpenModalLayer()` + `[aria-modal="true"]`）、窄屏词表抽屉、提交中、保存后重读失败、代次失效、未翻面、组合输入、按键重复及按钮原生焦点下全部安全屏蔽。
 2. **拼写模块（`SpellingPage`、`SpellingRoundPage`、`SpellingPresentation`、`spelling-ui.ts`）**：
    - 首页目标为 0 时顶部清晰展示「未设每日目标」，明确区分未设目标、每日目标已完成、所选范围无候选词与存在未完成轮次；统一词本下拉切换样式并复用 `WordbookPicker` 与安全切本流程。
@@ -263,13 +263,16 @@
 
 ### 非阻塞技术债与第八批接口缺口登记
 
+- **PR #21 独立审查实证技术债（列入第八批优先处理，本轮未修改 `saveWordNote` 公共接口或核心服务）**：
+  - `NOTE-P1-1`：笔记保存缺少事务内乐观锁，存在同代次并发覆盖风险（独立反例 CE-6 实证 `getWordDetails` 与 `saveWordNote` 之间存在竞争窗口，可能整条覆盖另一标签页刚修改的笔记或例句；写前快照校验不能替代事务内并发控制，建议第八批评估 `expected?: WordNote | null` 事务内比较）。
 - **PR #20 复验非阻塞技术债（仅登记，本轮未修改每日计划模块）**：
   - `PLAN-P3-1`：计划保存后代次复核失败，随后跨日或他页修改，重新读取成功后的固定提示文案不够精确；实际数据正确且无额外写入。
+  - 同时继续保留既有 `IMPORT-P3-1` 等已登记技术债。
 - **因现有核心接口边界延期至第八批的功能（未修改核心服务、未伪造数据）**：
-  1. 本轮拼错词 `WordId` 集合只读接口（拼写总结一键重练本轮错词延期）。
-  2. 拼写轮次真实已答集合只读接口（`SpellingSession.queue.slice(0, position)` 含跳过/失效项，暂不新增不可靠的拼写回顾栏）。
-  3. 今日巩固轮次真实已评分 `WordId` 集合只读接口（巩固词表当前采用契约安全的待办与退出说明展示）。
-  4. `saveWordNote` 事务内 `expected?: WordNote | null` 乐观锁参数（当前前端通过写前快照校验阻断跨页覆盖，严格事务内 CAS 留待第八批确认）。
+  1. `NOTE-P1-1`：`saveWordNote` 事务内 `expected?: WordNote | null` 乐观锁比较（第八批优先处理）。
+  2. 本轮拼错词 `WordId` 集合只读接口（拼写总结一键重练本轮错词延期）。
+  3. 拼写轮次真实已答集合只读接口（`SpellingSession.queue.slice(0, position)` 含跳过/失效项，暂不新增不可靠的拼写回顾栏）。
+  4. 今日巩固轮次真实已评分 `WordId` 集合只读接口（巩固词表当前采用契约安全的待办与退出说明展示）。
   5. 放弃或删除未完成拼写/巩固轮次写接口、拼写状态重置接口。
 
 ### 生产构建截图索引（20 张，5 视口 + 深色模式，0 报错、0 横向溢出）
@@ -285,12 +288,12 @@
 | 今日巩固（选择页 / 宽屏练习+词表 / 总结） | `390x844-consolidation-home.png`、`1180x820-consolidation-wide-round.png`、`390x844-consolidation-summary.png` |
 | 拼写（目标为0首页 / 多端答题 / 反馈 / 总结浅深色） | `390x844-spelling-home-zero-target.png`、`390x844-spelling-question.png`、`820x1180-spelling-question.png`、`1440x900-spelling-question.png`、`390x844-spelling-feedback.png`、`390x844-spelling-summary.png`、`390x844-spelling-summary-dark.png` |
 
-### 自动化验证结果
+### 自动化验证结果（含 PR #21 七项定向修复复验）
 
-- **Vitest 单元与集成测试**：`npm test` 全部通过（51 个测试文件 **404/404 通过**，保留原 397 项 + 新增 7 项确定性回归）。
+- **Vitest 单元与集成测试**：`npm test` 连续运行三次全部通过（每次均 **52 文件 410/410 通过**，保留全部原 404 项 + 新增 6 组 CE-1 至 CE-5、P3-2、P3-3 确定性回归）。
 - **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + Service Worker precache 13 项）通过。
 - **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**。
 - **生产 PWA 双端回归（Chromium + WebKit）**：
-  - `e2e/study-experience-refinement.spec.ts` **双端 6/6 通过**（Chromium 3/3、WebKit 3/3，0 失败、0 跳过），真实 IndexedDB 逐表核对 13 张用户逻辑表与持久代次（纯导航/词表展开/无效快捷键零写入、合法笔记仅写 `wordNotes`、三模块评分与统计完全隔离）。
-  - `e2e/phase5-ui.spec.ts` **双端 20/20 通过**（Chromium 10/10、WebKit 10/10，0 失败、0 跳过）。
+  - `e2e/study-experience-refinement.spec.ts` **双端 8/8 通过**（Chromium 4/4、WebKit 4/4，0 失败、0 跳过），真实 IndexedDB 逐表核对 13 张用户逻辑表与持久代次（纯导航/词表展开/无效快捷键零写入、合法笔记仅写 `wordNotes`、三模块评分与统计完全隔离、巩固总结次级按钮计算样式全等、背诵总结异本主按钮「学习当前任务」零写入）。
+  - `e2e/phase5-ui.spec.ts` `UI-P1-1` 模态与抽屉隔离 **双端 8/8 通过**（Chromium 4/4、WebKit 4/4，原全量 20/20 通过）。
 - **生产 PWA Chromium 跨模块回归**：`e2e/spelling-ui.spec.ts` **20/20**、`e2e/consolidation-ui.spec.ts` **7/7** 均通过（0 失败、0 跳过）。

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
+import buttonStyles from '../components/Button.module.css';
 import { Card } from '../components/Card';
 import {
   consolidationPath, describeConsolidationError, orderLabels, selectionLabels,
@@ -81,7 +82,12 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
             {launch.retrying ? '重试开始新一轮' : '开始新一轮'}
           </Button>
         )}
-        <Link to={consolidationPath} replace state={state} className={styles.linkButton}>
+        <Link
+          to={consolidationPath}
+          replace
+          state={state}
+          className={`${buttonStyles.button} ${buttonStyles.secondary} ${buttonStyles.fullWidth} ${styles.linkButton}`}
+        >
           返回今日巩固
         </Link>
         <Button variant="secondary" fullWidth onClick={() => void navigate('/')}>

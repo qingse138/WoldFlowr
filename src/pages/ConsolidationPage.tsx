@@ -54,6 +54,10 @@ export function ConsolidationPage() {
     };
   }, []);
 
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
+  const launch = useConsolidationLaunch(() => void refreshRef.current());
+  const { syncContext, markGenerationExpired } = launch;
+
   const refresh = useCallback(async () => {
     const id = ++query.current;
     setLoading(true);
@@ -63,21 +67,32 @@ export function ConsolidationPage() {
       if (candidates.generation !== generation) throw new DataGenerationError('generation-changed');
       const book = candidates.wordbookId ? await getWordbook(candidates.wordbookId) : null;
       if (id === query.current) {
-        setSetup({ candidates, bookName: book?.name ?? null,
-          sessions: sessions.filter(session => session.wordbookId === book?.id) });
+        const nextContextKey =
+          book && candidates.wordbookId === book.id
+            ? `${book.id}::${candidates.studyDate}::${candidates.generation}`
+            : null;
+        syncContext(nextContextKey);
+        setSetup({
+          candidates,
+          bookName: book?.name ?? null,
+          sessions: sessions.filter(session => session.wordbookId === book?.id),
+        });
       }
     } catch (reason) {
       if (id === query.current) {
+        if (reason instanceof DataGenerationError && reason.code === 'generation-changed') {
+          markGenerationExpired();
+        }
         setSetup(null);
         setError(describeConsolidationError(reason));
       }
     } finally {
       if (id === query.current) setLoading(false);
     }
-  }, [generation]);
+  }, [generation, syncContext, markGenerationExpired]);
 
+  refreshRef.current = refresh;
   useStudyRefresh(refresh);
-  const launch = useConsolidationLaunch(() => void refresh());
   const counts = { new: 0, review: 0, all: setup?.candidates.items.length ?? 0 };
   for (const item of setup?.candidates.items ?? []) {
     for (const task of item.tasks) counts[task]++;
@@ -97,7 +112,23 @@ export function ConsolidationPage() {
           <Button variant="secondary" onClick={() => void refresh()}>重新读取</Button>
         </>}
         {!setup && loading && <p role="status" className={practice.loadingWrap}>正在读取今日候选和断点…</p>}
-        {setup && !setup.bookName && <InlineMessage tone="warning">请先在<Link to="/">首页</Link>选择单词本。</InlineMessage>}
+        {!setup && !loading && !error && (
+          <div className={styles.stack}>
+            <InlineMessage tone="warning">未能获取当前单词本的今日巩固状态，请重新读取。</InlineMessage>
+            <Button variant="secondary" onClick={() => void refresh()}>重新读取</Button>
+          </div>
+        )}
+        {setup && !setup.bookName && (
+          <div className={styles.stack}>
+            <InlineMessage tone="warning">
+              当前没有可用的单词本。请先在<Link to="/">首页</Link>或<Link to="/books">单词本</Link>创建或选择单词本。
+            </InlineMessage>
+            <div className={styles.row}>
+              <Button variant="secondary" disabled={disabled} onClick={() => setPickerOpen(true)}>切换词本</Button>
+              <Button variant="plain" disabled={disabled} onClick={() => void refresh()}>重新读取</Button>
+            </div>
+          </div>
+        )}
         {setup && setup.bookName && <>
           <div className={styles.bookHeader}>
             <button
@@ -127,8 +158,11 @@ export function ConsolidationPage() {
               event.preventDefault();
               const { studyDate, wordbookId, generation: snapshotGeneration } = setup.candidates;
               if (!wordbookId || disabled || (!launch.retrying && !counts[selection])) return;
-              void launch.launch(requestId => startConsolidationSession({ wordbookId, studyDate, selection, order },
-                snapshotGeneration, requestId));
+              const contextKey = `${wordbookId}::${studyDate}::${snapshotGeneration}`;
+              void launch.launch(
+                requestId => startConsolidationSession({ wordbookId, studyDate, selection, order }, snapshotGeneration, requestId),
+                contextKey,
+              );
             }}>
               <fieldset className={styles.options} disabled={disabled || launch.retrying}>
                 <legend>练习范围</legend>
@@ -165,14 +199,23 @@ export function ConsolidationPage() {
         emptyHint="请先在单词本页面创建词本。"
         onClose={() => setPickerOpen(false)}
         onSelect={async (book) => {
+          try {
+            await selectActive(book.id);
+          } catch (switchErr: unknown) {
+            // Keep existing UI actionable; re-read actual live wordbook state in case the
+            // current book also changed or was deleted while switching failed.
+            if (alive.current) {
+              void refresh();
+            }
+            throw switchErr;
+          }
+          if (!alive.current) return;
           query.current++;
           launch.reset();
           setSetup(null);
           setError(null);
-          await selectActive(book.id);
-          if (alive.current) {
-            void refresh();
-          }
+          setLoading(true);
+          void refresh();
         }}
       />
     </>

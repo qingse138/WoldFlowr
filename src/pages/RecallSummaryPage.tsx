@@ -204,6 +204,11 @@ export function RecallSummaryPage() {
   const hasImmediateNextWork =
     canResumeSession || (!originBookDeleted && Boolean(homeData && homeData.action !== 'none'));
 
+  const primaryActionLabel =
+    canResumeSession || (isSessionCompleted && !isOtherBook && !isHistoricalDay)
+      ? '继续学习'
+      : '学习当前任务';
+
   let followUpContextNote: string | null = null;
   if (originBookDeleted || isOtherBook || isHistoricalDay) {
     const reasons: string[] = [];
@@ -218,7 +223,11 @@ export function RecallSummaryPage() {
     const activeBookHint = homeData?.wordbook
       ? `当前单词本「${homeData.wordbook.name}」`
       : '当前所选单词本';
-    followUpContextNote = `${reasons.join('，')}。下方「今日巩固」和「拼写练习」仅前往对应页面，将按${activeBookHint}与当前学习日（${summary.todayPlan.studyDate}）展示，不会自动切换词本或开始新轮次。`;
+    if (hasImmediateNextWork && !canResumeSession) {
+      followUpContextNote = `${reasons.join('，')}。下方「${primaryActionLabel}」、「今日巩固」和「拼写练习」均指向${activeBookHint}与当前学习日（${summary.todayPlan.studyDate}），不会自动切换回原词本；「今日巩固」和「拼写练习」仅前往对应页面，不会自动开始新轮次。`;
+    } else {
+      followUpContextNote = `${reasons.join('，')}。下方「今日巩固」和「拼写练习」仅前往对应页面，均指向${activeBookHint}与当前学习日（${summary.todayPlan.studyDate}），不会自动切换词本或开始新轮次。`;
+    }
   }
 
   const continueTargetPath = canResumeSession
@@ -392,7 +401,7 @@ export function RecallSummaryPage() {
               fullWidth
               onClick={() => void navigate(continueTargetPath)}
             >
-              {canResumeSession || isSessionCompleted ? '继续学习' : '学习当前任务'}
+              {primaryActionLabel}
             </Button>
           )}
           <div className={styles.followUpRow}>

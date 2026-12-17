@@ -273,3 +273,59 @@ test('今日巩固：切本失效旧上下文、统一顶栏与安全词表、�
   ]);
   expect(rows(afterConsolidation, 'consolidationRatings')).toHaveLength(2);
 });
+
+test('PR #21 定向复验：巩固总结次级按钮样式一致、背诵总结异本主按钮文案及零写入核验', async ({
+  page,
+  pages,
+}) => {
+  await setupBookWithWords(page, pages, '原词本', 'abandon');
+  await createNamedBook(page, pages, '目标词本', 'ability');
+
+  // 1. 完成「原词本」1 词背诵并进入总结
+  await go(page, pages);
+  await button(page, '开始背词').click();
+  await expect(page.getByRole('heading', { name: 'abandon' })).toBeVisible();
+  await button(page, '显示释义').click();
+  await button(page, /^熟练/).click();
+  await expect(page.getByText('本轮学习完成')).toBeVisible();
+  const summaryHash = new URL(page.url()).hash;
+
+  // 2. 完成今日巩固并核验「返回今日巩固」与「返回首页」视觉样式（背景与文字色）完全一致
+  await button(page, '今日巩固').click();
+  await button(page, '开始练习').click();
+  await expect(page.getByRole('heading', { name: 'abandon' })).toBeVisible();
+  await button(page, '显示释义').click();
+  await button(page, /^熟练/).click();
+  await expect(page.getByRole('heading', { name: '巩固练习总结' })).toBeVisible();
+
+  const backConsolidation = page.getByRole('link', { name: '返回今日巩固' });
+  const backHome = button(page, '返回首页');
+  const [linkStyle, btnStyle] = await Promise.all([
+    backConsolidation.evaluate((el) => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color, radius: s.borderRadius };
+    }),
+    backHome.evaluate((el) => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color, radius: s.borderRadius };
+    }),
+  ]);
+  expect(linkStyle).toEqual(btnStyle);
+
+  // 3. 切换当前学习本为「目标词本」，重新打开「原词本」已完成总结 -> 主按钮为「学习当前任务」，零写入
+  await button(page, '返回首页').click();
+  await button(page, /切换当前单词本/).click();
+  const homePicker = page.getByRole('dialog', { name: '切换当前单词本' });
+  await homePicker.getByRole('option', { name: /目标词本/ }).click();
+  await expect(homePicker).toHaveCount(0);
+
+  const beforeSummary = await readLearningData(page);
+  await page.goto(pages.url + summaryHash);
+  await expect(page.getByText('本轮学习完成')).toBeVisible();
+  await expect(button(page, '学习当前任务')).toBeVisible();
+  await expect(button(page, '继续学习')).toHaveCount(0);
+  await expect(
+    page.getByText(/「学习当前任务」、「今日巩固」和「拼写练习」均指向当前单词本「目标词本」/),
+  ).toBeVisible();
+  await assertUnchanged(page, beforeSummary);
+});
