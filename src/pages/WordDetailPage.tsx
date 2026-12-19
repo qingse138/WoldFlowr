@@ -827,31 +827,38 @@ export function WordDetail({
 
       // Pre-write freshness & generation verification (business read first, then persisted generation).
       // Any verification read failure keeps the original note & user draft intact and blocks writes.
+      // When verified unchanged, proceed with the confirmed save even if the page unmounted mid-flight,
+      // while suppressing all UI state updates/toasts if the note session is no longer active.
       const verified = await readVerifiedLatestNote(targetWordId, generation);
-      if (isStaleSession()) return;
       if (verified.kind === 'generation-changed') {
-        setNoteConflict(null);
-        setNoteGenerationExpired(true);
-        setNoteError(new DataGenerationError('generation-changed').message);
+        if (!isStaleSession()) {
+          setNoteConflict(null);
+          setNoteGenerationExpired(true);
+          setNoteError(new DataGenerationError('generation-changed').message);
+        }
         return;
       }
       if (verified.kind === 'error') {
-        setNoteConflict({ kind: 'read-failed', message: verified.message });
-        setNoteError(
-          `无法核对最新笔记与数据状态：${verified.message}。已保留原笔记与当前草稿，未执行写入，请点击「重新读取最新笔记」进行只读核对。`,
-        );
+        if (!isStaleSession()) {
+          setNoteConflict({ kind: 'read-failed', message: verified.message });
+          setNoteError(
+            `无法核对最新笔记与数据状态：${verified.message}。已保留原笔记与当前草稿，未执行写入，请点击「重新读取最新笔记」进行只读核对。`,
+          );
+        }
         return;
       }
       if (!sameNoteSnapshot(verified.note, expectedNote)) {
-        setNoteConflict({ kind: 'loaded', note: verified.note });
-        setDetails((prev) =>
-          prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
-        );
-        setNoteError(
-          verified.note === null
-            ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认后再继续编辑。'
-            : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请先加载最新笔记后再重新编辑。',
-        );
+        if (!isStaleSession()) {
+          setNoteConflict({ kind: 'loaded', note: verified.note });
+          setDetails((prev) =>
+            prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
+          );
+          setNoteError(
+            verified.note === null
+              ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认后再继续编辑。'
+              : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请先加载最新笔记后再重新编辑。',
+          );
+        }
         return;
       }
 
