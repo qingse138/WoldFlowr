@@ -152,6 +152,7 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   await button(page, '添加笔记').click();
   await page.getByRole('textbox', { name: '笔记', exact: true }).fill('4B 组合用例个人笔记');
   await button(page, '保存笔记').click();
+  await expect(button(page, '删除笔记')).toBeVisible();
   await expect(page.getByText('4B 组合用例个人笔记', { exact: true })).toBeVisible();
   const noted = await readLearningData(page);
   expectTransition(second, noted, ['wordNotes']);

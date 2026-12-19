@@ -1,16 +1,28 @@
 .page {
   max-width: var(--content-max);
   margin: 0 auto;
-  padding: var(--space-4) max(16px, var(--safe-right)) 0 max(16px, var(--safe-left));
+  padding: var(--space-4) max(16px, var(--safe-right)) var(--space-6) max(16px, var(--safe-left));
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
 }
 
-.headerCard {
+.pageEmbedded {
+  padding: var(--space-2) 0 var(--space-4);
+}
+
+.heroBlock {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-2);
+  padding: var(--space-1) 2px;
+}
+
+.wordHeadRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
 
 .word {
@@ -30,22 +42,9 @@
   color: var(--text-2);
 }
 
-.phoneticLabel {
-  flex-shrink: 0;
-  font-size: var(--text-caption);
-  font-weight: 600;
-  color: var(--text-3);
-}
-
 .phoneticText {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.tagsRow {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .sectionCard {
@@ -54,10 +53,47 @@
   gap: var(--space-4);
 }
 
+.meaningGroup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.meaningGroupDivided {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--separator);
+}
+
+.meaningFields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.subGroupTitle {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.supplementalBlock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
 .sectionHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.headActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-2);
 }
 
@@ -123,21 +159,39 @@
   background: var(--surface-2);
   border: 1px solid var(--border-subtle);
   font-size: var(--text-footnote);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .inflectionLabel {
   color: var(--text-2);
+  flex-shrink: 0;
 }
 
 .inflectionForm {
   color: var(--text);
   font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.tagsRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .inlineActions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+.inlineRetryRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
 }
 
 .noteText {
@@ -164,6 +218,19 @@
   overflow-wrap: anywhere;
 }
 
+.noteFootRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.noteUpdated {
+  font-size: var(--text-caption);
+  color: var(--text-3);
+}
+
 .noteForm {
   display: flex;
   flex-direction: column;
@@ -173,13 +240,14 @@
 .emptyHint {
   font-size: var(--text-subhead);
   color: var(--text-2);
+  line-height: 1.5;
 }
 
 .bottomActions {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  padding-top: var(--space-2);
+  padding-top: var(--space-1);
 }
 
 .loadingWrap {
@@ -199,19 +267,35 @@
   font-size: var(--text-footnote);
 }
 
-.statusPair {
+.statusCardsGrid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: var(--space-3);
 }
 
-.statusItem {
+.statusPanel {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
+  gap: var(--space-3);
+  padding: var(--space-3);
   border-radius: 14px;
   background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.statusPanelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.statusPanelTitle {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--text);
 }
 
 .statusTags {
@@ -229,20 +313,22 @@
 .metricsGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 8px;
 }
 
 .metricCell {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: var(--surface-2);
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
 }
 
 .metricVal {
-  font-size: var(--text-subhead);
+  font-size: var(--text-footnote);
   font-weight: 600;
   color: var(--text);
   overflow-wrap: anywhere;
@@ -251,7 +337,7 @@
 .fsrsDisclosure {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 
 .fsrsToggle {
@@ -262,7 +348,7 @@
   min-height: var(--touch);
   padding: 0 14px;
   border-radius: var(--radius-control);
-  background: var(--surface-2);
+  background: var(--surface);
   border: 1px solid var(--border-subtle);
   color: var(--primary);
   font-size: var(--text-footnote);
@@ -272,17 +358,32 @@
 .fsrsGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 8px;
 }
 
 .fsrsItem {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 8px 12px;
-  border-radius: 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
   border: 1px solid var(--border-subtle);
-  background: var(--surface-2);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.historySection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--separator);
+}
+
+.historyHeader {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
 }
 
 .historyBlock {
@@ -290,7 +391,13 @@
   flex-direction: column;
   gap: 10px;
   padding-top: var(--space-2);
-  border-top: 1px solid var(--separator);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.historyTitle {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--text-2);
 }
 
 .historyList {
@@ -342,4 +449,11 @@
   display: flex;
   justify-content: center;
   padding-top: 4px;
+}
+
+@media (max-width: 360px) {
+  .metricsGrid,
+  .fsrsGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
