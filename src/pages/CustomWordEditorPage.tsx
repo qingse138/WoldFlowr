@@ -48,6 +48,11 @@ type SaveResult =
       message: string;
     }
   | {
+      kind: 'word-missing';
+      word: string;
+      message: string;
+    }
+  | {
       kind: 'refresh-failed';
       wordId: WordId;
       word: string;
@@ -194,11 +199,40 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
   function showSaveError(err: unknown) {
     if (!aliveRef.current) return;
     if (err instanceof DataGenerationError) {
+      setRetryPickerOpen(false);
       setSaveResult({ kind: 'reload', message: err.message });
       return;
     }
     setEditConflict(err instanceof DictionaryError && err.code === 'CUSTOM_WORD_CHANGED');
     setError(describeError(err));
+  }
+
+  function buildJoinFailureResult(
+    err: unknown,
+    wordId: WordId,
+    savedWord: string,
+    targetBook: Wordbook,
+  ): SaveResult {
+    if (err instanceof WordbookError && err.code === 'word-not-found') {
+      setRetryPickerOpen(false);
+      return {
+        kind: 'word-missing',
+        word: savedWord,
+        message: `词条「${savedWord}」已不存在，可能已在其他页面被删除，无法继续加入单词本。`,
+      };
+    }
+    const targetMissing = err instanceof WordbookError && err.code === 'wordbook-not-found';
+    if (targetMissing) {
+      void refresh();
+    }
+    return {
+      kind: 'join-failed',
+      wordId,
+      word: savedWord,
+      targetBook,
+      targetMissing,
+      message: `词条已保存。加入「${targetBook.name}」失败。${describeError(err)}`,
+    };
   }
 
   const commitSave = trackAppWrite(async (spelling: string, ownsLock = false) => {
@@ -230,19 +264,7 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
           if (!aliveRef.current) return;
           await checkResultGeneration(generation);
           if (!aliveRef.current) return;
-          const targetMissing =
-            joinError instanceof WordbookError && joinError.code === 'wordbook-not-found';
-          if (targetMissing) {
-            void refresh();
-          }
-          setSaveResult({
-            kind: 'join-failed',
-            wordId: saved.id,
-            word: saved.word,
-            targetBook: target,
-            targetMissing,
-            message: `词条已保存。加入「${target.name}」失败。${describeError(joinError)}`,
-          });
+          setSaveResult(buildJoinFailureResult(joinError, saved.id, saved.word, target));
           return;
         }
 
@@ -293,19 +315,7 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
         if (!aliveRef.current) return;
         await checkResultGeneration(generation);
         if (!aliveRef.current) return;
-        const targetMissing =
-          err instanceof WordbookError && err.code === 'wordbook-not-found';
-        if (targetMissing) {
-          void refresh();
-        }
-        setSaveResult({
-          kind: 'join-failed',
-          wordId,
-          word: savedWord,
-          targetBook,
-          targetMissing,
-          message: `词条已保存。加入「${targetBook.name}」失败。${describeError(err)}`,
-        });
+        setSaveResult(buildJoinFailureResult(err, wordId, savedWord, targetBook));
         return;
       }
 
@@ -396,7 +406,13 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
       <>
         <NavBar title={isEditMode ? '编辑自定义词条' : '新建自定义词条'} fallbackPath="/search" />
         <div className={styles.page}>
-          <InlineMessage tone={saveResult.kind === 'reload' ? 'error' : 'warning'}>
+          <InlineMessage
+            tone={
+              saveResult.kind === 'reload' || saveResult.kind === 'word-missing'
+                ? 'error'
+                : 'warning'
+            }
+          >
             {saveResult.message}
           </InlineMessage>
 
@@ -434,6 +450,20 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
             </Card>
           )}
 
+          {saveResult.kind === 'word-missing' && (
+            <div className={styles.conflictActions}>
+              <Button onClick={() => void navigate('/search', { replace: true })}>
+                返回查词
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => void navigate('/books', { replace: true })}
+              >
+                返回单词本
+              </Button>
+            </div>
+          )}
+
           {saveResult.kind === 'refresh-failed' && (
             <div className={styles.conflictActions}>
               <Button busy={saving} onClick={() => void openSavedWord(saveResult.wordId)}>
@@ -450,7 +480,7 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
         </div>
 
         <WordbookPicker
-          open={retryPickerOpen}
+          open={retryPickerOpen && saveResult.kind === 'join-failed'}
           title="选择目标单词本"
           subtitle="仅将已保存词条加入所选单词本，不会改变当前学习词本。"
           allowCreate={false}

@@ -15,6 +15,7 @@ declare global {
       abortNextMemberWrite: boolean;
       writes: Array<{ store: string; outcome?: string }>;
     };
+    batch5HistoryReplaces?: string[];
     batch5BackupText?: string;
   }
 }
@@ -417,4 +418,105 @@ test('五种视口与深色模式下查词、详情与自定义词条零横向�
   }));
   expect(darkOverflow.scrollWidth).toBeLessThanOrEqual(darkOverflow.innerWidth);
   expect(pageErrors).toEqual([]);
+});
+
+test('PR #22 审查缺陷真实 PWA 复验：查词前进后退零旧值覆写、已删自定义词条重试终止且 13 表零异常写入', async ({
+  page,
+  pages,
+  context,
+}) => {
+  await page.addInitScript(() => {
+    const { transaction } = IDBDatabase.prototype;
+    const ctrl = (window.batch5Fault = {
+      abortNextMemberWrite: false,
+      writes: [] as Array<{ store: string; outcome?: string }>,
+    });
+    const replaces: string[] = (window.batch5HistoryReplaces = []);
+    const origReplace = history.replaceState.bind(history);
+    history.replaceState = function (data, unused, url) {
+      replaces.push(String(url ?? window.location.href));
+      return origReplace(data, unused, url);
+    };
+    IDBDatabase.prototype.transaction = function (names, mode, options) {
+      const stores = new Set(typeof names === 'string' ? [names] : names);
+      const tx = transaction.call(this, names, mode, options);
+      if (this.name !== 'WordFlow' || mode !== 'readwrite' || !stores.has('runtimeState3')) {
+        return tx;
+      }
+      if (stores.has('user3_wordbookMembers') && ctrl.abortNextMemberWrite) {
+        ctrl.abortNextMemberWrite = false;
+        const openStore = tx.objectStore.bind(tx);
+        Object.defineProperty(tx, 'objectStore', {
+          value(name: string) {
+            const objectStore = openStore(name);
+            if (name === 'user3_wordbookMembers') {
+              const nativeAdd = IDBObjectStore.prototype.add;
+              objectStore.add = (row, key) => {
+                const req = nativeAdd.call(objectStore, row, key);
+                req.addEventListener('success', () => tx.abort(), { once: true });
+                return req;
+              };
+            }
+            return objectStore;
+          },
+        });
+      }
+      return tx;
+    };
+  });
+
+  await setupWithTwoBooks(page, pages);
+  const beforeSearchNav = await readLearningData(page);
+
+  // 1. CE-4: /search?q=abandon -> /search?q=ability -> Back -> Forward must emit ZERO replaceState
+  await go(page, pages, '/search?q=abandon');
+  await expect(page.getByText('abandon').first()).toBeVisible();
+  await go(page, pages, '/search?q=ability');
+  await expect(page.getByText('ability').first()).toBeVisible();
+
+  await page.evaluate(() => {
+    window.batch5HistoryReplaces!.length = 0;
+  });
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/search\?q=abandon$/);
+  await expect(page.getByLabel('查词输入框')).toHaveValue('abandon');
+  await expect(page.getByText('abandon').first()).toBeVisible();
+
+  await page.goForward();
+  await expect(page).toHaveURL(/#\/search\?q=ability$/);
+  await expect(page.getByLabel('查词输入框')).toHaveValue('ability');
+  await expect(page.getByText('ability').first()).toBeVisible();
+
+  const replacesDuringPop = await page.evaluate(() => window.batch5HistoryReplaces!);
+  expect(replacesDuringPop).toEqual([]);
+  await assertUnchanged(page, beforeSearchNav);
+
+  // 2. CE-14: partial save -> peer deletes custom word -> retry enters terminal word-missing state with zero writes
+  await go(page, pages, '/custom/new?word=zzdeletedpeer');
+  await page.getByLabel('中文释义（选填）').fill('他页删词重试验证');
+  await page.evaluate(() => {
+    window.batch5Fault!.abortNextMemberWrite = true;
+  });
+  await button(page, '创建词条').click();
+  await expect(button(page, '重试加入「核心词本」')).toBeVisible();
+
+  const peer = await context.newPage();
+  await go(peer, pages, `/word/${encodeURIComponent('word:v1:zzdeletedpeer')}`);
+  await expect(peer.getByRole('heading', { level: 1, name: 'zzdeletedpeer' })).toBeVisible();
+  await button(peer, '删除自定义词条').click();
+  await button(peer.getByRole('dialog', { name: '删除自定义词条' }), '删除').click();
+  await expect(peer.getByText('已删除自定义词条')).toBeVisible();
+  const afterPeerDelete = await readLearningData(peer);
+
+  await button(page, '重试加入「核心词本」').click();
+  await expect(page.getByText(/词条「zzdeletedpeer」已不存在.*可能已在其他页面被删除/)).toBeVisible();
+  await expect(page.getByText(/词条已保存/)).toHaveCount(0);
+  await expect(button(page, '重试加入「核心词本」')).toHaveCount(0);
+  await expect(button(page, '选择其他单词本加入…')).toHaveCount(0);
+  await expect(button(page, '查看已保存词条')).toHaveCount(0);
+  await assertUnchanged(peer, afterPeerDelete);
+
+  await button(page, '返回查词').click();
+  await expect(page).toHaveURL(/#\/search$/);
+  await assertUnchanged(peer, afterPeerDelete);
 });

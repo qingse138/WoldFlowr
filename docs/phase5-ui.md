@@ -349,3 +349,22 @@
   - `e2e/search-word-detail-refinement.spec.ts` **双端 8/8 通过**（Chromium 4/4、WebKit 4/4，0 失败、0 跳过），逐值核对真实 IndexedDB 13 张用户逻辑表与持久代次（纯查词/详情浏览/弹层关闭零写入、合法快捷加入仅变更 `wordbookMembers`、他页切本旧快捷加入零写入、自定义词条选他本不改 `activeWordbookId`、部分成功精确重试仅写 `wordbookMembers` 且保留他页修改、无广播恢复旧重试零越代次写入）。
   - Chromium 定向跨模块回归 **40/40 通过**（`custom-word-save.spec.ts` 14/14、`phase5-ui.spec.ts` 10/10、`search-word-detail-refinement.spec.ts` 4/4、`study-experience-refinement.spec.ts` 4/4、`wordbook-refinement.spec.ts` 8/8）。
   - WebKit 定向跨模块回归：`phase5-ui.spec.ts` `UI-P1-1|UI-P2-3` **5/5 通过**、`custom-word-save.spec.ts` 关键边界 **4/4 通过**（0 失败、0 跳过）。
+
+### PR #22 独立审查定向修复验收（审查基线 `0bd3560d6177dbf4728c595e97bac29614a41ca3`）
+
+针对 PR #22 独立审查指出的 1 项 P2 与 3 项 P3 缺陷完成定向修复，全程未改动核心服务、公共接口、Dexie v3、FSRS-6、备份格式 v4 或无关已验收模块：
+
+1. **P2-1（CE-9，`WordDetailPage.tsx`）**：删除 `getDataGeneration().catch(() => null)`，普通保存冲突与删除冲突统一复用 `readVerifiedLatestNote`（先读 `getWordDetails`，再顺序复核 `getDataGeneration()`）。代次读取失败时保留原笔记展示与草稿、不泄露未经核实的新笔记、不展示「加载最新笔记」、禁止继续写入，仅提供严格只读「重新读取最新笔记」；重试核实同代次后方允许主动加载最新笔记，确认代次变化立即锁定旧草稿，并按 `noteSessionSeqRef` / `currentWordIdRef` / `aliveRef` 隔离卸载、关闭详情与切词时的迟到回调。
+2. **P3-1（CE-4，`SearchPage.tsx`）**：拆分外部 URL 变更（`POP` / 同路由 `?q=` 变更）与用户主动输入/清空，仅由用户主动清空或 200ms 防抖结算以 `replace: true` 更新 URL（保留无关参数），浏览器后退/前进与外部 `?q=` 更新同步取消在途防抖且零多余旧值 `REPLACE`，完整保留 `location.key` 滚动位置恢复。
+3. **P3-2（CE-14，`CustomWordEditorPage.tsx`）**：统一首次加入与部分成功重试的错误分类。持久化代次校验优先于普通删词提示；确认 `WordbookError('word-not-found')` 后关闭选择器并进入明确 `word-missing` 终态，提示词条可能已在其他页面删除、不再宣称词条已保存、隐藏「重试加入」「选择其他单词本加入…」「查看已保存词条」，仅保留「返回查词」「返回单词本」安全出口，零重建词条、零孤立成员；`wordbook-not-found` 但词条仍在时继续允许选择其他有效词本。
+4. **P3-3（`WordDetailPage.tsx`）**：`handleAddToBook` 保持在 `trackAppWrite` 下完成已发起的 `addWordbookWords` 写事务（结算前 `hasAppWrites()` 保持 `true`），并在结算后校验 `aliveRef.current && currentWordIdRef.current === targetDetails.wordId`，卸载、关闭弹层或切词时禁止发送过期 Toast（覆盖加入成功、重复加入与失败回调）。
+
+**定向修复验证结果**：
+- **Vitest 单元与集成测试**：新增 `src/pages/__tests__/search-word-detail-review-fixes.test.tsx`（11 项，覆盖 CE-9a–e、CE-4 导航日志、CE-14 全路径与 P3-3 离页/关弹层），连续三次全量 `npm test` 全部通过（均 **54 文件 435/435 通过**，耗时 10.58s / 10.45s / 10.58s）。
+- **TypeScript 检查与生产构建**：`npm run build` 通过（4 套 `tsconfig` + Vite + SW precache 13 项）。
+- **双端生产 PWA 回归（Chromium + WebKit，串行执行，合计 68/68 通过、0 失败、0 跳过）**：
+  - `e2e/search-word-detail-refinement.spec.ts` **10/10**（Chromium 5/5、WebKit 5/5，新增 PR #22 真实 PWA 用例校验 `history.replaceState` 零覆写、他页删词重试终止与 13 表零异常写入）。
+  - `e2e/pwa-audit.spec.ts` 查词离页保护 **2/2**（Chromium 1/1、WebKit 1/1）。
+  - `e2e/custom-word-save.spec.ts` **28/28**（Chromium 14/14、WebKit 14/14）。
+  - `e2e/phase5-ui.spec.ts` **20/20**（Chromium 10/10、WebKit 10/10）。
+  - `e2e/study-experience-refinement.spec.ts` **8/8**（Chromium 4/4、WebKit 4/4）。

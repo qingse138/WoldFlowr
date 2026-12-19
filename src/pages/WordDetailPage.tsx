@@ -375,6 +375,9 @@ export function WordDetail({
   const noteAtEditRef = useRef<WordNote | null>(null);
 
   const aliveRef = useRef(true);
+  const currentWordIdRef = useRef<WordId | null>(validWordId);
+  currentWordIdRef.current = validWordId;
+  const noteSessionSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
   const historySeqRef = useRef(0);
   const historyMoreLocksRef = useRef(new Set<HistoryKind>());
@@ -390,6 +393,7 @@ export function WordDetail({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      noteSessionSeqRef.current += 1;
     };
   }, []);
 
@@ -500,6 +504,20 @@ export function WordDetail({
   };
 
   useEffect(() => {
+    // Invalidate any in-flight note verification/editing session when switching words.
+    noteSessionSeqRef.current += 1;
+    noteActionRef.current = false;
+    noteAtEditRef.current = null;
+    setEditingNote(false);
+    setNoteText('');
+    setExamplesText('');
+    setSavingNote(false);
+    setNoteError(null);
+    setNoteConflict(null);
+    setNoteGenerationExpired(false);
+    setNoteToDelete(null);
+    setDeletingNote(false);
+
     if (validWordId) {
       void loadDetails(validWordId);
       void loadHistory(validWordId);
@@ -542,8 +560,10 @@ export function WordDetail({
   }, [validWordId, view.activeVersion, loading, editingNote, savingNote, deletingNote, deletingCustom]);
 
   const handleAddToBook = trackAppWrite(async (book: Wordbook) => {
-    if (!details) return;
-    const result = await addWordbookWords(book.id, [details.wordId], generation);
+    const targetDetails = details;
+    if (!targetDetails) return;
+    const result = await addWordbookWords(book.id, [targetDetails.wordId], generation);
+    if (!aliveRef.current || currentWordIdRef.current !== targetDetails.wordId) return;
     if (result.added > 0) {
       showToast(`已加入「${book.name}」`);
     } else {
@@ -643,6 +663,7 @@ export function WordDetail({
 
   const startEditNote = () => {
     if (!details || noteActionRef.current || deletingCustomRef.current) return;
+    noteSessionSeqRef.current += 1;
     noteAtEditRef.current = details.note;
     setNoteText(details.note?.text ?? '');
     setExamplesText((details.note?.examples ?? []).join('\n'));
@@ -654,6 +675,7 @@ export function WordDetail({
 
   const cancelEditNote = () => {
     if (savingNote) return;
+    noteSessionSeqRef.current += 1;
     setEditingNote(false);
     setNoteError(null);
     setNoteConflict(null);
@@ -676,12 +698,18 @@ export function WordDetail({
       return;
     }
     const targetWordId = details.wordId;
+    const sessionSeq = noteSessionSeqRef.current;
+    const isStaleSession = () =>
+      !aliveRef.current ||
+      sessionSeq !== noteSessionSeqRef.current ||
+      currentWordIdRef.current !== targetWordId;
+
     noteActionRef.current = true;
     setSavingNote(true);
     setNoteError(null);
     try {
       const verified = await readVerifiedLatestNote(targetWordId, generation);
-      if (!aliveRef.current) return;
+      if (isStaleSession()) return;
       if (verified.kind === 'generation-changed') {
         setNoteConflict(null);
         setNoteGenerationExpired(true);
@@ -690,7 +718,15 @@ export function WordDetail({
       }
       if (verified.kind === 'error') {
         setNoteConflict({ kind: 'read-failed', message: verified.message });
-        setNoteError(`重新读取最新笔记失败：${verified.message}。已保留当前草稿，请稍后重试。`);
+        setNoteError(
+          `重新读取最新笔记失败：${verified.message}。已保留原笔记与当前草稿，未执行写入，请稍后重试。`,
+        );
+        return;
+      }
+      if (sameNoteSnapshot(verified.note, noteAtEditRef.current)) {
+        setNoteConflict(null);
+        setNoteError(null);
+        showToast('已核对最新笔记，可继续保存');
         return;
       }
       setNoteConflict({ kind: 'loaded', note: verified.note });
@@ -701,9 +737,11 @@ export function WordDetail({
           : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。点击「加载最新笔记」后再重新编辑。',
       );
     } finally {
-      noteActionRef.current = false;
-      if (aliveRef.current) {
-        setSavingNote(false);
+      if (sessionSeq === noteSessionSeqRef.current) {
+        noteActionRef.current = false;
+        if (aliveRef.current) {
+          setSavingNote(false);
+        }
       }
     }
   };
@@ -736,6 +774,12 @@ export function WordDetail({
       return;
     }
 
+    const sessionSeq = noteSessionSeqRef.current;
+    const isStaleSession = () =>
+      !aliveRef.current ||
+      sessionSeq !== noteSessionSeqRef.current ||
+      currentWordIdRef.current !== targetWordId;
+
     noteActionRef.current = true;
     detailSeqRef.current += 1;
     setSavingNote(true);
@@ -745,11 +789,12 @@ export function WordDetail({
     try {
       if (isBlank && expectedNote) {
         const deleted = await deleteWordNote(targetWordId, expectedNote, generation);
-        if (!aliveRef.current) return;
+        if (isStaleSession()) return;
         if (!deleted) {
           const verified = await readVerifiedLatestNote(targetWordId, generation);
-          if (!aliveRef.current) return;
+          if (isStaleSession()) return;
           if (verified.kind === 'generation-changed') {
+            setNoteConflict(null);
             setNoteGenerationExpired(true);
             setNoteError(new DataGenerationError('generation-changed').message);
             return;
@@ -757,7 +802,7 @@ export function WordDetail({
           if (verified.kind === 'error') {
             setNoteConflict({ kind: 'read-failed', message: verified.message });
             setNoteError(
-              `笔记已在其他页面修改，本次删除未生效，且重新读取失败：${verified.message}。已保留草稿，请重试读取。`,
+              `笔记已在其他页面修改，本次删除未生效，且重新读取失败：${verified.message}。已保留原笔记与当前草稿，未执行写入，请重试只读核对。`,
             );
             return;
           }
@@ -780,32 +825,30 @@ export function WordDetail({
         return;
       }
 
-      // Pre-write freshness check; verify generation sequentially if conflict is detected,
-      // while saveWordNote itself atomically enforces generation inside runDataWrite.
-      let latestDetails: WordDetails | null;
-      try {
-        latestDetails = await getWordDetails(targetWordId);
-      } catch (err: unknown) {
-        if (!aliveRef.current) return;
-        setNoteError(`无法核对最新笔记：${describeError(err)}。草稿已保留，未覆盖原笔记，可重试保存。`);
+      // Pre-write freshness & generation verification (business read first, then persisted generation).
+      // Any verification read failure keeps the original note & user draft intact and blocks writes.
+      const verified = await readVerifiedLatestNote(targetWordId, generation);
+      if (isStaleSession()) return;
+      if (verified.kind === 'generation-changed') {
+        setNoteConflict(null);
+        setNoteGenerationExpired(true);
+        setNoteError(new DataGenerationError('generation-changed').message);
         return;
       }
-      if (!aliveRef.current) return;
-      const latestNote = latestDetails?.note ?? null;
-      if (!sameNoteSnapshot(latestNote, expectedNote)) {
-        const liveGeneration = await getDataGeneration().catch(() => null);
-        if (!aliveRef.current) return;
-        if (liveGeneration !== null && liveGeneration !== generation) {
-          setNoteGenerationExpired(true);
-          setNoteError(new DataGenerationError('generation-changed').message);
-          return;
-        }
-        setNoteConflict({ kind: 'loaded', note: latestNote });
+      if (verified.kind === 'error') {
+        setNoteConflict({ kind: 'read-failed', message: verified.message });
+        setNoteError(
+          `无法核对最新笔记与数据状态：${verified.message}。已保留原笔记与当前草稿，未执行写入，请点击「重新读取最新笔记」进行只读核对。`,
+        );
+        return;
+      }
+      if (!sameNoteSnapshot(verified.note, expectedNote)) {
+        setNoteConflict({ kind: 'loaded', note: verified.note });
         setDetails((prev) =>
-          prev && prev.wordId === targetWordId ? { ...prev, note: latestNote } : prev,
+          prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
         );
         setNoteError(
-          latestNote === null
+          verified.note === null
             ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认后再继续编辑。'
             : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请先加载最新笔记后再重新编辑。',
         );
@@ -820,43 +863,53 @@ export function WordDetail({
         },
         generation,
       );
-      if (!aliveRef.current) return;
+      if (isStaleSession()) return;
       setDetails((prev) =>
         prev && prev.wordId === targetWordId ? { ...prev, note: saved } : prev,
       );
       setEditingNote(false);
       showToast('笔记已保存');
     } catch (err: unknown) {
-      if (aliveRef.current) {
+      if (!isStaleSession()) {
         if (err instanceof DataGenerationError) {
+          setNoteConflict(null);
           setNoteGenerationExpired(true);
         }
         setNoteError(describeError(err));
       }
     } finally {
-      noteActionRef.current = false;
-      if (aliveRef.current) {
-        setSavingNote(false);
+      if (sessionSeq === noteSessionSeqRef.current) {
+        noteActionRef.current = false;
+        if (aliveRef.current) {
+          setSavingNote(false);
+        }
       }
     }
   });
 
   const handleDeleteNote = trackAppWrite(async () => {
     if (!noteToDelete || noteActionRef.current || deletingCustomRef.current) return;
+    const targetWordId = noteToDelete.wordId;
+    const sessionSeq = noteSessionSeqRef.current;
+    const isStaleSession = () =>
+      !aliveRef.current ||
+      sessionSeq !== noteSessionSeqRef.current ||
+      currentWordIdRef.current !== targetWordId;
+
     noteActionRef.current = true;
     detailSeqRef.current += 1;
     setDeletingNote(true);
     setNoteError(null);
-    const targetWordId = noteToDelete.wordId;
     try {
       const deleted = await deleteWordNote(targetWordId, noteToDelete, generation);
-      if (!aliveRef.current) return;
+      if (isStaleSession()) return;
       if (!deleted) {
         setNoteToDelete(null);
         setEditingNote(false);
         const verified = await readVerifiedLatestNote(targetWordId, generation);
-        if (!aliveRef.current) return;
+        if (isStaleSession()) return;
         if (verified.kind === 'generation-changed') {
+          setNoteGenerationExpired(true);
           setNoteError(new DataGenerationError('generation-changed').message);
           return;
         }
@@ -877,14 +930,16 @@ export function WordDetail({
       setEditingNote(false);
       showToast('已删除笔记');
     } catch (err: unknown) {
-      if (aliveRef.current) {
+      if (!isStaleSession()) {
         setNoteError(describeError(err));
         setNoteToDelete(null);
       }
     } finally {
-      noteActionRef.current = false;
-      if (aliveRef.current) {
-        setDeletingNote(false);
+      if (sessionSeq === noteSessionSeqRef.current) {
+        noteActionRef.current = false;
+        if (aliveRef.current) {
+          setDeletingNote(false);
+        }
       }
     }
   });

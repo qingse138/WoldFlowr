@@ -146,8 +146,12 @@ export function SearchPage() {
 
   const urlQuery = searchParams.get('q') ?? '';
   const initialUrlQueryRef = useRef(urlQuery);
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
   const prevUrlQueryRef = useRef(urlQuery);
+  const prevLocationKeyRef = useRef(location.key);
   const pendingUrlWriteRef = useRef<string | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
 
   const [query, setQuery] = useState(urlQuery);
   const [debouncedQuery, setDebouncedQuery] = useState(urlQuery.trim());
@@ -155,18 +159,37 @@ export function SearchPage() {
   const trimmedQuery = trimmedInput === '' ? '' : debouncedQuery;
   const debouncing = trimmedInput !== '' && trimmedInput !== trimmedQuery;
 
-  useEffect(() => {
-    const next = query.trim();
-    if (next === '') {
-      // Flush immediately on clear so rapid re-typing within 200ms never resurrects the pre-clear keyword.
-      setDebouncedQuery('');
-      return;
+  const cancelDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
     }
-    const timer = window.setTimeout(() => {
-      setDebouncedQuery(next);
-    }, 200);
-    return () => window.clearTimeout(timer);
-  }, [query]);
+  }, []);
+
+  const syncUrlToQuery = useCallback(
+    (nextTrimmed: string) => {
+      const currentParams = searchParamsRef.current;
+      const currentUrlQuery = currentParams.get('q') ?? '';
+      if (nextTrimmed === currentUrlQuery || nextTrimmed === pendingUrlWriteRef.current) {
+        return;
+      }
+      pendingUrlWriteRef.current = nextTrimmed;
+      const next = new URLSearchParams(currentParams);
+      if (nextTrimmed) {
+        next.set('q', nextTrimmed);
+      } else {
+        next.delete('q');
+      }
+      setSearchParams(next, { replace: true });
+    },
+    [setSearchParams],
+  );
+
+  useEffect(() => {
+    return () => {
+      cancelDebounce();
+    };
+  }, [cancelDebounce]);
 
   const [exact, setExact] = useState<WordLookupResult | null>(null);
   const [prefixHits, setPrefixHits] = useState<WordSearchHit[]>([]);
@@ -213,32 +236,23 @@ export function SearchPage() {
     pendingRestoreRef.current = saved;
   }, [location.key, generation, urlQuery]);
 
-  // Sync external URL changes (browser Back/Forward or deep link) into the input,
-  // ignoring URL updates originated by our own debounced search sync.
+  // Sync external URL changes (browser Back/Forward POP or same-route ?q= updates)
+  // into the input without writing stale keywords back to URL history.
   useEffect(() => {
-    if (urlQuery === prevUrlQueryRef.current) return;
+    const urlChanged = urlQuery !== prevUrlQueryRef.current;
+    const keyChanged = location.key !== prevLocationKeyRef.current;
+    if (!urlChanged && !keyChanged) return;
     prevUrlQueryRef.current = urlQuery;
+    prevLocationKeyRef.current = location.key;
     if (pendingUrlWriteRef.current === urlQuery) {
       pendingUrlWriteRef.current = null;
       return;
     }
     pendingUrlWriteRef.current = null;
+    cancelDebounce();
     setQuery(urlQuery);
     setDebouncedQuery(urlQuery.trim());
-  }, [urlQuery]);
-
-  // Sync settled query into URL (?q=...) without creating extra history entries.
-  useEffect(() => {
-    if (trimmedQuery === urlQuery || trimmedQuery === pendingUrlWriteRef.current) return;
-    pendingUrlWriteRef.current = trimmedQuery;
-    const next = new URLSearchParams(searchParams);
-    if (trimmedQuery) {
-      next.set('q', trimmedQuery);
-    } else {
-      next.delete('q');
-    }
-    setSearchParams(next, { replace: true });
-  }, [trimmedQuery, urlQuery, searchParams, setSearchParams]);
+  }, [urlQuery, location.key, cancelDebounce]);
 
   // Keep active wordbook fresh when returning from another tab or window.
   useEffect(() => {
@@ -382,10 +396,27 @@ export function SearchPage() {
     };
   }, [trimmedQuery, retryNonce, fuzzyRetryNonce, view.activeVersion]);
 
-  const handleQueryChange = useCallback((next: string) => {
-    pendingRestoreRef.current = null;
-    setQuery(next);
-  }, []);
+  const handleQueryChange = useCallback(
+    (next: string) => {
+      pendingRestoreRef.current = null;
+      cancelDebounce();
+      setQuery(next);
+      const trimmed = next.trim();
+      if (trimmed === '') {
+        // Flush immediately on clear so rapid re-typing within 200ms never resurrects the pre-clear keyword.
+        setDebouncedQuery('');
+        syncUrlToQuery('');
+        return;
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        if (!aliveRef.current) return;
+        setDebouncedQuery(trimmed);
+        syncUrlToQuery(trimmed);
+      }, 200);
+    },
+    [cancelDebounce, syncUrlToQuery],
+  );
 
   const handleOpenWord = useCallback(
     (wordId: WordId) => {
