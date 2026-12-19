@@ -360,7 +360,7 @@
 4. **P3-3（`WordDetailPage.tsx`）**：`handleAddToBook` 保持在 `trackAppWrite` 下完成已发起的 `addWordbookWords` 写事务（结算前 `hasAppWrites()` 保持 `true`），并在结算后校验 `aliveRef.current && currentWordIdRef.current === targetDetails.wordId`，卸载、关闭弹层或切词时禁止发送过期 Toast（覆盖加入成功、重复加入与失败回调）。
 
 **定向修复验证结果**：
-- **Vitest 单元与集成测试**：新增 `src/pages/__tests__/search-word-detail-review-fixes.test.tsx`（11 项，覆盖 CE-9a–e、CE-4 导航日志、CE-14 全路径与 P3-3 离页/关弹层），连续三次全量 `npm test` 全部通过（均 **54 文件 435/435 通过**，耗时 10.58s / 10.45s / 10.58s）。
+- **Vitest 单元与集成测试**：新增 `src/pages/__tests__/search-word-detail-review-fixes.test.tsx`（11 项，覆盖 CE-9a–e、CE-4 导航日志、CE-14 全路径与 P3-3 离页/关弹层），连续三次全量 `npm test` 全部通过（均 **54 文件 435/435 通过**，耗时 10.75s / 11.07s / 10.84s）。
 - **TypeScript 检查与生产构建**：`npm run build` 通过（4 套 `tsconfig` + Vite + SW precache 13 项）。
 - **双端生产 PWA 回归（Chromium + WebKit，串行执行，合计 68/68 通过、0 失败、0 跳过）**：
   - `e2e/search-word-detail-refinement.spec.ts` **10/10**（Chromium 5/5、WebKit 5/5，新增 PR #22 真实 PWA 用例校验 `history.replaceState` 零覆写、他页删词重试终止与 13 表零异常写入）。
@@ -368,3 +368,4 @@
   - `e2e/custom-word-save.spec.ts` **28/28**（Chromium 14/14、WebKit 14/14）。
   - `e2e/phase5-ui.spec.ts` **20/20**（Chromium 10/10、WebKit 10/10）。
   - `e2e/study-experience-refinement.spec.ts` **8/8**（Chromium 4/4、WebKit 4/4）。
+  - `e2e/phase4-integration.spec.ts`（Chromium 连续三次复跑 **6/6** 通过，历史产物归档 3 跳过；同步修正 L155 笔记保存前 `getByText` 误命中 `<textarea>` 导致早于落库读库的等待竞态）。

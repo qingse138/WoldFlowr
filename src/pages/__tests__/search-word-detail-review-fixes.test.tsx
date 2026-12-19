@@ -262,6 +262,8 @@ describe('阶段五第五批 PR #22 审查缺陷定向回归测试（P2-1 / P3-1
       await user.click(screen.getByRole('button', { name: '编辑' }));
       await user.type(screen.getByLabelText('笔记'), ' 追加草稿');
 
+      // Peer modifies note to trigger conflict verification, while generation read transiently fails
+      await saveWordNote(wordId, { text: '他页修改笔记 N2', examples: [] }, g1);
       vi.spyOn(dataGenerationService, 'getDataGeneration').mockRejectedValueOnce(
         new Error('transient read error'),
       );
@@ -383,6 +385,7 @@ describe('阶段五第五批 PR #22 审查缺陷定向回归测试（P2-1 / P3-1
       detailsSpy.mockRestore();
       await user.click(screen.getByRole('button', { name: '编辑' }));
       await user.type(screen.getByLabelText('笔记'), ' 草稿B');
+      await saveWordNote(idB, { text: 'B 他页新笔记', examples: [] }, g1);
       vi.spyOn(dataGenerationService, 'getDataGeneration').mockRejectedValueOnce(
         new Error('fail once B'),
       );
