@@ -297,3 +297,55 @@
   - `e2e/study-experience-refinement.spec.ts` **双端 8/8 通过**（Chromium 4/4、WebKit 4/4，0 失败、0 跳过），真实 IndexedDB 逐表核对 13 张用户逻辑表与持久代次（纯导航/词表展开/无效快捷键零写入、合法笔记仅写 `wordNotes`、三模块评分与统计完全隔离、巩固总结次级按钮计算样式全等、背诵总结异本主按钮「学习当前任务」零写入）。
   - `e2e/phase5-ui.spec.ts` `UI-P1-1` 模态与抽屉隔离 **双端 8/8 通过**（Chromium 4/4、WebKit 4/4，原全量 20/20 通过）。
 - **生产 PWA Chromium 跨模块回归**：`e2e/spelling-ui.spec.ts` **20/20**、`e2e/consolidation-ui.spec.ts` **7/7** 均通过（0 失败、0 跳过）。
+
+---
+
+## 阶段五第五批：查词与词条详情体验完善验收
+
+- **分支与基线**：`ag/search-word-detail-refinement`，基线 `main` `20e6b8b4b37645c6f48837c8e1bf96f395aa217e`（PR #21 已合并，main CI `50472038811` 与 Pages `50472038735` 均成功）。
+- **边界遵守**：全程未修改 FSRS-6、Dexie v3（原生版本 30）、备份格式 v4、13 张用户逻辑表、`runDataWrite` 持久代次机制、`src/services/`、`src/db/`、`src/types/` 核心契约、公共业务接口、项目依赖或无关已验收模块；前端无任何 Dexie 直接导入。
+
+### 核心交互与安全实现
+
+1. **全局查词（`SearchPage.tsx`、`SearchPage.module.css`）**：
+   - 突出搜索输入框与 44px 清除操作，简洁覆盖全部 9 类状态：空查询、正在查找、精确匹配、大小写歧义、前缀结果（上限 20）、模糊匹配（3–48 码点、上限 10）、无匹配结果、词典不可用（自定义词条仍可查）与主/模糊查询失败及独立重试。
+   - 精确匹配优先，前缀与模糊按组展示数量并按 `WordId` 严格去重，绝不合并仅大小写不同且持有独立 `WordId` 的词条。
+   - 通过 URL `?q=` 与按 `location.key` + 持久代次隔离的纯内存快照保留查词关键词与滚动/条目位置（零用户表写入、不新增持久化历史、不恢复旧代次业务快照，返回后始终按当前有效词典与数据重新读取，且恢复时不抢焦点）。
+   - 修复异步搜索竞态：组件卸载与新查询立即递增序号、修复 URL 同步回环及清空后 200ms 内重输复活旧词的问题、模糊查询失败不阻断精确/前缀且支持局部重试。
+   - 快捷加入词本补齐前台词本同步与提交前顺序核对 `getActiveWordbook()` 和 `getDataGeneration()`，明确区分加入成功、已存在、他页切本拒绝误写、目标本被删、存储异常与恢复代次失效；无当前词本时提供克制「前往单词本」入口，绝不自动创建词本。
+2. **词条详情与多入口兼容（`WordDetailPage.tsx`、`WordDetailPage.module.css`、`RecallStudyPage.tsx`）**：
+   - 重整为 6 层阅读架构：单词/音标/英美音发音 → 合并去冗余的核心释义卡（自定义释义优先于内置释义） → 词形变化与词典标签补充区 → 我的笔记与个人例句 → 背诵与拼写学习状态（宽屏并列、窄屏紧凑纵向） → 默认折叠的 FSRS 参数与详细学习记录。
+   - **完整补齐拼写卡片详情**：直接消费 `getWordLearningHistory` 返回的 `spellingCard` 与既有常量 `spellingMasteryStreak`（3），完整处理从未拼写、拼写错误、提示后拼对、未熟练进度（如 `1 / 3`）、已熟练、已到期、无有效下次复习时间与缺卡有历史全部 7 类场景；新增默认折叠的拼写 FSRS 详细参数，严格区分拼写正确率与连续无提示拼对次数、区分背诵与拼写熟练标准。
+   - 学习历史支持 `全部 / 背诵 / 拼写` 分段切换，保留独立数据源、独立 20 条分页与真实记录数，补充初始读取失败重试与各侧翻页失败局部重试（保留已加载数据，不影响另一侧）。
+   - 个人笔记实现无修改零写入、写前快照校验与冲突保留草稿、取消恢复阅读态，并保持既有代次校验与删除确认语义（不改动 `saveWordNote` 公共契约，不扩大 `NOTE-P1-1`）。
+   - 背诵页翻面后「查看完整词条与历史」接入既有 `Sheet` + `WordDetail`（隐藏嵌套 `NavBar`），关闭后保留当前题目、翻面状态、断点与 `operationId`，屏蔽背景评分快捷键且保持 `useModalLayer` 嵌套模态隔离。
+3. **自定义词条（`CustomWordEditorPage.tsx`、`CustomWordEditorPage.module.css`）**：
+   - 新建词条支持「暂不加入单词本」「加入当前单词本」「复用 `WordbookPicker` 选择其他已有单词本（`allowCreate={false}`，不改变当前学习词本）」三种明确目标，绑定并锁定提交目标 `WordbookId` 防止异步过程中飘移。
+   - 部分成功（词条已保存但加入目标词本失败）清晰说明已保存范围，提供仅执行 `addWordbookWords` 的安全重试及「选择其他单词本加入…」入口（绝不重复创建词条、不覆盖他页词条修改、不重复添加成员、不回滚已成功词条；目标本被删时隐藏无效重试；完整恢复后拒绝旧代次重试）。
+
+### 接口缺口与词本归属可行性结论
+
+- **按 `WordId` 反查全部所属词本（评估结论）**：核对既有已批准只读服务，Dexie `wordbookMembers` 虽具备 `wordId` 索引，但现有公开只读服务中 `previewRecallReset(wordbookId, [wordId])` 仅校验单个词本且仅对已有背诵卡的词展开共享词本，`listWordbookWords`/`listLearningWords` 则需逐本扫描全部成员（违背边界）。因此本批不实现词条详情「已所属词本列表」，登记为后续只读接口缺口（如新增 `listWordbooksForWord(wordId)` 单只读事务接口）。
+- **继续保留技术债**：`SPELLING-P3-1`（本批补登记，未改动第四批代码）、`NOTE-P1-1`（第八批优先处理）、`PLAN-P3-1`、`IMPORT-P3-1`。
+
+### 生产构建截图索引（19 张，5 视口 + 深色模式，0 报错、0 横向溢出）
+
+目录：`docs/screenshots/search-word-detail-refinement/`（由 `node e2e/search-word-detail-screenshots.mjs` 生成）
+
+| 场景 | 截图文件 |
+| --- | --- |
+| 全局查词结果（320 / 390 / 820 / 1440 / 深色） | `320x568-search-results.png`、`390x844-search-results.png`、`820x1180-search-results.png`、`1440x900-search-results.png`、`390x844-search-results-dark.png` |
+| 词条详情首屏与核心释义（320 / 390 / 1440 / 深色） | `320x568-word-detail-top.png`、`390x844-word-detail-top.png`、`1440x900-word-detail-top.png`、`390x844-word-detail-dark.png` |
+| 词条详情背诵与拼写状态、展开拼写 FSRS 与历史（390 / 820 / 1180 / 1440 / 深色） | `390x844-word-detail-spelling-history.png`、`820x1180-word-detail-spelling-history.png`、`1180x820-word-detail-spelling-history.png`、`1440x900-word-detail-spelling-history.png`、`1180x820-word-detail-spelling-dark.png` |
+| 单词本宽屏词条详情双栏（1180） | `1180x820-wordbook-split-detail.png` |
+| 自定义词条目标词本选择器与选择他本（390 / 1440 / 深色） | `390x844-custom-word-target-picker.png`、`390x844-custom-word-other-target.png`、`1440x900-custom-word-other-target.png`、`390x844-custom-word-other-target-dark.png` |
+
+### 自动化验证结果
+
+- **Vitest 单元与集成测试**：`npm test` 连续运行三次全部通过（均 **53 文件 424/424 通过**，保留原有 414 项 + 新增 10 项第五批确定性回归）。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + SW precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**。
+- **生产 PWA 双端回归（Chromium + WebKit）**：
+  - `e2e/search-word-detail-refinement.spec.ts` **双端 8/8 通过**（Chromium 4/4、WebKit 4/4，0 失败、0 跳过），逐值核对真实 IndexedDB 13 张用户逻辑表与持久代次（纯查词/详情浏览/弹层关闭零写入、合法快捷加入仅变更 `wordbookMembers`、他页切本旧快捷加入零写入、自定义词条选他本不改 `activeWordbookId`、部分成功精确重试仅写 `wordbookMembers` 且保留他页修改、无广播恢复旧重试零越代次写入）。
+  - Chromium 定向跨模块回归 **40/40 通过**（`custom-word-save.spec.ts` 14/14、`phase5-ui.spec.ts` 10/10、`search-word-detail-refinement.spec.ts` 4/4、`study-experience-refinement.spec.ts` 4/4、`wordbook-refinement.spec.ts` 8/8）。
+  - WebKit 定向跨模块回归：`phase5-ui.spec.ts` `UI-P1-1|UI-P2-3` **5/5 通过**、`custom-word-save.spec.ts` 关键边界 **4/4 通过**（0 失败、0 跳过）。

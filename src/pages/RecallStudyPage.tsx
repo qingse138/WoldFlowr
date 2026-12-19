@@ -20,7 +20,6 @@ import {
   recallTaskLabel,
   studyPath,
   studySummaryPath,
-  wordPath,
 } from '../components/format';
 import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
@@ -1216,7 +1215,7 @@ export function RecallStudyPage() {
             isRevealed={isRevealed}
             revealCard={revealCard}
             retryDetails={() => void loadWordDetail(current.wordId, false)}
-            openWord={() => void navigate(wordPath(current.wordId))}
+            openWord={() => setViewingWordId(current.wordId)}
             onEditNote={
               canEditNote
                 ? () => {
@@ -1289,6 +1288,7 @@ export function RecallStudyPage() {
           <WordDetail
             key={viewingWordId}
             validWordId={viewingWordId}
+            hideNavBar
             onClose={() => {
               const closedId = viewingWordId;
               setViewingWordId(null);

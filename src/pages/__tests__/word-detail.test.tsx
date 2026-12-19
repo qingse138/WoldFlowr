@@ -116,8 +116,8 @@ describe('词条详情页：空字段隐藏、加入单词本、笔记与自定�
     );
     await user.click(screen.getByRole('button', { name: '保存笔记' }));
 
-    expect(await screen.findByText('考研高频词')).toBeTruthy();
-    expect(screen.getByText('I study every day.')).toBeTruthy();
+    expect(await screen.findByText('I study every day.')).toBeTruthy();
+    expect(screen.getByText('考研高频词')).toBeTruthy();
     expect(screen.getByText('Keep studying.')).toBeTruthy();
 
     // Edit note
@@ -129,7 +129,7 @@ describe('词条详情页：空字段隐藏、加入单词本、笔记与自定�
     expect(await screen.findByText('更新后的助记')).toBeTruthy();
 
     // Delete note
-    await user.click(screen.getByRole('button', { name: '删除笔记' }));
+    await user.click(await screen.findByRole('button', { name: '删除笔记' }));
     const confirmDialog = await screen.findByRole('dialog', { name: '删除笔记' });
     await user.click(within(confirmDialog).getByRole('button', { name: '删除' }));
     expect(await screen.findByText('还没有笔记，可以记录助记法或自己的例句。')).toBeTruthy();

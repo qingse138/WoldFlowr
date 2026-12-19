@@ -1,5 +1,3 @@
-import { useDataGeneration } from '../hooks/useDataGeneration';
-import { trackAppWrite } from '../lib/app-writes';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -14,10 +12,18 @@ import {
 import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import { Spinner } from '../components/Spinner';
+import { Tag } from '../components/Tag';
 import { TextArea, TextField } from '../components/TextField';
 import { useToast } from '../components/Toast';
+import { WordbookPicker } from '../components/WordbookPicker';
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useWordbooks } from '../hooks/useWordbooks';
-import { DataGenerationError, getDataGeneration, type DataGeneration } from '../services/data-generation';
+import { trackAppWrite } from '../lib/app-writes';
+import {
+  DataGenerationError,
+  getDataGeneration,
+  type DataGeneration,
+} from '../services/data-generation';
 import {
   DictionaryError,
   getWordDetails,
@@ -26,13 +32,32 @@ import {
   type WordDetails,
   type WordLookupResult,
 } from '../services/dictionary';
-import { addWordbookWords } from '../services/wordbooks';
-import type { WordId } from '../types';
+import { addWordbookWords, WordbookError } from '../services/wordbooks';
+import type { Wordbook, WordId } from '../types';
 import styles from './CustomWordEditorPage.module.css';
 
+type TargetMode = 'active' | 'none' | 'other';
+
 type SaveResult =
-  | { kind: 'saved'; wordId: WordId; message: string }
-  | { kind: 'reload'; message: string };
+  | {
+      kind: 'join-failed';
+      wordId: WordId;
+      word: string;
+      targetBook: Wordbook;
+      targetMissing: boolean;
+      message: string;
+    }
+  | {
+      kind: 'refresh-failed';
+      wordId: WordId;
+      word: string;
+      targetBook: Wordbook;
+      message: string;
+    }
+  | {
+      kind: 'reload';
+      message: string;
+    };
 
 async function checkResultGeneration(generation: DataGeneration) {
   const current = await getDataGeneration().catch(() => {
@@ -50,7 +75,7 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
   const generation = useDataGeneration();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { active, refresh } = useWordbooks();
+  const { books, active, loading: booksLoading, refresh } = useWordbooks();
   const { showToast } = useToast();
 
   const isEditMode = rawWordId !== undefined;
@@ -63,7 +88,14 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
   const [partOfSpeech, setPartOfSpeech] = useState('');
   const [translation, setTranslation] = useState('');
   const [definition, setDefinition] = useState('');
-  const [addToActive, setAddToActive] = useState(true);
+
+  // Explicit target wordbook binding for create mode:
+  // 'active' = bound active book; 'none' = do not join any book; 'other' = user-chosen existing book.
+  const [targetMode, setTargetMode] = useState<TargetMode>('active');
+  const [pinnedActiveBook, setPinnedActiveBook] = useState<Wordbook | null>(null);
+  const [chosenOtherBook, setChosenOtherBook] = useState<Wordbook | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [retryPickerOpen, setRetryPickerOpen] = useState(false);
 
   const [conflict, setConflict] = useState<WordLookupResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -80,6 +112,31 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
       aliveRef.current = false;
     };
   }, []);
+
+  // Pin the initial active wordbook once loaded so a background switch in another tab
+  // never silently redirects the user's intended target wordbook.
+  useEffect(() => {
+    if (isEditMode) return;
+    if (!pinnedActiveBook && active) {
+      setPinnedActiveBook(active);
+      return;
+    }
+    if (pinnedActiveBook) {
+      const updated = books.find((b) => b.id === pinnedActiveBook.id);
+      if (updated && updated.name !== pinnedActiveBook.name) {
+        setPinnedActiveBook(updated);
+      }
+    }
+  }, [isEditMode, active, books, pinnedActiveBook]);
+
+  useEffect(() => {
+    if (chosenOtherBook) {
+      const updated = books.find((b) => b.id === chosenOtherBook.id);
+      if (updated && updated.name !== chosenOtherBook.name) {
+        setChosenOtherBook(updated);
+      }
+    }
+  }, [books, chosenOtherBook]);
 
   useEffect(() => {
     if (!isEditMode) {
@@ -125,6 +182,15 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
     };
   }, [isEditMode, validWordId, reload]);
 
+  const effectiveActiveBook = pinnedActiveBook ?? active;
+  const selectedTargetBook: Wordbook | null = isEditMode
+    ? null
+    : targetMode === 'other'
+      ? chosenOtherBook
+      : targetMode === 'active'
+        ? effectiveActiveBook
+        : null;
+
   function showSaveError(err: unknown) {
     if (!aliveRef.current) return;
     if (err instanceof DataGenerationError) {
@@ -142,35 +208,126 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
     }
     setSaving(true);
     setError(null);
-    const target = !isEditMode && addToActive ? active : null;
+    // Freeze the explicitly chosen target Wordbook before any async step.
+    const target = selectedTargetBook;
     try {
       const saved = await saveCustomWord(
         { word: spelling, phonetic, partOfSpeech, translation, definition },
-        isEditMode ? editTarget?.custom : undefined, generation,
+        isEditMode ? editTarget?.custom : undefined,
+        generation,
       );
 
-      let message = null;
       if (target) {
+        let joinError: unknown = null;
         try {
           await addWordbookWords(target.id, [saved.id], generation);
         } catch (err: unknown) {
           if (err instanceof DataGenerationError) throw err;
-          message = `词条已保存。加入「${target.name}」失败。${describeError(err)}`;
+          joinError = err;
         }
-        if (!message && aliveRef.current && !(await refresh())) {
-          message = `词条已保存并加入「${target.name}」。词本列表刷新失败，请在重新打开页面后核对。`;
+
+        if (joinError !== null) {
+          if (!aliveRef.current) return;
+          await checkResultGeneration(generation);
+          if (!aliveRef.current) return;
+          const targetMissing =
+            joinError instanceof WordbookError && joinError.code === 'wordbook-not-found';
+          if (targetMissing) {
+            void refresh();
+          }
+          setSaveResult({
+            kind: 'join-failed',
+            wordId: saved.id,
+            word: saved.word,
+            targetBook: target,
+            targetMissing,
+            message: `词条已保存。加入「${target.name}」失败。${describeError(joinError)}`,
+          });
+          return;
+        }
+
+        if (aliveRef.current && !(await refresh())) {
+          if (!aliveRef.current) return;
+          await checkResultGeneration(generation);
+          if (!aliveRef.current) return;
+          setSaveResult({
+            kind: 'refresh-failed',
+            wordId: saved.id,
+            word: saved.word,
+            targetBook: target,
+            message: `词条已保存并加入「${target.name}」。词本列表刷新失败，请在重新打开页面后核对。`,
+          });
+          return;
         }
       }
 
       if (!aliveRef.current) return;
       await checkResultGeneration(generation);
       if (!aliveRef.current) return;
-      if (message) {
-        setSaveResult({ kind: 'saved', wordId: saved.id, message });
-        return;
-      }
       showToast(isEditMode ? '已保存修改' : '已创建自定义词条');
       void navigate(wordPath(saved.id), { replace: true });
+    } catch (err: unknown) {
+      showSaveError(err);
+    } finally {
+      savingRef.current = false;
+      if (aliveRef.current) setSaving(false);
+    }
+  });
+
+  // Safe retry for partial success: ONLY retries addWordbookWords with original generation.
+  // Never calls saveCustomWord again, never overwrites peer edits, never rolls back saved word.
+  const retryAddToBook = trackAppWrite(async (targetBook: Wordbook) => {
+    if (saveResult?.kind !== 'join-failed' || savingRef.current) return;
+    const { wordId, word: savedWord } = saveResult;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      let result: { added: number; duplicate: number };
+      try {
+        result = await addWordbookWords(targetBook.id, [wordId], generation);
+      } catch (err: unknown) {
+        if (err instanceof DataGenerationError) {
+          showSaveError(err);
+          return;
+        }
+        if (!aliveRef.current) return;
+        await checkResultGeneration(generation);
+        if (!aliveRef.current) return;
+        const targetMissing =
+          err instanceof WordbookError && err.code === 'wordbook-not-found';
+        if (targetMissing) {
+          void refresh();
+        }
+        setSaveResult({
+          kind: 'join-failed',
+          wordId,
+          word: savedWord,
+          targetBook,
+          targetMissing,
+          message: `词条已保存。加入「${targetBook.name}」失败。${describeError(err)}`,
+        });
+        return;
+      }
+
+      if (aliveRef.current && !(await refresh())) {
+        if (!aliveRef.current) return;
+        await checkResultGeneration(generation);
+        if (!aliveRef.current) return;
+        setSaveResult({
+          kind: 'refresh-failed',
+          wordId,
+          word: savedWord,
+          targetBook,
+          message: `词条已保存并加入「${targetBook.name}」。词本列表刷新失败，请在重新打开页面后核对。`,
+        });
+        return;
+      }
+
+      if (!aliveRef.current) return;
+      await checkResultGeneration(generation);
+      if (!aliveRef.current) return;
+      showToast(result.added > 0 ? `已加入「${targetBook.name}」` : `已在「${targetBook.name}」中`);
+      void navigate(wordPath(wordId), { replace: true });
     } catch (err: unknown) {
       showSaveError(err);
     } finally {
@@ -239,15 +396,67 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
       <>
         <NavBar title={isEditMode ? '编辑自定义词条' : '新建自定义词条'} fallbackPath="/search" />
         <div className={styles.page}>
-          <InlineMessage tone={saveResult.kind === 'saved' ? 'warning' : 'error'}>{saveResult.message}</InlineMessage>
-          <div className={styles.conflictActions}>
-            {saveResult.kind === 'saved' ? (
-              <Button busy={saving} onClick={() => void openSavedWord(saveResult.wordId)}>查看已保存词条</Button>
-            ) : (
+          <InlineMessage tone={saveResult.kind === 'reload' ? 'error' : 'warning'}>
+            {saveResult.message}
+          </InlineMessage>
+
+          {saveResult.kind === 'join-failed' && (
+            <Card className={styles.partialCard}>
+              <p className={styles.partialHint}>
+                词条「{saveResult.word}」已保存在本地自定义词库。以下重试仅执行加入单词本操作，不会重复创建词条或覆盖已有释义。
+              </p>
+              <div className={styles.conflictActions}>
+                {!saveResult.targetMissing && (
+                  <Button
+                    busy={saving}
+                    onClick={() => void retryAddToBook(saveResult.targetBook)}
+                  >
+                    重试加入「{saveResult.targetBook.name}」
+                  </Button>
+                )}
+                {books.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    disabled={saving}
+                    onClick={() => setRetryPickerOpen(true)}
+                  >
+                    选择其他单词本加入…
+                  </Button>
+                )}
+                <Button
+                  variant={saveResult.targetMissing ? 'primary' : 'secondary'}
+                  busy={saving}
+                  onClick={() => void openSavedWord(saveResult.wordId)}
+                >
+                  查看已保存词条
+                </Button>
+              </div>
+            </Card>
+          )}
+
+          {saveResult.kind === 'refresh-failed' && (
+            <div className={styles.conflictActions}>
+              <Button busy={saving} onClick={() => void openSavedWord(saveResult.wordId)}>
+                查看已保存词条
+              </Button>
+            </div>
+          )}
+
+          {saveResult.kind === 'reload' && (
+            <div className={styles.conflictActions}>
               <Button onClick={() => window.location.reload()}>重新打开页面</Button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
+
+        <WordbookPicker
+          open={retryPickerOpen}
+          title="选择目标单词本"
+          subtitle="仅将已保存词条加入所选单词本，不会改变当前学习词本。"
+          allowCreate={false}
+          onSelect={retryAddToBook}
+          onClose={() => setRetryPickerOpen(false)}
+        />
       </>
     );
   }
@@ -286,6 +495,7 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
   }
 
   const trimmedWord = word.trim();
+  const hasOtherBooks = books.length > 1 || (books.length > 0 && !effectiveActiveBook);
 
   return (
     <>
@@ -416,21 +626,23 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
               disabled={saving}
             />
 
-            <TextField
-              label="音标（选填）"
-              placeholder="例如：ə'bændən"
-              value={phonetic}
-              onChange={(e) => setPhonetic(e.target.value)}
-              disabled={saving}
-            />
+            <div className={styles.twoCol}>
+              <TextField
+                label="音标（选填）"
+                placeholder="例如：ə'bændən"
+                value={phonetic}
+                onChange={(e) => setPhonetic(e.target.value)}
+                disabled={saving}
+              />
 
-            <TextField
-              label="词性（选填）"
-              placeholder="例如：v. / n."
-              value={partOfSpeech}
-              onChange={(e) => setPartOfSpeech(e.target.value)}
-              disabled={saving}
-            />
+              <TextField
+                label="词性（选填）"
+                placeholder="例如：v. / n."
+                value={partOfSpeech}
+                onChange={(e) => setPartOfSpeech(e.target.value)}
+                disabled={saving}
+              />
+            </div>
 
             <TextArea
               label="中文释义（选填）"
@@ -448,17 +660,121 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
               disabled={saving}
             />
 
-            {!isEditMode && active && (
-              <label className={styles.checkboxRow}>
-                <input
-                  type="checkbox"
-                  className={styles.checkbox}
-                  checked={addToActive}
-                  onChange={(e) => setAddToActive(e.target.checked)}
-                  disabled={saving}
-                />
-                <span>同时加入当前单词本「{active.name}」</span>
-              </label>
+            {!isEditMode && (
+              <section className={styles.targetBox} aria-label="目标单词本设置">
+                <div className={styles.targetHead}>
+                  <span className={styles.targetTitle}>加入单词本</span>
+                  {targetMode === 'none' && <Tag>暂不加入</Tag>}
+                  {targetMode === 'other' && chosenOtherBook && (
+                    <Tag tone="primary">不改变当前学习本</Tag>
+                  )}
+                </div>
+
+                {targetMode === 'other' && chosenOtherBook ? (
+                  <>
+                    <label className={styles.checkboxRow}>
+                      <input
+                        type="checkbox"
+                        className={styles.checkbox}
+                        checked
+                        onChange={(e) => {
+                          if (!e.target.checked) {
+                            setTargetMode('none');
+                          }
+                        }}
+                        disabled={saving}
+                      />
+                      <span>同时加入目标单词本「{chosenOtherBook.name}」</span>
+                    </label>
+                    <div className={styles.targetActions}>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        compact
+                        disabled={saving}
+                        onClick={() => setPickerOpen(true)}
+                      >
+                        更换目标单词本
+                      </Button>
+                      {effectiveActiveBook && (
+                        <Button
+                          type="button"
+                          variant="plain"
+                          compact
+                          disabled={saving}
+                          onClick={() => {
+                            setChosenOtherBook(null);
+                            setTargetMode('active');
+                          }}
+                        >
+                          改回当前本「{effectiveActiveBook.name}」
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="plain"
+                        compact
+                        disabled={saving}
+                        onClick={() => setTargetMode('none')}
+                      >
+                        暂不加入
+                      </Button>
+                    </div>
+                  </>
+                ) : effectiveActiveBook ? (
+                  <>
+                    <label className={styles.checkboxRow}>
+                      <input
+                        type="checkbox"
+                        className={styles.checkbox}
+                        checked={targetMode === 'active'}
+                        onChange={(e) =>
+                          setTargetMode(e.target.checked ? 'active' : 'none')
+                        }
+                        disabled={saving}
+                      />
+                      <span>同时加入当前单词本「{effectiveActiveBook.name}」</span>
+                    </label>
+                    <div className={styles.targetActions}>
+                      {hasOtherBooks && (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          compact
+                          disabled={saving}
+                          onClick={() => setPickerOpen(true)}
+                        >
+                          {targetMode === 'none' ? '选择其他单词本…' : '选择其他单词本…'}
+                        </Button>
+                      )}
+                      <span className={styles.targetHint}>
+                        {targetMode === 'none'
+                          ? '仅保存到自定义词库，暂不加入任何单词本。'
+                          : '也可选择其他已有单词本，不会改变当前学习词本。'}
+                      </span>
+                    </div>
+                  </>
+                ) : !booksLoading && books.length > 0 ? (
+                  <div className={styles.targetActions}>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      compact
+                      disabled={saving}
+                      onClick={() => setPickerOpen(true)}
+                    >
+                      选择已有单词本…
+                    </Button>
+                    <span className={styles.targetHint}>
+                      当前未选择学习本，可指定目标词本或暂不加入。
+                    </span>
+                  </div>
+                ) : !booksLoading ? (
+                  <p className={styles.targetHint}>
+                    当前暂无单词本，创建后将保存到本地自定义词库，不会自动新建单词本。
+                  </p>
+                ) : null}
+              </section>
             )}
 
             <Button
@@ -472,6 +788,24 @@ function CustomWordEditor({ rawWordId }: { rawWordId: string | undefined }) {
           </form>
         </Card>
       </div>
+
+      <WordbookPicker
+        open={pickerOpen}
+        title="选择目标单词本"
+        subtitle="仅将新词条加入所选单词本，不会改变当前学习词本。"
+        selectedId={selectedTargetBook?.id ?? null}
+        allowCreate={false}
+        onSelect={(book) => {
+          if (effectiveActiveBook && book.id === effectiveActiveBook.id) {
+            setChosenOtherBook(null);
+            setTargetMode('active');
+          } else {
+            setChosenOtherBook(book);
+            setTargetMode('other');
+          }
+        }}
+        onClose={() => setPickerOpen(false)}
+      />
     </>
   );
 }
