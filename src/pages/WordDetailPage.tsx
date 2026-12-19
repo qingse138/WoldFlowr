@@ -553,30 +553,39 @@ export function WordDetail({
 
   const handleAddActive = trackAppWrite(async () => {
     const targetBook = active;
-    if (!targetBook || !details || addingActive || addingActiveRef.current) return;
+    const targetDetails = details;
+    if (!targetBook || !targetDetails || addingActive || addingActiveRef.current) return;
     addingActiveRef.current = true;
     setAddingActive(true);
     try {
       const liveActive = await getActiveWordbook();
       const liveGeneration = await getDataGeneration();
-      if (!aliveRef.current) return;
       if (liveGeneration !== generation) {
-        showToast(new DataGenerationError('generation-changed').message);
+        if (aliveRef.current) {
+          showToast(new DataGenerationError('generation-changed').message);
+        }
         return;
       }
       if (!liveActive) {
-        void refreshWordbooks();
-        showToast('当前没有选中的单词本，本次未写入。');
+        if (aliveRef.current) {
+          void refreshWordbooks();
+          showToast('当前没有选中的单词本，本次未写入。');
+        }
         return;
       }
       if (liveActive.id !== targetBook.id) {
-        void refreshWordbooks();
-        showToast(
-          `当前单词本已切换为「${liveActive.name}」，本次未写入「${targetBook.name}」，请确认后重试。`,
-        );
+        if (aliveRef.current) {
+          void refreshWordbooks();
+          showToast(
+            `当前单词本已切换为「${liveActive.name}」，本次未写入「${targetBook.name}」，请确认后重试。`,
+          );
+        }
         return;
       }
-      await handleAddToBook(targetBook);
+      const result = await addWordbookWords(targetBook.id, [targetDetails.wordId], generation);
+      if (aliveRef.current) {
+        showToast(result.added > 0 ? `已加入「${targetBook.name}」` : `已在「${targetBook.name}」中`);
+      }
     } catch (err: unknown) {
       if (!aliveRef.current) return;
       if (err instanceof WordbookError && err.code === 'wordbook-not-found') {

@@ -414,22 +414,27 @@ export function SearchPage() {
       try {
         const liveActive = await getActiveWordbook();
         const liveGeneration = await getDataGeneration();
-        if (!aliveRef.current) return;
         if (liveGeneration !== boundGeneration) {
-          setGenerationExpired(true);
-          showToast(new DataGenerationError('generation-changed').message);
+          if (aliveRef.current) {
+            setGenerationExpired(true);
+            showToast(new DataGenerationError('generation-changed').message);
+          }
           return;
         }
         if (!liveActive) {
-          void refreshWordbooks();
-          showToast('当前没有选中的单词本，本次未写入，请先选择或新建单词本。');
+          if (aliveRef.current) {
+            void refreshWordbooks();
+            showToast('当前没有选中的单词本，本次未写入，请先选择或新建单词本。');
+          }
           return;
         }
         if (liveActive.id !== targetBook.id) {
-          void refreshWordbooks();
-          showToast(
-            `当前单词本已切换为「${liveActive.name}」，本次未写入「${targetBook.name}」，请确认后重试。`,
-          );
+          if (aliveRef.current) {
+            void refreshWordbooks();
+            showToast(
+              `当前单词本已切换为「${liveActive.name}」，本次未写入「${targetBook.name}」，请确认后重试。`,
+            );
+          }
           return;
         }
 
