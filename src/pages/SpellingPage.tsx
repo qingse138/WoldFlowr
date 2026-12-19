@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
+import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
 import { DailyPlanEditor } from '../components/DailyPlanEditor';
 import { LargeTitle } from '../components/LargeTitle';
@@ -17,21 +18,43 @@ import practice from '../components/StudyPractice.module.css';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefresh';
 import { useWordbooks } from '../hooks/useWordbooks';
-import { DataGenerationError } from '../services/data-generation';
+import { DataGenerationError, type DataGeneration } from '../services/data-generation';
+import { getActiveDictionaryVersion } from '../services/dictionary-init';
 import { listLearningWords } from '../services/learning-word-list';
 import {
   createSpellingRequestId, getSpellingCandidates, listResumableSpellingSessions, resumeSpellingSession,
   SpellingError, startSpellingSession, type SpellingCandidates,
 } from '../services/spelling-sessions';
 import { getWordbook } from '../services/wordbooks';
-import type { WordbookId, WordId } from '../types';
+import type { StudyDate, WordbookId, WordId } from '../types';
 import { spellingPrompts, spellingSelections, type SpellingPrompt, type SpellingSelection, type SpellingTrainingOptions } from '../types/spelling';
 import styles from './SpellingPage.module.css';
 
 const pickerPageSize = 30;
 const noWords: WordId[] = [];
+
+type ActionContext = {
+  wordbookId: WordbookId;
+  studyDate: StudyDate;
+  generation: DataGeneration;
+};
+
+type PendingAction = {
+  context: ActionContext;
+  run: (isCurrent: () => boolean) => Promise<void>;
+};
+
+function sameActionContext(left: ActionContext | null, right: ActionContext | null): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.wordbookId === right.wordbookId &&
+    left.studyDate === right.studyDate &&
+    left.generation === right.generation
+  );
+}
 
 function readPracticeLimit(input: HTMLInputElement): number | undefined | null {
   if (!input.validity.valid) return null;
@@ -69,16 +92,27 @@ export function SpellingPage() {
   const [readAfterSave, setReadAfterSave] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [retry, setRetry] = useState<(() => Promise<void>) | null>(null);
+  const [retry, setRetry] = useState<PendingAction | null>(null);
   const [expired, setExpired] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const running = useRef(false);
   const alive = useRef(true);
   const sequence = useRef(0);
+  const actionEpochRef = useRef(0);
+  const retryRef = useRef<PendingAction | null>(null);
+  const lastContextRef = useRef<ActionContext | null | undefined>(undefined);
+  const loadingRef = useRef(true);
+  const readErrorRef = useRef<string | null>(null);
+  const [loadedDictVersion, setLoadedDictVersion] = useState<string | null | undefined>(undefined);
+  const handledDictVersionRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; sequence.current++; };
+    return () => {
+      alive.current = false;
+      sequence.current++;
+      actionEpochRef.current++;
+    };
   }, []);
 
   const manualIds = manual?.ids ?? noWords;
@@ -88,26 +122,81 @@ export function SpellingPage() {
 
   const refresh = useCallback(async () => {
     const id = ++sequence.current;
+    loadingRef.current = true;
     setLoading(true);
+    let dictVersionAtStart: string | null = null;
     try {
+      dictVersionAtStart = await getActiveDictionaryVersion().catch(() => null);
       const [candidates, list] = await Promise.all([getSpellingCandidates(options), listResumableSpellingSessions()]);
       if (candidates.generation !== generation || list.generation !== generation) throw new DataGenerationError('generation-changed');
       const book = candidates.wordbookId ? await getWordbook(candidates.wordbookId) : null;
       if (id !== sequence.current) return;
+      const nextContext: ActionContext | null =
+        book && candidates.wordbookId === book.id
+          ? {
+              wordbookId: book.id,
+              studyDate: candidates.plan.studyDate,
+              generation: candidates.generation,
+            }
+          : null;
+      const prevContext = lastContextRef.current;
+      lastContextRef.current = nextContext;
+      if (
+        (prevContext !== undefined && !sameActionContext(prevContext, nextContext)) ||
+        (retryRef.current && !sameActionContext(retryRef.current.context, nextContext))
+      ) {
+        actionEpochRef.current++;
+        retryRef.current = null;
+        setRetry(null);
+        setActionError(null);
+      }
+      setLoadedDictVersion(dictVersionAtStart);
       setData({ options, candidates, bookName: book?.name ?? null,
         sessions: list.sessions.filter(session => session.wordbookId === book?.id) });
+      readErrorRef.current = null;
       setReadError(null);
       setReadAfterSave(false);
     } catch (error) {
       if (id !== sequence.current) return;
-      if (error instanceof DataGenerationError && error.code === 'generation-changed') setExpired(true);
-      setReadError(describeSpellingError(error));
+      if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        actionEpochRef.current++;
+        retryRef.current = null;
+        setRetry(null);
+        setActionError(null);
+        setExpired(true);
+      }
+      setLoadedDictVersion(prev => (prev === undefined ? dictVersionAtStart : prev));
+      const message = describeSpellingError(error);
+      readErrorRef.current = message;
+      setReadError(message);
     } finally {
-      if (id === sequence.current) setLoading(false);
+      if (id === sequence.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
-  }, [generation, options, dictionary.activeVersion]);
+  }, [generation, options]);
 
-  useStudyRefresh(refresh);
+  const refreshState: StudyRefreshState = data
+    ? data.candidates.wordbookId === null || data.bookName !== null
+      ? { status: 'ready', wordbookId: data.candidates.wordbookId, studyDate: data.candidates.plan.studyDate }
+      : { status: 'unmatched' }
+    : readError
+      ? { status: 'unmatched' }
+      : { status: 'loading' };
+  useStudyRefresh(refresh, refreshState);
+
+  useEffect(() => {
+    if (dictionary.checking || expired) return;
+    if (loadedDictVersion === undefined) return;
+    if (loadedDictVersion === dictionary.activeVersion) {
+      handledDictVersionRef.current = dictionary.activeVersion;
+      return;
+    }
+    if (handledDictVersionRef.current === dictionary.activeVersion) return;
+    handledDictVersionRef.current = dictionary.activeVersion;
+    void refresh();
+  }, [dictionary.checking, dictionary.activeVersion, loadedDictVersion, expired, refresh]);
   const bookId = data?.candidates.wordbookId ?? null;
   const ids = manual?.bookId === bookId ? manual.ids : noWords;
   const mismatched = selection === 'manual' && manual !== null && manual.bookId !== bookId;
@@ -117,26 +206,42 @@ export function SpellingPage() {
   const disabled = busy || retry !== null || expired;
   const ready = data?.options === options && !loading && !readError;
 
-  async function run(action: () => Promise<void>) {
-    if (running.current || expired) return;
+  async function run(action: PendingAction) {
+    if (
+      running.current ||
+      expired ||
+      loadingRef.current ||
+      readErrorRef.current !== null ||
+      !sameActionContext(action.context, lastContextRef.current ?? null)
+    ) {
+      return;
+    }
     running.current = true;
+    const myEpoch = actionEpochRef.current;
+    const isCurrent = () => alive.current && myEpoch === actionEpochRef.current;
     setBusy(true);
     setActionError(null);
     try {
-      await action();
-      if (alive.current) setRetry(null);
+      await action.run(isCurrent);
+      if (isCurrent()) {
+        retryRef.current = null;
+        setRetry(null);
+      }
     } catch (error) {
-      if (!alive.current) return;
+      if (!isCurrent()) return;
       setActionError(error instanceof SpellingError || error instanceof DataGenerationError
         ? describeSpellingError(error) : `保存失败，可重试。 ${describeSpellingError(error)}`);
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         setExpired(true);
+        retryRef.current = null;
         setRetry(null);
       } else if (error instanceof SpellingError && error.code !== 'settings-changed') {
+        retryRef.current = null;
         setRetry(null);
         void refresh();
       } else {
-        setRetry(() => action);
+        retryRef.current = action;
+        setRetry(action);
       }
     } finally {
       running.current = false;
@@ -153,15 +258,23 @@ export function SpellingPage() {
     if (requestedLimit === null || !ready || !data || requestedLimit !== data.options.limit ||
         !bookId || mismatched || disabled || !data.candidates.wordIds.length) return;
     const snapshot = data.candidates;
+    const context: ActionContext = {
+      wordbookId: bookId,
+      studyDate: snapshot.plan.studyDate,
+      generation: snapshot.generation,
+    };
     const request = { ...data.options, requestId: createSpellingRequestId(), wordbookId: bookId, studyDate: snapshot.plan.studyDate };
-    void run(async () => {
-      const view = await startSpellingSession(request, snapshot.generation);
-      if (!alive.current) return;
-      if (view) void navigate(spellingRoundPath(view.session.id), { replace: true, state: { entry } });
-      else {
-        setActionError('所选范围当前没有可练习的单词。');
-        void refresh();
-      }
+    void run({
+      context,
+      run: async (isCurrent) => {
+        const view = await startSpellingSession(request, snapshot.generation);
+        if (!isCurrent()) return;
+        if (view) void navigate(spellingRoundPath(view.session.id), { replace: true, state: { entry } });
+        else {
+          setActionError('所选范围当前没有可练习的单词。');
+          void refresh();
+        }
+      },
     });
   }
 
@@ -177,21 +290,46 @@ export function SpellingPage() {
           <Button variant="secondary" busy={loading} onClick={() => void refresh()}>重新读取</Button>}
         {actionError && <InlineMessage tone="error">{actionError}</InlineMessage>}
         {retry && <div className={styles.actions}>
-          <Button variant="secondary" busy={busy} disabled={expired} onClick={() => void run(retry)}>重试保存</Button>
-          <Button variant="plain" disabled={busy} onClick={() => { setRetry(null); setActionError(null); void refresh(); }}>取消重试</Button>
+          <Button variant="secondary" busy={busy} disabled={expired || loading || Boolean(readError)} onClick={() => void run(retry)}>重试保存</Button>
+          <Button variant="plain" disabled={busy} onClick={() => { retryRef.current = null; setRetry(null); setActionError(null); void refresh(); }}>取消重试</Button>
         </div>}
         {!data && loading && <p role="status" className={practice.loadingWrap}>正在读取拼写计划和断点…</p>}
         {data && <section className={styles.stack}>
           <div className={styles.session}>
-            <p>{data.bookName ? `当前词本：${data.bookName}` : <>请在<Link to="/books">单词本</Link>创建或选择词本。</>}</p>
-            <Button variant="secondary" compact disabled={disabled || !ready} onClick={() => setPickerOpen(true)}>切换词本</Button>
+            {data.bookName ? (
+              <button
+                type="button"
+                className={styles.bookSwitcher}
+                disabled={disabled || !ready}
+                aria-label="切换词本"
+                onClick={() => setPickerOpen(true)}
+              >
+                <span>{data.bookName}</span>
+                <Icon name="chevronDown" size={18} />
+              </button>
+            ) : (
+              <>
+                <p>请在<Link to="/books">单词本</Link>创建或选择词本。</p>
+                <Button variant="secondary" compact disabled={disabled || !ready} onClick={() => setPickerOpen(true)}>切换词本</Button>
+              </>
+            )}
+            <Button variant="plain" compact disabled={disabled || !data || Boolean(readError)} aria-label="编辑每日拼写目标"
+              onClick={() => setGoalEdit(true)}>调整计划</Button>
           </div>
-          <div className={styles.session}>
-            {plan && <p>今日已完成 {plan.completed} / {plan.spellingTarget} 词</p>}
-          <Button variant="plain" disabled={disabled || !ready} aria-label="编辑每日拼写目标"
-            onClick={() => setGoalEdit(true)}>调整计划</Button>
-          </div>
-          {plan && plan.spellingTarget > 0 && <ProgressBar value={plan.completed} max={plan.spellingTarget} label="每日拼写进度" />}
+          {plan && (
+            <div className={styles.goalSummary}>
+              <p>
+                {plan.spellingTarget === 0
+                  ? plan.completed > 0
+                    ? `未设每日目标（今日已拼写 ${plan.completed} 词）`
+                    : '未设每日目标'
+                  : plan.remaining === 0
+                    ? `每日目标已完成 · 今日已完成 ${plan.completed} / ${plan.spellingTarget} 词`
+                    : `今日已完成 ${plan.completed} / ${plan.spellingTarget} 词`}
+              </p>
+              {plan.spellingTarget > 0 && <ProgressBar value={plan.completed} max={plan.spellingTarget} label="每日拼写进度" />}
+            </div>
+          )}
         </section>}
         {goalEdit && <DailyPlanEditor initial="spellingTarget" onClose={() => setGoalEdit(false)}
           onPartialSaved={() => { void refresh(); }}
@@ -209,9 +347,18 @@ export function SpellingPage() {
                 {request ? ` · ${selectionLabels[request.selection]}` : ' · 原轮次未记录范围'}</span>
               <Button variant={i ? "secondary" : "primary"} fullWidth disabled={disabled || !ready} aria-label={`继续拼写 第 ${i + 1} 轮`} onClick={() => {
                 const snapshot = data.candidates;
-                void run(async () => {
-                  const view = await resumeSpellingSession(session.id, snapshot.generation);
-                  if (alive.current) void navigate(spellingRoundPath(view.session.id), { replace: true, state: { entry } });
+                if (!snapshot.wordbookId) return;
+                const context: ActionContext = {
+                  wordbookId: snapshot.wordbookId,
+                  studyDate: snapshot.plan.studyDate,
+                  generation: snapshot.generation,
+                };
+                void run({
+                  context,
+                  run: async (isCurrent) => {
+                    const view = await resumeSpellingSession(session.id, snapshot.generation);
+                    if (isCurrent()) void navigate(spellingRoundPath(view.session.id), { replace: true, state: { entry } });
+                  },
                 });
               }}>继续拼写</Button>
             </div>;
@@ -261,7 +408,7 @@ export function SpellingPage() {
             {!ready && !readError && <p role="status">正在读取可练习单词…</p>}
             {ready && <div aria-live="polite">
               {mismatched ? null : selection === 'daily' && plan?.remaining === 0
-                ? <p>{plan.spellingTarget ? '今日拼写额度已用完' : '未设每日目标'}，可调整计划或更换选词范围。</p>
+                ? <p>{plan.spellingTarget ? '每日目标已完成（今日拼写额度已用完）' : '当前每日拼写目标为 0'}，可调整计划或更换选词范围。</p>
                 : <>
                   {data.candidates.wordIds.length > 0 && <p>可练习 {data.candidates.wordIds.length} 词</p>}
                   {data.candidates.unavailableWordIds.length > 0 &&

@@ -259,6 +259,9 @@
 .detailLinkRow {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
 }
 
 .ratingBar {
@@ -380,6 +383,8 @@
 .lesson {
   width: 100%;
   min-width: 0;
+  min-height: 0;
+  flex: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -423,6 +428,12 @@
 .focusPage .line { font-size: 18px; }
 .focusPage .ratingBar { padding: 8px 0; }
 .consolidation { padding-top: 12px; }
+.consolidationPage {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
 .roundList {
   flex: 0 0 min(320px, 32%);
   padding: calc(20px + var(--safe-top)) 20px max(20px, var(--safe-bottom));
@@ -432,9 +443,96 @@
   overflow-wrap: anywhere;
 }
 .roundList h2 { font-size: 18px; }
-.roundList h3 { margin: 24px 0 10px; color: var(--text-2); font-size: 14px; }
+.roundList h3 { margin: 20px 0 8px; color: var(--text-2); font-size: 14px; }
 .roundList strong { color: var(--primary); font-size: 20px; }
 .roundList li { padding: 12px 0; border-bottom: 1px solid var(--separator); }
+.currentWordItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.roundListHint {
+  margin-top: 4px;
+  font-size: var(--text-caption);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.answeredList {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 12px;
+}
+.answeredItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.answeredItemHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.answeredWord {
+  font-weight: 600;
+  font-size: var(--text-body);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.briefMeaning {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.briefErrorRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.briefErrorText {
+  font-size: var(--text-caption);
+  color: var(--danger);
+}
+.quickNoteForm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.quickNoteHint {
+  font-size: var(--text-caption);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.quickNoteActions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: var(--space-1);
+}
+.lessonHeaderSpacer {
+  min-width: 64px;
+}
+.lessonHeaderProgress {
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.shortcutHint {
+  display: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .shortcutHint {
+    display: block;
+    text-align: center;
+    font-size: var(--text-caption);
+    color: var(--text-3);
+  }
+}
 @media (max-width: 959px) {
   .roundList { position: fixed; inset: 0 0 0 auto; width: min(320px, 84%); z-index: 60; }
   .scrim { position: fixed; inset: 0; z-index: 59; background: var(--overlay); }

@@ -286,7 +286,7 @@ test('保存过程中另页切本，加入目标仍绑定原词本', async ({ pa
   await waitHeld(page);
   await button(peer, '切换词本').click();
   await peer.getByRole('option', { name: new RegExp(`^${fallback}`) }).click();
-  await expect(peer.getByText(`当前词本：${fallback}`)).toBeVisible();
+  await expect(peer.getByRole('button', { name: '切换词本' })).toContainText(fallback);
   const switched = await readLearningData(peer);
   const expected = withCustom(before);
   expectSnapshot(switched, { ...expected, stores: { ...expected.stores,

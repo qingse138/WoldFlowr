@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Link, useLocation } from 'react-router';
+import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
+import buttonStyles from '../components/Button.module.css';
 import { Card } from '../components/Card';
 import {
   consolidationPath, describeConsolidationError, orderLabels, selectionLabels,
@@ -23,6 +24,7 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
 }) {
   const { settings } = useSettings();
   const { state } = useLocation();
+  const navigate = useNavigate();
   const { id, studyDate, wordbookId, selection, order, updatedAt } = view.session;
   const { generation, currentStudyDate } = view;
   const [summary, setSummary] = useState<Awaited<ReturnType<typeof getConsolidationSummary>> | null>(null);
@@ -69,17 +71,29 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
         </dl>
       </>}
       {launch.error && <InlineMessage tone="error">{launch.error}</InlineMessage>}
-      {view.state === 'completed' && (canStart || launch.retrying) && (
-        <Button fullWidth busy={launch.busy} disabled={busy || launch.blocked} onClick={() => {
-          onStartNewRound();
-          void launch.launch(requestId => studyDate === currentStudyDate
-            ? startNewConsolidationRound(id, generation, requestId)
-            : startConsolidationSession({ wordbookId, studyDate: currentStudyDate, selection, order }, generation, requestId));
-        }}>
-          {launch.retrying ? '重试开始新一轮' : '开始新一轮'}
+      <div className={styles.summaryActions}>
+        {view.state === 'completed' && (canStart || launch.retrying) && (
+          <Button fullWidth busy={launch.busy} disabled={busy || launch.blocked} onClick={() => {
+            onStartNewRound();
+            void launch.launch(requestId => studyDate === currentStudyDate
+              ? startNewConsolidationRound(id, generation, requestId)
+              : startConsolidationSession({ wordbookId, studyDate: currentStudyDate, selection, order }, generation, requestId));
+          }}>
+            {launch.retrying ? '重试开始新一轮' : '开始新一轮'}
+          </Button>
+        )}
+        <Link
+          to={consolidationPath}
+          replace
+          state={state}
+          className={`${buttonStyles.button} ${buttonStyles.secondary} ${buttonStyles.fullWidth} ${styles.linkButton}`}
+        >
+          返回今日巩固
+        </Link>
+        <Button variant="secondary" fullWidth onClick={() => void navigate('/')}>
+          返回首页
         </Button>
-      )}
-      <Link to={consolidationPath} replace state={state}>返回今日巩固</Link>
+      </div>
     </Card>
   );
 }

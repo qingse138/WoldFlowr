@@ -7,13 +7,14 @@ import {
 } from '../components/consolidation-ui';
 import { formatCount, wordPath } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
-import { NavBar } from '../components/NavBar';
 import { ProgressBar } from '../components/ProgressBar';
+import { ResponsivePanel } from '../components/ResponsivePanel';
 import { StudyCard } from '../components/StudyCard';
 import { StudyRatingButtons } from '../components/StudyRatingButtons';
 import styles from '../components/StudyPractice.module.css';
 import { Tag } from '../components/Tag';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { getWordSpelling } from '../lib/word-identity';
+import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefresh';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { usePresentationTimer } from '../hooks/usePresentationTimer';
@@ -53,6 +54,8 @@ function ConsolidationRound({ id }: { id: string }) {
   const [writeError, setWriteError] = useState<WriteError | null>(null);
   // The initial checkpoint read starts in an effect. Keep the exit control stable until it settles.
   const [busy, setBusy] = useState(true);
+  const [listOpen, setListOpen] = useState(false);
+  const listTrigger = useRef<HTMLButtonElement>(null);
   const locked = useRef(false);
   const refreshQueued = useRef(false);
   const savedAwaitingRead = useRef(false);
@@ -115,7 +118,16 @@ function ConsolidationRound({ id }: { id: string }) {
     }
   }, [generation, id]);
 
-  useStudyRefresh(refresh);
+  const refreshState: StudyRefreshState = view
+    ? view.state === 'ready' || view.state === 'awaiting-continuation' || view.state === 'no-pending-words'
+      ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
+      : view.state === 'completed' || view.state === 'book-deleted'
+        ? { status: 'ready', studyDate: view.currentStudyDate }
+        : { status: 'unmatched' }
+    : readError
+      ? { status: 'unmatched' }
+      : { status: 'loading' };
+  useStudyRefresh(refresh, refreshState);
 
   function writeCheckpoint(view: ConsolidationView, run: CheckpointWrite['run']) {
     void refresh({ checkpoint: checkpointKey(view), run });
@@ -123,12 +135,41 @@ function ConsolidationRound({ id }: { id: string }) {
 
   const exit = () => void navigate(consolidationPath, { replace: true, state });
 
+  const isReady = view?.state === 'ready';
+  const closeList = () => setListOpen(false);
+  const upcomingWords = isReady ? view.session.pending.slice(1) : [];
+  const exitedCount = isReady
+    ? Math.max(0, view.session.snapshot.length - view.session.pending.length)
+    : 0;
+  const headerProgress = isReady
+    ? `剩余 ${formatCount(view.session.pending.length)} / ${formatCount(view.session.snapshot.length)} 词`
+    : view?.state === 'completed' || view?.state === 'book-deleted'
+      ? '巩固总结'
+      : '今日巩固';
+
   return (
-    <>
-      <NavBar title="今日巩固" showBack={false} trailing={
-        <Button variant="plain" compact disabled={busy} onClick={exit}>退出练习</Button>
-      } />
-      <div className={view?.state === 'ready' ? `${styles.page} ${styles.focusPage} ${styles.consolidation}` : styles.page}>
+    <div className={styles.workspace}>
+      <div className={styles.lesson}>
+        <header className={styles.lessonHeader}>
+          <Button variant="plain" compact aria-label="退出练习" disabled={busy} onClick={exit}>
+            ‹ 退出
+          </Button>
+          <span className={styles.lessonHeaderProgress}>{headerProgress}</span>
+          {isReady ? (
+            <button
+              ref={listTrigger}
+              type="button"
+              className={styles.toggle}
+              onClick={() => (listOpen ? closeList() : setListOpen(true))}
+              aria-expanded={listOpen}
+            >
+              {listOpen ? '收起词表' : '词表'}
+            </button>
+          ) : (
+            <span className={styles.lessonHeaderSpacer} aria-hidden="true" />
+          )}
+        </header>
+        <div className={isReady ? `${styles.page} ${styles.focusPage} ${styles.consolidation}` : `${styles.page} ${styles.consolidationPage}`}>
         {writeError?.kind === 'checkpoint' && <InlineMessage tone="error">{writeError.message}</InlineMessage>}
         {writeError?.kind === 'stale-operation' && (
           <InlineMessage tone="error">
@@ -183,8 +224,58 @@ function ConsolidationRound({ id }: { id: string }) {
           <ConsolidationSummary view={view} busy={busy} refresh={refresh} onStartNewRound={() => setWriteError(null)} />
         )}
         {view?.state !== 'ready' && <p className={styles.remainingRow}>{consolidationNotice}</p>}
+        </div>
       </div>
-    </>
+      {isReady && listOpen && (
+        <>
+          <div data-panel-scrim="" className={styles.scrim} onClick={closeList} />
+          <ResponsivePanel
+            className={styles.roundList}
+            label="本轮巩固词表"
+            trigger={listTrigger}
+            onClose={closeList}
+          >
+            <div className={styles.progressTop}>
+              <h2>本轮巩固词表</h2>
+              <Button variant="plain" compact onClick={closeList}>
+                关闭
+              </Button>
+            </div>
+            <h3>当前</h3>
+            <div className={styles.currentWordItem}>
+              <strong>{view.current.word}</strong>
+              <Tag tone="primary">当前待答</Tag>
+            </div>
+            <p className={styles.roundListHint}>当前卡片翻面后才显示释义。</p>
+            <h3>待继续练习 · {formatCount(upcomingWords.length)}</h3>
+            {upcomingWords.length === 0 ? (
+              <p className={styles.roundListHint}>当前为本轮最后一个待练词。</p>
+            ) : (
+              <ul className={styles.answeredList}>
+                {upcomingWords.map((wordId) => (
+                  <li key={wordId} className={styles.answeredItem}>
+                    <div className={styles.answeredItemHead}>
+                      <span className={styles.answeredWord}>{getWordSpelling(wordId)}</span>
+                      {view.session.repeating.includes(wordId) && (
+                        <Tag tone="warning">重复练习</Tag>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {exitedCount > 0 && (
+              <>
+                <h3>已退出待办 · {formatCount(exitedCount)}</h3>
+                <p className={styles.roundListHint}>
+                  包含已完成评分或因成员/背诵状态变更从待办移出的原快照词条。
+                </p>
+              </>
+            )}
+          </ResponsivePanel>
+        </>
+      )}
+    </div>
   );
 }
 

@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { EmptyState } from '../components/EmptyState';
+import { consolidationPath } from '../components/consolidation-ui';
 import {
   describeError,
   formatCount,
@@ -10,6 +11,7 @@ import {
   recallRatingLabel,
   studyPath,
 } from '../components/format';
+import { spellingPath } from '../components/spelling-ui';
 import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
@@ -24,6 +26,7 @@ import {
   getRecallSessionSummary,
   type RecallSessionSummary,
 } from '../services/recall-summary';
+import { getWordbook } from '../services/wordbooks';
 import type { RecallRating } from '../types';
 import styles from './RecallSummaryPage.module.css';
 
@@ -71,6 +74,7 @@ export function RecallSummaryPage() {
 
   const [summary, setSummary] = useState<RecallSessionSummary | null>(null);
   const [homeData, setHomeData] = useState<HomeLearningData | null>(null);
+  const [originBookExists, setOriginBookExists] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,9 +99,11 @@ export function RecallSummaryPage() {
         getRecallSessionSummary(id),
         getHomeLearningData().catch(() => null),
       ]);
+      const originBook = await getWordbook(sessionSummary.wordbookId).catch(() => undefined);
       if (!aliveRef.current || seq !== loadSeqRef.current) return;
       setSummary(sessionSummary);
       setHomeData(home);
+      setOriginBookExists(originBook === undefined ? null : originBook !== null);
     } catch (err: unknown) {
       if (!aliveRef.current || seq !== loadSeqRef.current) return;
       if (err instanceof RecallError && err.code === 'session-not-found') {
@@ -186,10 +192,43 @@ export function RecallSummaryPage() {
     summary.todayPlan.remaining.new + summary.todayPlan.remaining.review;
 
   const isSessionCompleted = summary.state === 'completed';
-  const originBookDeleted = summary.state === 'book-deleted';
+  const originBookDeleted = summary.state === 'book-deleted' || originBookExists === false;
+  const isOtherBook =
+    !originBookDeleted &&
+    (summary.state === 'book-changed' ||
+      (homeData?.wordbook !== null &&
+        homeData?.wordbook !== undefined &&
+        homeData.wordbook.id !== summary.wordbookId));
+  const isHistoricalDay = summary.studyDate !== summary.todayPlan.studyDate;
   const canResumeSession = summary.state === 'ready' || summary.state === 'awaiting-continuation';
   const hasImmediateNextWork =
     canResumeSession || (!originBookDeleted && Boolean(homeData && homeData.action !== 'none'));
+
+  const primaryActionLabel =
+    canResumeSession || (isSessionCompleted && !isOtherBook && !isHistoricalDay)
+      ? '继续学习'
+      : '学习当前任务';
+
+  let followUpContextNote: string | null = null;
+  if (originBookDeleted || isOtherBook || isHistoricalDay) {
+    const reasons: string[] = [];
+    if (originBookDeleted) {
+      reasons.push('本轮起始单词本已删除');
+    } else if (isOtherBook) {
+      reasons.push('本轮属于其他单词本');
+    }
+    if (isHistoricalDay) {
+      reasons.push(`本轮属于历史学习日（${summary.studyDate}）`);
+    }
+    const activeBookHint = homeData?.wordbook
+      ? `当前单词本「${homeData.wordbook.name}」`
+      : '当前所选单词本';
+    if (hasImmediateNextWork && !canResumeSession) {
+      followUpContextNote = `${reasons.join('，')}。下方「${primaryActionLabel}」、「今日巩固」和「拼写练习」均指向${activeBookHint}与当前学习日（${summary.todayPlan.studyDate}），不会自动切换回原词本；「今日巩固」和「拼写练习」仅前往对应页面，不会自动开始新轮次。`;
+    } else {
+      followUpContextNote = `${reasons.join('，')}。下方「今日巩固」和「拼写练习」仅前往对应页面，均指向${activeBookHint}与当前学习日（${summary.todayPlan.studyDate}），不会自动切换词本或开始新轮次。`;
+    }
+  }
 
   const continueTargetPath = canResumeSession
     ? studyPath(summary.sessionId)
@@ -352,15 +391,35 @@ export function RecallSummaryPage() {
           </div>
         </Card>
 
+        {followUpContextNote && (
+          <InlineMessage tone="info">{followUpContextNote}</InlineMessage>
+        )}
+
         <div className={styles.actions}>
           {hasImmediateNextWork && (
             <Button
               fullWidth
               onClick={() => void navigate(continueTargetPath)}
             >
-              {canResumeSession || isSessionCompleted ? '继续学习' : '学习当前任务'}
+              {primaryActionLabel}
             </Button>
           )}
+          <div className={styles.followUpRow}>
+            <Button
+              variant="secondary"
+              fullWidth
+              onClick={() => void navigate(consolidationPath)}
+            >
+              今日巩固
+            </Button>
+            <Button
+              variant="secondary"
+              fullWidth
+              onClick={() => void navigate(spellingPath)}
+            >
+              拼写练习
+            </Button>
+          </div>
           <Button
             variant={hasImmediateNextWork ? 'secondary' : 'primary'}
             fullWidth

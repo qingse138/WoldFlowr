@@ -71,3 +71,54 @@
   overflow-wrap: anywhere;
   font-weight: 600;
 }
+
+.bookHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.bookSwitcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--touch);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.bookSwitcher span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bookSwitcher svg {
+  flex-shrink: 0;
+  color: var(--text-2);
+}
+
+.bookSwitcher:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.studyDateTag {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+}
+
+.summaryActions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: var(--space-1);
+}
+
+.linkButton {
+  text-decoration: none;
+}

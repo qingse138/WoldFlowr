@@ -411,7 +411,8 @@ test('跨学习日保留原断点，切换词本后暂停，候选为零仍可�
   await expect(page.getByText(/当前单词本已切换。原断点已保留/)).toBeVisible();
   await expect(page.getByRole('button', { name: '显示释义' })).toHaveCount(0);
   await page.getByRole('button', { name: '退出练习' }).click();
-  await expect(page.getByText('空词本 · 学习日 2026-12-10')).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换词本' })).toContainText('空词本');
+  await expect(page.getByText('学习日 2026-12-10')).toBeVisible();
   await expect(page.getByRole('button', { name: '继续练习' })).toHaveCount(0);
   await peer.close();
   await page.goto(new URL('#/', page.url()).href);
@@ -420,7 +421,8 @@ test('跨学习日保留原断点，切换词本后暂停，候选为零仍可�
   await expect(page.getByRole('button', { name: '切换当前单词本：手机测试词本' })).toBeVisible();
   await page.clock.setFixedTime(new Date('2026-12-11T04:01:00'));
   await openConsolidation(page);
-  await expect(page.getByText('手机测试词本 · 学习日 2026-12-11')).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换词本' })).toContainText('手机测试词本');
+  await expect(page.getByText('学习日 2026-12-11')).toBeVisible();
   await expect(page.getByRole('radio', { name: '今日全部单词 0 词' })).toBeChecked();
   await expect(page.getByRole('button', { name: '开始练习' })).toBeDisabled();
   await page.getByRole('button', { name: '继续练习' }).click();

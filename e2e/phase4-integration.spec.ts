@@ -332,14 +332,14 @@ test('4B 正式页面贯通词本、三个学习模块、跨页统计、全量�
   const lastRead = (await readStatisticsTrace(stats)).at(-1)!.id;
   await button(page, '切换词本').click();
   await page.getByRole('option', { name: new RegExp(`^${peer.name}`) }).click();
-  await expect(page.getByText(`当前词本：${peer.name}`)).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换词本' })).toContainText(peer.name);
   await waitForStatisticsRead(stats, lastRead, { outcome: 'complete' });
   const switched = await readLearningData(stats);
   expectTransition(live, switched, ['settings']);
   expect(rows(switched, 'settings')).toMatchObject([{ activeWordbookId: peer.id }]);
   await button(page, '切换词本').click();
   await page.getByRole('option', { name: new RegExp(`^${main.name}`) }).click();
-  await expect(page.getByText(`当前词本：${main.name}`)).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换词本' })).toContainText(main.name);
   expect(await readLearningData(page)).toEqual(live);
 
   const oldStudy = await context.newPage();
@@ -512,7 +512,7 @@ test('4B 同库两页：异种评分、真实失败回滚、已保存仅重读�
   await go(peer, pages, '/spelling');
   await button(peer, '切换词本').click();
   await peer.getByRole('option', { name: /^跨页对照词本/ }).click();
-  await expect(peer.getByText('当前词本：跨页对照词本')).toBeVisible();
+  await expect(peer.getByRole('button', { name: '切换词本' })).toContainText('跨页对照词本');
   const switched = await readLearningData(peer);
   expectTransition(committed, switched, ['settings']);
   await button(page, /^熟练/).click();
@@ -521,7 +521,7 @@ test('4B 同库两页：异种评分、真实失败回滚、已保存仅重读�
 
   await button(peer, '切换词本').click();
   await peer.getByRole('option', { name: new RegExp(`^${main.name}`) }).click();
-  await expect(peer.getByText(`当前词本：${main.name}`)).toBeVisible();
+  await expect(peer.getByRole('button', { name: '切换词本' })).toContainText(main.name);
   await page.reload();
   await button(page, '显示释义').click();
   const beforeRemove = await readLearningData(page);

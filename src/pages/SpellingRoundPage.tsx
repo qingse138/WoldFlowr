@@ -4,16 +4,16 @@ import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { formatDuration } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
-import { NavBar } from '../components/NavBar';
 import { ProgressBar } from '../components/ProgressBar';
 import {
-  describeSpellingError, reopenSpellingHome, spellingPath, spellingRatingLabels, type SpellingSetupLocation,
+  describeSpellingError, formatSpellingAccuracy, reopenSpellingHome, spellingPath, spellingRatingLabels, type SpellingSetupLocation,
 } from '../components/spelling-ui';
 import practice from '../components/StudyPractice.module.css';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefresh';
 import { DataGenerationError, type DataGeneration } from '../services/data-generation';
+import { getActiveDictionaryVersion } from '../services/dictionary-init';
 import {
   getSpellingHint, getSpellingRoundSnapshot, leaveSpellingSession, resumeSpellingSession,
   SpellingError, submitSpellingAnswer, type SpellingRoundSnapshot, type SpellingSessionView,
@@ -86,7 +86,10 @@ function SpellingRound({ id }: { id: string }) {
   const [writing, setWriting] = useState(false);
   const active = useRef(true);
   const locked = useRef(false);
+  const pendingRefresh = useRef(false);
   const readSequence = useRef(0);
+  const [loadedDictVersion, setLoadedDictVersion] = useState<string | null | undefined>(undefined);
+  const handledDictVersionRef = useRef<string | null | undefined>(undefined);
   const feedbackReference = useRef<FeedbackReference | null | undefined>(undefined);
   if (feedbackReference.current === undefined) {
     feedbackReference.current = restoreFeedbackReference(location?.feedback, id, generation);
@@ -94,6 +97,8 @@ function SpellingRound({ id }: { id: string }) {
   const view = snapshot?.view;
   const busy = reading || writing;
   const expired = notice?.kind === 'expired';
+  const expiredRef = useRef(expired);
+  expiredRef.current = expired;
   const blocked = busy || Boolean(readError) || expired;
   const shownFeedback = readError ? null : snapshot?.feedback;
   const savedAwaitingRead = notice?.kind === 'saved';
@@ -106,11 +111,15 @@ function SpellingRound({ id }: { id: string }) {
   const read = useCallback(async () => {
     const request = ++readSequence.current;
     const reference = feedbackReference.current;
+    pendingRefresh.current = false;
     setReading(true);
     setNotice(current => current?.kind === 'conflict' && current.synced ? { ...current, synced: false } : current);
+    let dictVersionAtStart: string | null = null;
     try {
+      dictVersionAtStart = await getActiveDictionaryVersion().catch(() => null);
       const next = await getSpellingRoundSnapshot(id, generation, reference?.operationId);
       if (request !== readSequence.current) return;
+      setLoadedDictVersion(dictVersionAtStart);
       if (reference === feedbackReference.current) {
         setSnapshot(next);
         if (reference && !next.feedback) {
@@ -132,12 +141,15 @@ function SpellingRound({ id }: { id: string }) {
     } catch (error) {
       if (request !== readSequence.current) return;
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        expiredRef.current = true;
+        pendingRefresh.current = false;
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
         setReadError(null);
       } else {
+        setLoadedDictVersion(prev => (prev === undefined ? dictVersionAtStart : prev));
         setReadError(describeSpellingError(error));
       }
     } finally {
@@ -146,9 +158,36 @@ function SpellingRound({ id }: { id: string }) {
   }, [id, generation]);
 
   const refresh = useCallback(() => {
-    if (!locked.current && !expired) void read();
-  }, [read, expired, dictionary.activeVersion]);
-  useStudyRefresh(refresh);
+    if (expiredRef.current || expired) return;
+    if (locked.current) {
+      pendingRefresh.current = true;
+      return;
+    }
+    void read();
+  }, [read, expired]);
+
+  const refreshState: StudyRefreshState = view
+    ? view.state === 'ready' || view.state === 'quota-reached'
+      ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
+      : view.state === 'completed' || view.state === 'book-deleted'
+        ? { status: 'ready', studyDate: view.currentStudyDate }
+        : { status: 'unmatched' }
+    : readError
+      ? { status: 'unmatched' }
+      : { status: 'loading' };
+  useStudyRefresh(refresh, refreshState);
+
+  useEffect(() => {
+    if (dictionary.checking || expired) return;
+    if (loadedDictVersion === undefined) return;
+    if (loadedDictVersion === dictionary.activeVersion) {
+      handledDictVersionRef.current = dictionary.activeVersion;
+      return;
+    }
+    if (handledDictVersionRef.current === dictionary.activeVersion) return;
+    handledDictVersionRef.current = dictionary.activeVersion;
+    refresh();
+  }, [dictionary.checking, dictionary.activeVersion, loadedDictVersion, expired, refresh]);
 
   function saveFeedbackReference(reference: FeedbackReference | null) {
     feedbackReference.current = reference;
@@ -163,22 +202,27 @@ function SpellingRound({ id }: { id: string }) {
   }
 
   async function write(action: Write) {
-    if (locked.current || expired) return;
+    if (locked.current || expiredRef.current || expired) return;
     locked.current = true;
     readSequence.current++;
     setReading(false);
     setWriting(true);
     setNotice(null);
+    let exited = false;
     try {
       await action.run();
       if (!active.current) return;
-      if (!action.exits) {
+      if (action.exits) {
+        exited = true;
+      } else {
         setNotice({ kind: 'saved', submitsAnswer: action.submitsAnswer === true });
         await read();
       }
     } catch (error) {
       if (!active.current) return;
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        expiredRef.current = true;
+        pendingRefresh.current = false;
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
         feedbackReference.current = null;
@@ -195,6 +239,10 @@ function SpellingRound({ id }: { id: string }) {
     } finally {
       locked.current = false;
       if (active.current) setWriting(false);
+      if (pendingRefresh.current && active.current && !exited && !expiredRef.current) {
+        pendingRefresh.current = false;
+        void read();
+      }
     }
   }
 
@@ -224,11 +272,20 @@ function SpellingRound({ id }: { id: string }) {
   const completionLabel = view?.state === 'completed' ? '查看总结' : '继续下一题';
   const staleNotice = notice?.kind === 'conflict';
 
-  return <>
-    <NavBar title="拼写练习" showBack={false} trailing={
-      <Button compact variant="plain" disabled={busy || savedAwaitingRead || notice?.kind === 'retry'} onClick={exit}>退出练习</Button>
-    } />
-    <div className={`${practice.page} ${styles.round}`}>
+  const progressText = view
+    ? !shownFeedback && summary && !pendingReconciliation
+      ? '拼写总结'
+      : `${Math.min(view.session.position + Number(view.state === 'ready' && !shownFeedback), view.session.queue.length)} / ${view.session.queue.length} 题`
+    : '拼写练习';
+
+  return <div className={practice.workspace}>
+    <div className={practice.lesson}>
+      <header className={practice.lessonHeader}>
+        <Button compact variant="plain" aria-label="退出练习" disabled={busy || savedAwaitingRead || notice?.kind === 'retry'} onClick={exit}>‹ 退出</Button>
+        <span className={practice.lessonHeaderProgress}>{progressText}</span>
+        <span className={practice.lessonHeaderSpacer} aria-hidden="true" />
+      </header>
+      <div className={`${practice.page} ${styles.round}`}>
       {notice && notice.kind !== 'saved' && <InlineMessage tone="error">
         {notice.message}{staleNotice && notice.synced && !reading && !readError && ' 已同步最新进度。'}
       </InlineMessage>}
@@ -243,8 +300,6 @@ function SpellingRound({ id }: { id: string }) {
       {expired && <Button onClick={reopenSpellingHome}>重新打开首页</Button>}
       {!view && reading && !readError && <p className={practice.loadingWrap} role="status">正在读取拼写断点…</p>}
       {view && <section className={practice.progressSection} aria-label="本轮拼写进度">
-        <p>{Math.min(view.session.position + Number(view.state === 'ready' && !shownFeedback), view.session.queue.length)}
-          {' / '}{view.session.queue.length} 题</p>
         <ProgressBar value={view.session.position} max={view.session.queue.length} label="本轮拼写进度" />
         {view.state !== 'completed' && view.session.studyDate !== view.currentStudyDate &&
           <InlineMessage tone="info">正在续练 {view.session.studyDate} 的轮次。新评分计入 {view.currentStudyDate}。</InlineMessage>}
@@ -288,7 +343,7 @@ function SpellingRound({ id }: { id: string }) {
         <h2 className={styles.heading}>拼写总结</h2>
         {view?.state === 'book-deleted' && <InlineMessage tone="warning">原单词本已删除，已提交的评分仍保留。</InlineMessage>}
         <p>已评分 {summary.scoredCount} 题 · {summary.uniqueWordCount} 个不同单词</p>
-        <p>正确率 {summary.accuracy === null ? '暂无' : `${Math.round(summary.accuracy * 100)}%`}
+        <p>正确率 {formatSpellingAccuracy(summary.accuracy, summary.correctCount, summary.scoredCount)}
           {' · '}有效用时 {formatDuration(summary.activeDurationMs)}</p>
         <ul className={styles.ratings}>
           {Object.entries(summary.ratings).map(([rating, count]) => <li key={rating}>
@@ -300,6 +355,7 @@ function SpellingRound({ id }: { id: string }) {
           <Button variant="secondary" disabled={blocked} onClick={() => backToSetup()}>返回拼写</Button>
         </div>
       </Card>}
+      </div>
     </div>
-  </>;
+  </div>;
 }
