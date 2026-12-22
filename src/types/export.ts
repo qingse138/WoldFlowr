@@ -51,6 +51,12 @@ export interface WordbookExportOptions {
    * when one or more members cannot be resolved from builtin dictionary or custom words.
    */
   readonly includeResolvableOnly?: boolean;
+  /**
+   * Optional exact signature of the unresolved member set authorized by the user during preview.
+   * When includeResolvableOnly is true and the current unresolved member set differs,
+   * exportWordbook throws ExportError('unresolved-changed') instead of silently exporting.
+   */
+  readonly expectedUnresolvedSignature?: string;
   /** Maximum representative preview rows (preview only, 1–20, default 5). */
   readonly previewLimit?: number;
   /** Optional caller generation; throws DataGenerationError('generation-changed') on mismatch. */
@@ -76,6 +82,8 @@ export interface WordbookExportPreview {
   readonly totalCount: number;
   readonly exportableCount: number;
   readonly unresolvedCount: number;
+  /** Exact deterministic signature over all unresolved (position, wordId) members, or null when unresolvedCount === 0. */
+  readonly unresolvedSignature: string | null;
   readonly unresolvedSampleIds: readonly WordId[];
   readonly previewLines: readonly string[];
   readonly previewRows: readonly WordbookExportPreviewRow[];
@@ -96,6 +104,7 @@ export interface WordbookExportResult {
   readonly totalCount: number;
   readonly exportedCount: number;
   readonly skippedUnresolvedCount: number;
+  readonly unresolvedSignature: string | null;
   readonly partial: boolean;
 }
 

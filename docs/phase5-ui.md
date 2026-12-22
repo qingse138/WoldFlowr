@@ -502,3 +502,29 @@
   - `e2e/statistics.spec.ts`（Chromium）：**12/12 通过**；注：桌面 WebKit（iPhone 13 390px）上该既有测试在 `/settings?panel=all` 直接点击手机端已被第六批隐藏的底栏主导航，属第六批既有测试定位差异，与本批无关，已如实记录。
 - **真机待验事项**：桌面 WebKit 无法替代真实 iPhone / iPad Safari 及主屏幕 PWA 环境下的系统分享表单（`navigator.share`）、文件保存至「文件 App」、大文件导出内存占用及 Excel/Numbers 打开 BOM CSV 的真机验收，保留至后续真机验收统一核验。
 
+### PR #24 首次独立审查定向修复（审查基线 `5819111268afc0b9b125b542c4ba1b2cfc205094`）
+
+1. **P1-1（单词本完整快照核对）**：升级 `createSignatureHasher()` 为长度前缀、类型标注的 64 位无歧义结构化哈希；`readWordbookSnapshot` 中 `previewLimit` 仅限制预览返回条数，单只读事务内按需分块读取全部可解析成员的 `wordNotes`/`recallCards`/`spellingCards` 并哈希全部成员顺序、缺失集合及全部已选输出字段（未选私人字段零读取，未选字段与无关词条不误失效，预览与生成间变化同步刷新预览并提示）。
+2. **P2-3（学习记录按格式完整快照核对）**：`materializeLearningRecords` 分别为 CSV（全部实际表头与列）与 JSON（全部实际结构化字段，排除 `exportedAt`）计算无歧义快照签名；仅影响 JSON 的字段变更不误失效无关 CSV 文件。
+3. **P2-1（前台复核在途交付保护）**：两个导出面板在 `focus`/`pageshow`/`visibilitychange` 首个 `await` 前同步置位 `verifyingRef`，由 `ExportFileActions` 的同步 `canDeliver` 守卫阻断同事件循环点击下载/分享/降级下载；重叠复核以递增序号防旧请求提前解锁，普通读取失败保持暂停旧文件并提供只读重试，合法点击仍同步调用 `navigator.share`。
+4. **P2-2（部分导出授权精确绑定）**：服务层新增覆盖全部缺失成员 `(position, wordId)` 的 `unresolvedSignature` 与 `expectedUnresolvedSignature` / `ExportError('unresolved-changed')` 校验；UI 授权绑定 `{ wordbookId, signature }`，缺失增减、同数量换词、超样本修改或生成前变化均强制重新确认。
+5. **P3-1（私人字段会话重置）**：关闭重开（按钮/Escape/遮罩）、切换 `wordbookId` 及 `CSV→TXT→CSV` 均重置为 `TXT` 与 `DEFAULT_WORDBOOK_CSV_FIELDS`（私人字段全部关闭，零存储持久化），普通重渲染与后台刷新保留当前会话选择。
+6. **额外授权历史测试导航修正（独立提交）**：最小修正 `e2e/statistics.spec.ts` 在窄屏 `/settings?panel=all` 下通过顶部「返回」按钮退至主导航可见再进入目标页，不改 `AppLayout` 或业务断言。
+
+**定向修复验证与性能结果**：
+- **Vitest 单元与集成测试**：新增 `src/services/export-review-fixes.test.ts`（6 项）与 `src/pages/__tests__/independent-data-export-review-fixes.test.tsx`（5 项），**连续三次全量 `npm test` 全部通过（均 61 文件 484/484 通过）**。
+- **完整快照核对性能实测（Windows / Node + fake-indexeddb，单跑 ~ 全套并发负载区间）**：
+  - 2,000 词本 CSV：`42.1–82.9 ms`（修复前 `37.6–41.8 ms`）。
+  - 10,000 词本含笔记与背诵/拼写状态（全 10 字段 CSV）：预览 `358.5–779.5 ms`、前台复核 `337.5–672.1 ms`、完整导出 `387.4–722.4 ms`。
+  - 10,500 条混合学习记录：预览 `94.5–188.3 ms`、CSV 导出 `127.4–242.7 ms`（修复前 `102.0–113.4 ms`）、JSON 导出 `108.9–213.5 ms`（修复前 `77.2–79.8 ms`）。
+  - 全部记录零截断，13 张用户逻辑表与持久代次严格零写入。
+- **TypeScript 检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + SW precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e` **6/6 通过**。
+- **双端生产 PWA 回归（Chromium + WebKit，串行执行，合计 102 通过 / 0 失败 / 12 历史归档跳过）**：
+  - `e2e/independent-data-export.spec.ts`：**10/10 通过**（Chromium 5/5、WebKit 5/5，含新增 100 词第 80 词笔记失效、部分导出缺失变更重授权、关闭重开默认 CSV 零隐私泄漏及无广播恢复同事件循环阻断）。
+  - `e2e/statistics.spec.ts`：**24/24 通过**（Chromium 12/12、WebKit 12/12，全量通过且未暴露新产品缺陷）。
+  - `e2e/settings-data-management-refinement.spec.ts`：**10/10 通过**（Chromium 5/5、WebKit 5/5）。
+  - `e2e/wordbook-refinement.spec.ts`：**16/16 通过**（Chromium 8/8、WebKit 8/8）。
+  - `e2e/backup.spec.ts`：**22 通过 / 0 失败 / 12 历史归档跳过**（Chromium 11/6、WebKit 11/6）。
+  - `e2e/phase5-ui.spec.ts`：**20/20 通过**（Chromium 10/10、WebKit 10/10）。
+

@@ -61,7 +61,9 @@ export function LearningRecordsExportPanel({
   const generation = useDataGeneration();
 
   const [format, setFormat] = useState<LearningRecordsExportFormat>('csv');
-  const [modules, setModules] = useState<LearningRecordModule[]>(() => [...LEARNING_RECORD_MODULES]);
+  const [modules, setModules] = useState<LearningRecordModule[]>(() => [
+    ...LEARNING_RECORD_MODULES,
+  ]);
   const [datePreset, setDatePreset] = useState<LearningRecordDatePreset>(initialDatePreset);
   const [customFrom, setCustomFrom] = useState<StudyDate>('');
   const [customThrough, setCustomThrough] = useState<StudyDate>('');
@@ -79,16 +81,33 @@ export function LearningRecordsExportPanel({
   const [generated, setGenerated] = useState<GeneratedRecordsExport | null>(null);
   const [generationLock, setGenerationLock] = useState<GenerationLock>(null);
 
+  const [verifying, setVerifying] = useState(false);
+  const [verifyFailed, setVerifyFailed] = useState<string | null>(null);
+
   const aliveRef = useRef(true);
   const generationLockRef = useRef<GenerationLock>(null);
   const previewSeqRef = useRef(0);
   const generateSeqRef = useRef(0);
+  const verifySeqRef = useRef(0);
   const attemptSeqRef = useRef(0);
   const generatingRef = useRef(false);
+  const verifyingRef = useRef(false);
+  const verifyFailedRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const lastKnownStudyDateRef = useRef<StudyDate | null>(null);
+  const generatedRef = useRef<GeneratedRecordsExport | null>(null);
+  generatedRef.current = generated;
   const generatedSignatureRef = useRef<string | null>(null);
   generatedSignatureRef.current = generated?.result.snapshotSignature ?? null;
+  const verifyForegroundRef = useRef<() => Promise<void>>(async () => {});
+
+  const clearVerificationState = useCallback(() => {
+    verifySeqRef.current += 1;
+    verifyingRef.current = false;
+    verifyFailedRef.current = false;
+    setVerifying(false);
+    setVerifyFailed(null);
+  }, []);
 
   const lockGeneration = useCallback((code: 'generation-changed' | 'generation-unavailable') => {
     const next: GenerationLock =
@@ -97,11 +116,18 @@ export function LearningRecordsExportPanel({
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     generatingRef.current = false;
+    verifyingRef.current = false;
+    verifyFailedRef.current = false;
+    generatedRef.current = null;
+    generatedSignatureRef.current = null;
     previewSeqRef.current += 1;
     generateSeqRef.current += 1;
+    verifySeqRef.current += 1;
     if (aliveRef.current) {
       setGenerationLock(next);
       setGenerating(false);
+      setVerifying(false);
+      setVerifyFailed(null);
       setPreviewLoading(false);
       setPreview(null);
       setGenerated(null);
@@ -115,6 +141,8 @@ export function LearningRecordsExportPanel({
     abortControllerRef.current = null;
     generateSeqRef.current += 1;
     generatingRef.current = false;
+    generatedRef.current = null;
+    generatedSignatureRef.current = null;
     setGenerating(false);
     setGenerated(null);
     setGenerateMessage(notice ? { tone: 'warning', text: notice } : null);
@@ -126,6 +154,9 @@ export function LearningRecordsExportPanel({
       aliveRef.current = false;
       previewSeqRef.current += 1;
       generateSeqRef.current += 1;
+      verifySeqRef.current += 1;
+      verifyingRef.current = false;
+      verifyFailedRef.current = false;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
     };
@@ -150,6 +181,21 @@ export function LearningRecordsExportPanel({
   }, [modules, datePreset, customFrom, customThrough]);
 
   const modulesKey = useMemo(() => modules.join(','), [modules]);
+
+  const applyResolvedPreview = useCallback(
+    (nextPreview: LearningRecordsExportPreview) => {
+      lastKnownStudyDateRef.current = nextPreview.currentStudyDate;
+      setPreview(nextPreview);
+      setPreviewError(null);
+      if (
+        generatedSignatureRef.current !== null &&
+        generatedSignatureRef.current !== nextPreview.snapshotSignature
+      ) {
+        invalidateGenerated('本地学习记录已更新，旧导出文件已失效，请重新生成最新文件。');
+      }
+    },
+    [invalidateGenerated],
+  );
 
   const loadPreview = useCallback(
     async (silent = false) => {
@@ -179,18 +225,16 @@ export function LearningRecordsExportPanel({
           includeWordId: format === 'csv' ? includeWordId : false,
           expectedGeneration: generation,
         });
-        if (!aliveRef.current || seq !== previewSeqRef.current || generationLockRef.current !== null) {
+        if (
+          !aliveRef.current ||
+          seq !== previewSeqRef.current ||
+          generationLockRef.current !== null
+        ) {
           return;
         }
-        lastKnownStudyDateRef.current = nextPreview.currentStudyDate;
-        setPreview(nextPreview);
-        setPreviewError(null);
-        if (
-          generatedSignatureRef.current !== null &&
-          generatedSignatureRef.current !== nextPreview.snapshotSignature
-        ) {
-          invalidateGenerated('本地学习记录已更新，旧导出文件已失效，请重新生成最新文件。');
-        }
+        verifyFailedRef.current = false;
+        setVerifyFailed(null);
+        applyResolvedPreview(nextPreview);
       } catch (error: unknown) {
         if (!aliveRef.current || seq !== previewSeqRef.current) return;
         if (error instanceof DataGenerationError) {
@@ -198,6 +242,8 @@ export function LearningRecordsExportPanel({
           return;
         }
         setPreview(null);
+        generatedRef.current = null;
+        generatedSignatureRef.current = null;
         setGenerated(null);
         setPreviewError(describeError(error));
       } finally {
@@ -216,7 +262,7 @@ export function LearningRecordsExportPanel({
       includeWordId,
       generation,
       validationError,
-      invalidateGenerated,
+      applyResolvedPreview,
       lockGeneration,
     ],
   );
@@ -224,6 +270,7 @@ export function LearningRecordsExportPanel({
   // Invalidate generated file and reload preview whenever any export option changes.
   useEffect(() => {
     if (generationLockRef.current !== null) return;
+    clearVerificationState();
     invalidateGenerated();
     void loadPreview(false);
   }, [
@@ -235,28 +282,97 @@ export function LearningRecordsExportPanel({
     includeWordId,
     loadPreview,
     invalidateGenerated,
+    clearVerificationState,
   ]);
+
+  // P2-1: Foreground verification with synchronous lock before first await.
+  const verifyForeground = useCallback(async () => {
+    if (!aliveRef.current || generationLockRef.current !== null) return;
+
+    const myVerifySeq = ++verifySeqRef.current;
+    // Synchronously block delivery/generation before first await so same-event-loop clicks cannot deliver stale files.
+    verifyingRef.current = true;
+    verifyFailedRef.current = false;
+    setVerifying(true);
+    setVerifyFailed(null);
+
+    const isStillCurrent = () =>
+      aliveRef.current &&
+      myVerifySeq === verifySeqRef.current &&
+      generationLockRef.current === null;
+
+    let liveGeneration: number;
+    try {
+      liveGeneration = await getDataGeneration();
+    } catch (error: unknown) {
+      if (!isStillCurrent()) return;
+      lockGeneration(error instanceof DataGenerationError ? error.code : 'generation-unavailable');
+      return;
+    }
+
+    if (!isStillCurrent()) return;
+    if (liveGeneration !== generation) {
+      lockGeneration('generation-changed');
+      return;
+    }
+
+    if (validationError !== null) {
+      verifyingRef.current = false;
+      verifyFailedRef.current = false;
+      setVerifying(false);
+      setVerifyFailed(null);
+      return;
+    }
+
+    const myPreviewSeq = ++previewSeqRef.current;
+    try {
+      const nextPreview = await previewLearningRecordsExport({
+        format,
+        modules,
+        datePreset,
+        from: datePreset === 'custom' ? customFrom : undefined,
+        through: datePreset === 'custom' ? customThrough : undefined,
+        includeWordId: format === 'csv' ? includeWordId : false,
+        expectedGeneration: generation,
+      });
+      if (!isStillCurrent() || myPreviewSeq !== previewSeqRef.current) return;
+      verifyingRef.current = false;
+      verifyFailedRef.current = false;
+      setVerifying(false);
+      setVerifyFailed(null);
+      applyResolvedPreview(nextPreview);
+    } catch (error: unknown) {
+      if (!isStillCurrent() || myPreviewSeq !== previewSeqRef.current) return;
+      if (error instanceof DataGenerationError) {
+        lockGeneration(error.code);
+        return;
+      }
+      // Ordinary read failure: never re-enable unverified stale files; allow read-only retry.
+      verifyingRef.current = false;
+      verifyFailedRef.current = true;
+      setVerifying(false);
+      setVerifyFailed(
+        '无法完成前台数据复核，为避免交付过期内容已暂停当前文件下载与分享，请点击重新核对最新数据。',
+      );
+    }
+  }, [
+    generation,
+    validationError,
+    format,
+    modules,
+    modulesKey,
+    datePreset,
+    customFrom,
+    customThrough,
+    includeWordId,
+    applyResolvedPreview,
+    lockGeneration,
+  ]);
+
+  verifyForegroundRef.current = verifyForeground;
 
   // Foreground & restore isolation check.
   useEffect(() => {
-    const verifyForeground = async () => {
-      if (!aliveRef.current || generationLockRef.current !== null) return;
-      try {
-        const liveGeneration = await getDataGeneration();
-        if (!aliveRef.current) return;
-        if (liveGeneration !== generation) {
-          lockGeneration('generation-changed');
-          return;
-        }
-        if (validationError === null) {
-          void loadPreview(true);
-        }
-      } catch (error: unknown) {
-        if (!aliveRef.current) return;
-        lockGeneration(error instanceof DataGenerationError ? error.code : 'generation-unavailable');
-      }
-    };
-
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         void verifyForeground();
@@ -278,7 +394,7 @@ export function LearningRecordsExportPanel({
       window.removeEventListener('pageshow', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [generation, validationError, loadPreview, lockGeneration]);
+  }, [verifyForeground, lockGeneration]);
 
   const toggleModule = (mod: LearningRecordModule) => {
     if (generating || generationLock !== null) return;
@@ -302,6 +418,8 @@ export function LearningRecordsExportPanel({
   const handleGenerate = async () => {
     if (
       generatingRef.current ||
+      verifyingRef.current ||
+      verifyFailedRef.current ||
       generationLockRef.current !== null ||
       validationError !== null ||
       previewLoading ||
@@ -311,10 +429,13 @@ export function LearningRecordsExportPanel({
       return;
     }
 
+    const previewSnapshotSignature = preview.snapshotSignature;
     const seq = ++generateSeqRef.current;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     generatingRef.current = true;
+    generatedRef.current = null;
+    generatedSignatureRef.current = null;
     setGenerating(true);
     setGenerateMessage(null);
     setGenerated(null);
@@ -332,12 +453,16 @@ export function LearningRecordsExportPanel({
         },
         controller.signal,
       );
-      if (!aliveRef.current || seq !== generateSeqRef.current || generationLockRef.current !== null) {
+      if (
+        !aliveRef.current ||
+        seq !== generateSeqRef.current ||
+        generationLockRef.current !== null
+      ) {
         return;
       }
 
       const attemptId = ++attemptSeqRef.current;
-      setGenerated({
+      const nextGenerated: GeneratedRecordsExport = {
         result,
         file: {
           attemptId,
@@ -347,8 +472,16 @@ export function LearningRecordsExportPanel({
           byteLength: result.byteLength,
           exportedAt: result.exportedAt,
         },
-      });
-      if (preview.snapshotSignature !== result.snapshotSignature) {
+      };
+      generatedRef.current = nextGenerated;
+      generatedSignatureRef.current = result.snapshotSignature;
+      setGenerated(nextGenerated);
+
+      if (previewSnapshotSignature !== result.snapshotSignature) {
+        setGenerateMessage({
+          tone: 'info',
+          text: '学习记录在预览后已更新，已按最新数据生成导出文件，并已同步刷新预览。',
+        });
         void loadPreview(true);
       }
     } catch (error: unknown) {
@@ -378,6 +511,8 @@ export function LearningRecordsExportPanel({
 
   const canGenerate =
     generationLock === null &&
+    !verifying &&
+    verifyFailed === null &&
     validationError === null &&
     !previewLoading &&
     !generating &&
@@ -422,6 +557,29 @@ export function LearningRecordsExportPanel({
 
       {generationLock === null && (
         <>
+          {verifying && (
+            <div className={styles.loadingRow} role="status">
+              <Spinner size={14} />
+              <span>正在复核本地最新数据，复核完成前已暂停文件交付…</span>
+            </div>
+          )}
+
+          {verifyFailed && (
+            <div className={styles.unavailableBox} role="alert">
+              <p className={styles.subtext}>{verifyFailed}</p>
+              <div>
+                <Button
+                  variant="secondary"
+                  compact
+                  disabled={verifying || generating}
+                  onClick={() => void verifyForegroundRef.current()}
+                >
+                  重新核对最新数据
+                </Button>
+              </div>
+            </div>
+          )}
+
           <div className={styles.section}>
             <h3 className={styles.sectionTitle}>导出格式</h3>
             <SegmentedControl
@@ -556,7 +714,7 @@ export function LearningRecordsExportPanel({
                 <Button
                   variant="plain"
                   compact
-                  disabled={generating}
+                  disabled={generating || verifying}
                   onClick={() => void loadPreview(false)}
                 >
                   刷新预览
@@ -696,7 +854,14 @@ export function LearningRecordsExportPanel({
               <ExportFileActions
                 key={generated.file.attemptId}
                 file={generated.file}
-                disabled={generationLock !== null}
+                disabled={generationLock !== null || verifying || verifyFailed !== null}
+                canDeliver={() =>
+                  aliveRef.current &&
+                  generationLockRef.current === null &&
+                  !verifyingRef.current &&
+                  !verifyFailedRef.current &&
+                  generatedRef.current?.file.attemptId === generated.file.attemptId
+                }
               />
             </div>
           )}

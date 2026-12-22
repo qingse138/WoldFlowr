@@ -344,3 +344,307 @@ test('3. 无广播完整恢复后旧导出预览与文件立即失效锁定，�
   await page.setViewportSize(PHONE);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(PHONE.width);
 });
+
+test('4. PR #24 真实浏览器核验：100 词本第 80 词笔记更新使旧文件失效、关闭重开私人字段恢复默认零泄漏且 13 表零写入', async ({
+  page,
+  pages,
+}) => {
+  await setupBase(page, pages);
+
+  // Seed a 100-word book with custom words and existing notes N1-1..N1-100.
+  await page.evaluate(async (at) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(
+          ['user3_wordbooks', 'user3_wordbookMembers', 'user3_customWords', 'user3_wordNotes'],
+          'readwrite',
+        );
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.objectStore('user3_wordbooks').add({ id: 'wb-100-e2e', name: '百词复核本', createdAt: at });
+        const members = tx.objectStore('user3_wordbookMembers');
+        const custom = tx.objectStore('user3_customWords');
+        const notes = tx.objectStore('user3_wordNotes');
+        for (let i = 0; i < 100; i++) {
+          const idx = String(i + 1).padStart(3, '0');
+          const word = `e2eword${idx}`;
+          const wordId = `word:v1:${word}`;
+          members.add({ wordbookId: 'wb-100-e2e', wordId, position: i });
+          custom.add({
+            id: wordId,
+            word,
+            normalizedWord: word,
+            phonetic: `ph${idx}`,
+            translation: `释义${idx}`,
+            definition: '',
+            partOfSpeech: 'n',
+          });
+          notes.add({
+            wordId,
+            text: `笔记N1-${i + 1}`,
+            examples: [`例句E1-${i + 1}`],
+            updatedAt: at,
+          });
+        }
+      });
+    } finally {
+      db.close();
+    }
+  }, AT);
+
+  const baseline1 = await readLearningData(page);
+  await go(page, pages, '/books/wb-100-e2e');
+  await page.getByRole('button', { name: '单词本更多操作' }).click();
+  await page.getByRole('button', { name: /导出单词本/ }).click();
+
+  const dialog = page.getByRole('dialog', { name: '导出单词本' });
+  await expect(dialog.getByLabel('TXT 导出预览')).toBeVisible();
+  await dialog.getByRole('radio', { name: 'CSV 表格' }).click();
+  await dialog.getByRole('checkbox', { name: '个人笔记' }).click();
+  await expect(dialog.getByRole('table', { name: 'CSV 导出预览' })).toBeVisible();
+
+  await button(dialog, '生成 CSV 文件').click();
+  const resultRegion = dialog.getByRole('region', { name: '已生成的单词本导出文件' });
+  await expect(resultRegion).toBeVisible();
+  const dlA = await captureDownload(page, button(resultRegion, '下载导出文件'));
+  expect(dlA.bytes[0]).toBe(0xef);
+  expect(dlA.bytes[1]).toBe(0xbb);
+  expect(dlA.bytes[2]).toBe(0xbf);
+  const rowsA = [...parseCsv(dlA.text.slice(1))];
+  expect(rowsA).toHaveLength(101);
+  expect(rowsA[80][0]).toBe('e2eword080');
+  expect(rowsA[80][3]).toBe('笔记N1-80');
+  await assertUnchanged(page, baseline1);
+
+  // Legitimate peer mutation: update 80th word's existing note N1-80 -> N2-80 (counts & first 5 unchanged).
+  await page.evaluate(async (at) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(['user3_wordNotes'], 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.objectStore('user3_wordNotes').put({
+          wordId: 'word:v1:e2eword080',
+          text: '笔记N2-80',
+          examples: ['例句E1-80'],
+          updatedAt: at + 1000,
+        });
+      });
+    } finally {
+      db.close();
+    }
+  }, AT);
+  const baseline2 = await readLearningData(page);
+
+  // Foreground return MUST invalidate stale file A!
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(dialog.getByText(/本地数据已更新，旧导出文件已失效/)).toBeVisible();
+  await expect(resultRegion).toHaveCount(0);
+
+  // Regenerate file B and verify actual CSV bytes now contain N2-80.
+  await button(dialog, '生成 CSV 文件').click();
+  await expect(resultRegion).toBeVisible();
+  const dlB = await captureDownload(page, button(resultRegion, '下载导出文件'));
+  const rowsB = [...parseCsv(dlB.text.slice(1))];
+  expect(rowsB).toHaveLength(101);
+  expect(rowsB[80][3]).toBe('笔记N2-80');
+  expect(dlB.text).not.toContain('笔记N1-80');
+
+  // Close & reopen same wordbook -> MUST reset to TXT & default CSV fields with ZERO private data leakage!
+  await dialog.getByRole('button', { name: '关闭' }).last().click();
+  await expect(dialog).toHaveCount(0);
+
+  await page.getByRole('button', { name: '单词本更多操作' }).click();
+  await page.getByRole('button', { name: /导出单词本/ }).click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('radio', { name: 'TXT 纯单词' })).toHaveAttribute('aria-checked', 'true');
+
+  await dialog.getByRole('radio', { name: 'CSV 表格' }).click();
+  await expect(dialog.getByRole('checkbox', { name: '个人笔记' })).not.toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: '个人例句' })).not.toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: '背诵学习状态' })).not.toBeChecked();
+  await expect(dialog.getByText(/导出文件为本地明文/)).toHaveCount(0);
+
+  await button(dialog, '生成 CSV 文件').click();
+  await expect(resultRegion).toBeVisible();
+  const dlDefault = await captureDownload(page, button(resultRegion, '下载导出文件'));
+  const rowsDefault = [...parseCsv(dlDefault.text.slice(1))];
+  expect(rowsDefault).toHaveLength(101);
+  expect(rowsDefault[0]).toEqual(['单词', '音标', '中文释义']);
+  expect(dlDefault.text).not.toContain('笔记N2-80');
+  expect(dlDefault.text).not.toContain('例句E1-80');
+
+  await assertUnchanged(page, baseline2);
+});
+
+test('5. PR #24 真实浏览器核验：部分导出缺失成员变更需重新授权，无广播恢复前台复核阻断旧词本文件交付', async ({
+  page,
+  context,
+  pages,
+}) => {
+  await setupBase(page, pages);
+
+  // Seed 4-word book with 3 resolvable custom words + 1 unresolvable wordId.
+  await page.evaluate(async (at) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(
+          ['user3_wordbooks', 'user3_wordbookMembers', 'user3_customWords'],
+          'readwrite',
+        );
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.objectStore('user3_wordbooks').add({ id: 'wb-part-e2e', name: '缺失授权本', createdAt: at });
+        const members = tx.objectStore('user3_wordbookMembers');
+        const custom = tx.objectStore('user3_customWords');
+        for (const [idx, w] of ['keepone', 'keeptwo', 'keepthree'].entries()) {
+          const id = `word:v1:${w}`;
+          custom.add({
+            id,
+            word: w,
+            normalizedWord: w,
+            phonetic: '',
+            translation: `译-${w}`,
+            definition: '',
+            partOfSpeech: 'n',
+          });
+          members.add({ wordbookId: 'wb-part-e2e', wordId: id, position: idx });
+        }
+        members.add({ wordbookId: 'wb-part-e2e', wordId: 'word:v1:missingalpha', position: 3 });
+      });
+    } finally {
+      db.close();
+    }
+  }, AT);
+
+  const baseline1 = await readLearningData(page);
+  await go(page, pages, '/books/wb-part-e2e');
+  await page.getByRole('button', { name: '单词本更多操作' }).click();
+  await page.getByRole('button', { name: /导出单词本/ }).click();
+
+  const dialog = page.getByRole('dialog', { name: '导出单词本' });
+  await expect(dialog.getByText(/无法解析 1 词/)).toBeVisible();
+  const optIn1 = dialog.getByRole('checkbox', { name: /仅导出可解析的 3 个词条（跳过 1 个无法解析词条）/ });
+  await expect(optIn1).not.toBeChecked();
+  await optIn1.click();
+  await button(dialog, '生成 TXT 文件').click();
+  const resultRegion = dialog.getByRole('region', { name: '已生成的单词本导出文件' });
+  const dl3 = await captureDownload(page, button(resultRegion, '下载导出文件'));
+  expect(dl3.text.split('\n')).toEqual(['keepone', 'keeptwo', 'keepthree']);
+  await assertUnchanged(page, baseline1);
+
+  // Peer causes 2 more members to become unresolvable (1 missing -> 3 missing).
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('WordFlow');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(['user3_customWords'], 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.objectStore('user3_customWords').delete('word:v1:keeptwo');
+        tx.objectStore('user3_customWords').delete('word:v1:keepthree');
+      });
+    } finally {
+      db.close();
+    }
+  });
+  const baseline2 = await readLearningData(page);
+
+  // Foreground return MUST invalidate old partial authorization & old file!
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const optIn3 = dialog.getByRole('checkbox', { name: /仅导出可解析的 1 个词条（跳过 3 个无法解析词条）/ });
+  await expect(optIn3).toBeVisible();
+  await expect(optIn3).not.toBeChecked();
+  await expect(button(dialog, '生成 TXT 文件')).toBeDisabled();
+  await expect(resultRegion).toHaveCount(0);
+
+  // Re-authorize explicitly and verify actual downloaded TXT contains only 'keepone'.
+  await optIn3.click();
+  await button(dialog, '生成 TXT 文件').click();
+  const dl1 = await captureDownload(page, button(resultRegion, '下载导出文件'));
+  expect(dl1.text).toBe('keepone');
+  await assertUnchanged(page, baseline2);
+
+  // Silent (no-broadcast) full restore while peer tab has a generated wordbook export file:
+  // generate backup on page 1, open isolated peer tab with generated file, restore on page 1,
+  // then dispatch focus + same-event-loop click on peer download button -> ZERO download triggered!
+  await go(page, pages, '/settings?panel=backup');
+  const backupRegion = page.getByRole('region', { name: '数据备份与恢复' });
+  await button(backupRegion, '完整备份').click();
+  const fullBackup = await captureDownload(page, button(backupRegion, '保存备份文件'));
+
+  const peer = await context.newPage();
+  await peer.addInitScript(installShareController);
+  await peer.addInitScript(isolateRestoreBroadcast);
+  await peer.setViewportSize(PHONE);
+  await peer.clock.setFixedTime(AT);
+  await go(peer, pages, '/books/wb-part-e2e');
+  await peer.getByRole('button', { name: '单词本更多操作' }).click();
+  await peer.getByRole('button', { name: /导出单词本/ }).click();
+  const peerDialog = peer.getByRole('dialog', { name: '导出单词本' });
+  await peerDialog.getByRole('checkbox', { name: /仅导出可解析的 1 个词条/ }).click();
+  await button(peerDialog, '生成 TXT 文件').click();
+  const peerResult = peerDialog.getByRole('region', { name: '已生成的单词本导出文件' });
+  await expect(peerResult).toBeVisible();
+
+  // Track URL.createObjectURL calls on peer to guarantee zero stale blob delivery!
+  await peer.evaluate(() => {
+    (window as unknown as { __blobUrls: number }).__blobUrls = 0;
+    const orig = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = ((obj: Blob | MediaSource) => {
+      (window as unknown as { __blobUrls: number }).__blobUrls += 1;
+      return orig(obj);
+    }) as typeof URL.createObjectURL;
+  });
+
+  // Restore on page 1 -> advances generation 0 -> 1.
+  await backupRegion.locator('input[type="file"]').setInputFiles({
+    name: fullBackup.filename,
+    mimeType: 'application/json',
+    buffer: fullBackup.bytes,
+  });
+  await button(backupRegion, '生成恢复前保护备份').click();
+  await captureDownload(page, button(backupRegion, '保存备份文件'));
+  await button(backupRegion, '我已保存保护备份').click();
+  const confirmDialog = page.getByRole('dialog', { name: '确认全量替换当前数据' });
+  await button(confirmDialog, '确认替换并恢复').click();
+  await expect(page.getByText(/已恢复备份|备份已恢复/)).toBeVisible();
+
+  const afterRestoreBaseline = await readLearningData(page);
+  expect(afterRestoreBaseline.generation).toBe(1);
+
+  // Same-event-loop focus + download click on peer MUST NOT deliver the stale file!
+  await peer.bringToFront();
+  await peer.evaluate(() => {
+    const btn = Array.from(document.querySelectorAll('button')).find((el) =>
+      el.textContent?.includes('下载导出文件'),
+    );
+    window.dispatchEvent(new Event('focus'));
+    btn?.click();
+  });
+  await expect(peerDialog.getByText(/数据已发生完整恢复，旧预览与旧导出文件已失效/)).toBeVisible();
+  await expect(peerResult).toHaveCount(0);
+  expect(await peer.evaluate(() => (window as unknown as { __blobUrls: number }).__blobUrls)).toBe(0);
+
+  await peer.close();
+  await assertUnchanged(page, afterRestoreBaseline);
+});

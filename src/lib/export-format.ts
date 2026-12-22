@@ -181,20 +181,81 @@ export function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-/** Deterministic FNV-1a 32-bit rolling hash for snapshot change detection (non-cryptographic). */
+/**
+ * Deterministic, unambiguous length-prefixed 64-bit structured hasher for snapshot change detection
+ * (non-cryptographic). Distinct field boundaries and types cannot collide even when user text
+ * contains pipes, newlines, NULs, quotes, or arbitrary Unicode.
+ */
 export function createSignatureHasher() {
-  let hash = 0x811c9dc5;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+
+  const mixCode = (code: number) => {
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + 0x9e3779b9 + (h2 << 6) + (h2 >>> 2);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  };
+
+  const mixRaw = (text: string) => {
+    for (let i = 0; i < text.length; i++) {
+      mixCode(text.charCodeAt(i));
+    }
+  };
+
+  const mixTagLen = (tag: number, len: number) => {
+    mixCode(tag);
+    mixCode(len & 0xffff);
+    mixCode((len >>> 16) & 0xffff);
+  };
+
+  const fieldString = (value: string) => {
+    mixTagLen(0x53, value.length); // 'S'
+    mixRaw(value);
+  };
+
+  const fieldNullableString = (value: string | null | undefined) => {
+    if (value === null || value === undefined) {
+      mixTagLen(0x4e, 0); // 'N'
+      return;
+    }
+    fieldString(value);
+  };
+
+  const fieldNumber = (value: number | null | undefined) => {
+    if (value === null || value === undefined || !Number.isFinite(value)) {
+      mixTagLen(0x4e, 0); // 'N'
+      return;
+    }
+    const text = String(value);
+    mixTagLen(0x44, text.length); // 'D'
+    mixRaw(text);
+  };
+
+  const fieldBoolean = (value: boolean) => {
+    mixTagLen(0x42, value ? 1 : 0); // 'B'
+  };
+
+  const fieldStringArray = (values: readonly string[] | null | undefined) => {
+    if (values === null || values === undefined) {
+      mixTagLen(0x4e, 0); // 'N'
+      return;
+    }
+    mixTagLen(0x41, values.length); // 'A'
+    for (let i = 0; i < values.length; i++) {
+      fieldString(values[i]);
+    }
+  };
+
   return {
-    update(part: string) {
-      for (let i = 0; i < part.length; i++) {
-        hash ^= part.charCodeAt(i);
-        hash = Math.imul(hash, 0x01000193);
-      }
-      hash ^= 0x1f;
-      hash = Math.imul(hash, 0x01000193);
-    },
+    update: fieldString,
+    fieldString,
+    fieldNullableString,
+    fieldNumber,
+    fieldBoolean,
+    fieldStringArray,
     digest(): string {
-      return (hash >>> 0).toString(16).padStart(8, '0');
+      return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
     },
   };
 }

@@ -562,19 +562,21 @@ createExportService(database: WordFlowDatabase, clock?: () => Date, appVersion?:
 - 在单一只读事务（`r!`）内读取 `runtimeState3`、`wordbooks`、`wordbookMembers`、`dictionaryImports`、`dictionary`、`customWords` 及按需读取 `wordNotes`、`recallCards`、`spellingCards`，事务结束后在内存中完成格式化。
 - **TXT 格式（`text/plain;charset=utf-8`，无 BOM）**：按词本成员 `position` 升序每行输出一个真实拼写，保留原始大小写、连字符、空格与合法 Unicode，不附加序号、释义或标题，不合并不同 `WordId` 的大小写变体。
 - **CSV 格式（`text/csv;charset=utf-8`，带 UTF-8 BOM `\uFEFF`，CRLF 换行）**：支持字段 `word`（必选）、`phonetic`、`translation`、`inflections`、`noteText`、`noteExamples`、`recallStatus`、`spellingStatus`、`recallNextReviewAt`、`spellingNextReviewAt`。默认仅勾选 `['word', 'phonetic', 'translation']`；个人笔记、个人例句及私人学习状态默认关闭。音标与中文释义沿用词条详情的自定义优先规则（忽略已被内置词条覆盖的导入空白占位）。背诵状态（`未学习` / `学习中` / `重学中` / `复习阶段`）与拼写状态（`未拼写` / `拼写错误` / `拼写正确` / `拼写熟练`）及各自下次复习时间分别独立读取，无卡、未学、未拼写或无有效时间戳时统一输出空字符串 `""`。
-- **缺失词条与词典不可用**：仅将内置有效词典或 `customWords` 中实际存在拼写的成员视作可解析词条；绝不联网下载词典，绝不从 `WordId` 反向猜测拼写。预览与导出明确返回 `totalCount`、`exportableCount`、`unresolvedCount` 与 `dictionaryAvailable`。存在无法解析词条且未显式传入 `includeResolvableOnly: true` 时抛出 `ExportError('unresolved-words')`；用户明确勾选仅导出可解析项后导出有效子集并标记 `partial: true` 与 `skippedUnresolvedCount`。空词本或无可解析词条抛出 `ExportError('empty-export')`。
+- **缺失词条与词典不可用**：仅将内置有效词典或 `customWords` 中实际存在拼写的成员视作可解析词条；绝不联网下载词典，绝不从 `WordId` 反向猜测拼写。预览与导出明确返回 `totalCount`、`exportableCount`、`unresolvedCount`、`unresolvedSignature`（覆盖全部无法解析成员的 `(position, wordId)` 确定性结构化签名，无缺失时为 `null`）与 `dictionaryAvailable`。存在无法解析词条且未显式传入 `includeResolvableOnly: true` 时抛出 `ExportError('unresolved-words')`；传入 `includeResolvableOnly: true` 与 `expectedUnresolvedSignature` 时在只读事务内校验当前无法解析集合未发生变化，不匹配则抛出 `ExportError('unresolved-changed')` 并拒绝生成；校验通过后导出有效子集并标记 `partial: true` 与 `skippedUnresolvedCount`。空词本或无可解析词条抛出 `ExportError('empty-export')`。
+- **完整业务快照签名（`snapshotSignature`）**：词本导出签名使用长度前缀、类型标注的无歧义结构化哈希，覆盖全部成员身份/顺序、可解析与无法解析集合及全部已选输出字段（不受 `previewLimit` 限制，不含调用时刻 `at`；未选择笔记或卡片字段时不读取对应表，未选字段与无关词条变更不引发无意义失效）。
 
 ### 独立导出学习记录
 
 - 支持任意非空组合模块 `['recall', 'spelling', 'consolidation']`，支持学习日预设 `'all'`、`'7d'`、`'30d'` 与 `'custom'`（`from` / `through` 两端包含）。历史记录严格按持久化字段 `studyDate` 过滤，不以当前日界线重算历史归属；默认包含全局合法历史（保留已删除词本、已移出成员、已重置背诵卡、缺失会话、多本共享与同日/同时间戳多次真实评分，按 `studyDate` → 时间戳 → 模块顺序 → 记录 `id` 稳定排序，绝不按词去重）。
 - **CSV 格式（UTF-8 BOM，CRLF）**：每条真实评分或巩固记录一行，列包含 `学习日`、`记录时间`、`学习模块`、`单词`、可选 `词条标识`（`includeWordId: true`）、`任务或练习类型`、`原始评分`、`评分说明`、`所属词本`、`答题结果`、`答题用时（毫秒）`。背诵单题用时保持空值（禁止以会话均摊伪造）；拼写仅使用持久化 `submission.activeDurationMs`（缺失为空值）；巩固使用持久化 `activeDurationMs`；用时列输出合法纯数值。所属词本仅来自真实关联会话，跨词本会话标注跨词本，缺失会话或已删除词本保持空值，绝不按当前成员反推。严格排除用户实际输入的拼写答案（`submission.answer`）与个人笔记/例句。
 - **JSON 格式（`application/json;charset=utf-8`）**：独立格式标识 `format: "wordflow-learning-records"`、`formatVersion: 1`，包含 `exportedAt`、`exportedAtIso`、`appVersion`、`notice`、`filter`、`summary` 与按模块分组的 `records.{recall, spelling, consolidation}`。不含完整备份 `tables`、`integrity`、`generation` 及敏感拼写输入或个人笔记；完整恢复入口 `validateBackup` 会以 `BackupError('invalid-format')` 明确拒绝该文件。
+- **按格式完整快照签名（`snapshotSignature`）**：学习记录导出按所选格式分别计算结构化签名，CSV 覆盖全部实际输出表头与每行全部列（含 `taskLabel`、`outcome`、`wordbookLabel` 等），JSON 覆盖全部实际输出模块记录字段（含 `sessionId`、`sessionScope`、`sessionStudyDate`、`selection`、`order`、`prompt`、`legacyMode`、`source`、`hintsUsed`、`position` 等，不含 `exportedAt`）；仅影响 JSON 的元数据变更不会误失效无关 CSV 文件。
 
 ### 安全、代次与异常契约
 
 - **CSV 公式注入防护与文本保真说明**：所有不可信文本列在 RFC 4180 转义前，对以 `=`、`+`、`-`、`@`、制表符、换行或前导空白后紧跟上述危险字符开头的内容统一前置单引号 `'`，同时完整保留原始文本中的逗号、引号、换行、中文、Unicode 与 Emoji；可信数值列（如毫秒用时）不加引号前缀以保持数值类型。若需原样文本保真，词表可选 TXT，学习记录可选 JSON。
 - **文件名安全**：自动净化词本名称中的非法字符、路径分隔符、控制字符、Windows 保留名及超长内容（按 Unicode 码点截断），并附加本地时间戳与匹配 MIME 类型的扩展名。
-- **持久代次与异常**：传入 `expectedGeneration` 时在只读事务内校验代次，不匹配抛出 `DataGenerationError('generation-changed')`，代次不可读抛出 `DataGenerationError('generation-unavailable')`。`ExportError.code` 区分 `'invalid-input'`、`'invalid-date-range'`、`'wordbook-not-found'`、`'empty-export'`、`'unresolved-words'`、`'aborted'`。
+- **持久代次与异常**：传入 `expectedGeneration` 时在只读事务内校验代次，不匹配抛出 `DataGenerationError('generation-changed')`，代次不可读抛出 `DataGenerationError('generation-unavailable')`。`ExportError.code` 区分 `'invalid-input'`、`'invalid-date-range'`、`'wordbook-not-found'`、`'empty-export'`、`'unresolved-words'`、`'unresolved-changed'`、`'aborted'`。
 
 ## 服务测试入口
 

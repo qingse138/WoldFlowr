@@ -37,9 +37,12 @@ function triggerBlobDownload(content: string, filename: string, mimeType: Export
 export function ExportFileActions({
   file,
   disabled = false,
+  canDeliver,
 }: {
   file: ExportableFile;
   disabled?: boolean;
+  /** Synchronous eligibility guard checked inside the click event before creating a Blob or calling navigator.share. */
+  canDeliver?: () => boolean;
 }) {
   const [statusMessage, setStatusMessage] = useState<{
     tone: 'info' | 'warning';
@@ -52,6 +55,10 @@ export function ExportFileActions({
   const aliveRef = useRef(true);
   const attemptIdRef = useRef(file.attemptId);
   const seqRef = useRef(0);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const canDeliverRef = useRef(canDeliver);
+  canDeliverRef.current = canDeliver;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -88,7 +95,8 @@ export function ExportFileActions({
   })();
 
   function deliver(forceDownload = false) {
-    if (disabled || runningRef.current) return;
+    if (disabledRef.current || runningRef.current) return;
+    if (canDeliverRef.current && !canDeliverRef.current()) return;
 
     const seq = ++seqRef.current;
     const target = file;

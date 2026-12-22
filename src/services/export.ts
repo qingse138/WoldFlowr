@@ -123,6 +123,7 @@ export type ExportErrorCode =
   | 'wordbook-not-found'
   | 'empty-export'
   | 'unresolved-words'
+  | 'unresolved-changed'
   | 'aborted';
 
 export class ExportError extends Error {
@@ -492,6 +493,7 @@ interface UnifiedCsvRecord {
   readonly id: string;
   readonly moduleLabel: string;
   readonly word: string;
+  readonly resolvedWord: string | null;
   readonly wordId: WordId;
   readonly taskLabel: string;
   readonly rating: string;
@@ -589,10 +591,7 @@ export function createExportService(
     return tables;
   }
 
-  async function readWordbookSnapshot(
-    options: WordbookExportOptions,
-    mode: 'preview' | 'export',
-  ) {
+  async function readWordbookSnapshot(options: WordbookExportOptions) {
     if (typeof options.wordbookId !== 'string' || options.wordbookId.trim().length === 0) {
       throw new ExportError('invalid-input', '请选择要导出的单词本。');
     }
@@ -636,46 +635,54 @@ export function createExportService(
         bulkGetChunked((chunk) => database.customWords.bulkGet(chunk), wordIds),
       ]);
 
-      // Classify resolvable vs unresolved members strictly from real dictionary / customWords rows.
+      // Classify ALL members strictly from real dictionary / customWords rows.
       const resolvableIndices: number[] = [];
+      const unresolvedMembers: Array<{ position: number; wordId: WordId }> = [];
       const unresolvedSampleIds: WordId[] = [];
-      let unresolvedCount = 0;
 
       for (let i = 0; i < members.length; i++) {
         const spelling = dictRows[i]?.word ?? customRows[i]?.word;
         if (typeof spelling === 'string' && spelling.length > 0) {
           resolvableIndices.push(i);
         } else {
-          unresolvedCount++;
+          unresolvedMembers.push({ position: members[i].position, wordId: members[i].wordId });
           if (unresolvedSampleIds.length < MAX_UNRESOLVED_SAMPLES) {
             unresolvedSampleIds.push(members[i].wordId);
           }
         }
       }
 
-      const targetIndices =
-        mode === 'preview' ? resolvableIndices.slice(0, previewLimit) : resolvableIndices;
-      const targetWordIds = targetIndices.map((idx) => members[idx].wordId);
+      let unresolvedSignature: string | null = null;
+      if (unresolvedMembers.length > 0) {
+        const uHasher = createSignatureHasher();
+        uHasher.fieldString('wordbook-unresolved:v1');
+        uHasher.fieldString(book.id);
+        uHasher.fieldNumber(unresolvedMembers.length);
+        for (let i = 0; i < unresolvedMembers.length; i++) {
+          uHasher.fieldNumber(unresolvedMembers[i].position);
+          uHasher.fieldString(unresolvedMembers[i].wordId);
+        }
+        unresolvedSignature = uHasher.digest();
+      }
 
-      const [noteRows, recallRows, spellingRows, noteCount, recallCount, spellingCount] =
-        await Promise.all([
-          needNotes
-            ? bulkGetChunked((chunk) => database.wordNotes.bulkGet(chunk), targetWordIds)
-            : Promise.resolve<Array<WordNote | undefined>>([]),
-          needRecall
-            ? bulkGetChunked((chunk) => database.recallCards.bulkGet(chunk), targetWordIds)
-            : Promise.resolve<Array<RecallCard | undefined>>([]),
-          needSpelling
-            ? bulkGetChunked((chunk) => database.spellingCards.bulkGet(chunk), targetWordIds)
-            : Promise.resolve<Array<SpellingCard | undefined>>([]),
-          needNotes ? database.wordNotes.count() : Promise.resolve(0),
-          needRecall ? database.recallCards.count() : Promise.resolve(0),
-          needSpelling ? database.spellingCards.count() : Promise.resolve(0),
-        ]);
+      // Read only selected auxiliary tables for ALL resolvable members (never sliced by previewLimit,
+      // and zero reads of unselected private tables or unrelated words).
+      const resolvableWordIds = resolvableIndices.map((idx) => members[idx].wordId);
+      const [noteRows, recallRows, spellingRows] = await Promise.all([
+        needNotes
+          ? bulkGetChunked((chunk) => database.wordNotes.bulkGet(chunk), resolvableWordIds)
+          : Promise.resolve<Array<WordNote | undefined>>([]),
+        needRecall
+          ? bulkGetChunked((chunk) => database.recallCards.bulkGet(chunk), resolvableWordIds)
+          : Promise.resolve<Array<RecallCard | undefined>>([]),
+        needSpelling
+          ? bulkGetChunked((chunk) => database.spellingCards.bulkGet(chunk), resolvableWordIds)
+          : Promise.resolve<Array<SpellingCard | undefined>>([]),
+      ]);
 
       const resolvedEntries: ResolvedWordbookEntry[] = [];
-      for (let j = 0; j < targetIndices.length; j++) {
-        const idx = targetIndices[j];
+      for (let j = 0; j < resolvableIndices.length; j++) {
+        const idx = resolvableIndices[j];
         const member = members[idx];
         const entry = buildResolvedWordbookEntry(
           member.wordId,
@@ -691,24 +698,38 @@ export function createExportService(
         }
       }
 
-      // Compute a consistent signature shared by preview and full export for the same snapshot.
+      // Compute unambiguous, complete snapshotSignature over ALL members and ALL selected output fields.
+      // Intentionally excludes previewLimit and call timestamp `at` so identical business snapshots
+      // always match between preview, foreground verification, and full export.
       const hasher = createSignatureHasher();
-      hasher.update(`gen:${generation}`);
-      hasher.update(`book:${book.id}:${book.name}`);
-      hasher.update(`dict:${activeVersion ?? 'none'}`);
-      hasher.update(`fmt:${format}:${fields.join(',')}`);
-      hasher.update(`counts:${members.length}:${resolvableIndices.length}:${unresolvedCount}`);
-      hasher.update(`aux:${noteCount}:${recallCount}:${spellingCount}`);
+      hasher.fieldString('wordbook-snapshot:v2');
+      hasher.fieldNumber(generation);
+      hasher.fieldString(book.id);
+      hasher.fieldString(book.name);
+      hasher.fieldString(format);
+      hasher.fieldStringArray(fields);
+      hasher.fieldBoolean(activeVersion !== null);
+      hasher.fieldNumber(members.length);
+      hasher.fieldNumber(resolvedEntries.length);
+      hasher.fieldNumber(unresolvedMembers.length);
+      hasher.fieldNullableString(unresolvedSignature);
+
       for (let i = 0; i < members.length; i++) {
-        const m = members[i];
-        const c = customRows[i];
-        hasher.update(`${m.position}:${m.wordId}:${c ? `${c.word}|${c.translation}|${c.phonetic ?? ''}` : ''}`);
+        hasher.fieldNumber(members[i].position);
+        hasher.fieldString(members[i].wordId);
       }
-      for (let j = 0; j < Math.min(previewLimit, resolvedEntries.length); j++) {
-        const e = resolvedEntries[j];
-        hasher.update(
-          `${e.word}|${e.phonetic}|${e.translation}|${e.noteText}|${e.noteExamples}|${e.recallStatus}|${e.spellingStatus}|${e.recallNextReviewAt}|${e.spellingNextReviewAt}`,
-        );
+
+      if (format === 'txt') {
+        for (let j = 0; j < resolvedEntries.length; j++) {
+          hasher.fieldString(resolvedEntries[j].word);
+        }
+      } else {
+        for (let j = 0; j < resolvedEntries.length; j++) {
+          const cells = extractWordbookCsvCells(resolvedEntries[j], fields);
+          for (let c = 0; c < cells.length; c++) {
+            hasher.fieldString(cells[c]);
+          }
+        }
       }
 
       return {
@@ -720,8 +741,9 @@ export function createExportService(
         fields,
         dictionaryAvailable: activeVersion !== null,
         totalCount: members.length,
-        exportableCount: resolvableIndices.length,
-        unresolvedCount,
+        exportableCount: resolvedEntries.length,
+        unresolvedCount: unresolvedMembers.length,
+        unresolvedSignature,
         unresolvedSampleIds,
         resolvedEntries,
         previewLimit,
@@ -732,10 +754,11 @@ export function createExportService(
   async function previewWordbookExport(
     options: WordbookExportOptions,
   ): Promise<WordbookExportPreview> {
-    const snapshot = await readWordbookSnapshot(options, 'preview');
+    const snapshot = await readWordbookSnapshot(options);
     const headers = snapshot.format === 'csv' ? wordbookCsvHeaders(snapshot.fields) : ['单词'];
-    const previewLines = snapshot.resolvedEntries.map((entry) => entry.word);
-    const previewRows: WordbookExportPreviewRow[] = snapshot.resolvedEntries.map((entry) => ({
+    const previewSlice = snapshot.resolvedEntries.slice(0, snapshot.previewLimit);
+    const previewLines = previewSlice.map((entry) => entry.word);
+    const previewRows: WordbookExportPreviewRow[] = previewSlice.map((entry) => ({
       wordId: entry.wordId,
       position: entry.position,
       cells:
@@ -757,6 +780,7 @@ export function createExportService(
       totalCount: snapshot.totalCount,
       exportableCount: snapshot.exportableCount,
       unresolvedCount: snapshot.unresolvedCount,
+      unresolvedSignature: snapshot.unresolvedSignature,
       unresolvedSampleIds: snapshot.unresolvedSampleIds,
       previewLines,
       previewRows,
@@ -768,11 +792,21 @@ export function createExportService(
     signal?: AbortSignal,
   ): Promise<WordbookExportResult> {
     checkAborted(signal);
-    const snapshot = await readWordbookSnapshot(options, 'export');
+    const snapshot = await readWordbookSnapshot(options);
     checkAborted(signal);
 
     if (snapshot.totalCount === 0) {
       throw new ExportError('empty-export', '该单词本暂无词条，无法导出。');
+    }
+    if (
+      options.includeResolvableOnly === true &&
+      options.expectedUnresolvedSignature !== undefined &&
+      options.expectedUnresolvedSignature !== snapshot.unresolvedSignature
+    ) {
+      throw new ExportError(
+        'unresolved-changed',
+        '无法解析的词条范围已发生变化，请重新核对最新预览后再确认导出。',
+      );
     }
     if (snapshot.unresolvedCount > 0 && options.includeResolvableOnly !== true) {
       throw new ExportError(
@@ -828,6 +862,7 @@ export function createExportService(
       totalCount: snapshot.totalCount,
       exportedCount: snapshot.resolvedEntries.length,
       skippedUnresolvedCount: snapshot.unresolvedCount,
+      unresolvedSignature: snapshot.unresolvedSignature,
       partial: snapshot.unresolvedCount > 0,
     };
   }
@@ -1043,6 +1078,7 @@ export function createExportService(
         id: row.id,
         moduleLabel: '背诵',
         word: word ?? '',
+        resolvedWord: word,
         wordId: row.wordId,
         taskLabel: recallTaskDisplayLabel(row.task, source),
         rating: row.rating,
@@ -1103,6 +1139,7 @@ export function createExportService(
         id: row.id,
         moduleLabel: '拼写',
         word: word ?? '',
+        resolvedWord: word,
         wordId: row.wordId,
         taskLabel: spellingTaskDisplayLabel(record),
         rating: row.rating,
@@ -1154,6 +1191,7 @@ export function createExportService(
         id: row.id,
         moduleLabel: '今日巩固',
         word: word ?? '',
+        resolvedWord: word,
         wordId: row.wordId,
         taskLabel: consolidationTaskDisplayLabel(record.selection),
         rating: row.rating,
@@ -1185,15 +1223,113 @@ export function createExportService(
     );
     unified.sort(compareUnifiedRecords);
 
+    // Format-specific, unambiguous structured snapshotSignature covering ALL actual output fields.
+    // JSON-only metadata does not spuriously invalidate CSV files, and call timestamps do not
+    // cause identical business snapshots to diverge.
     const hasher = createSignatureHasher();
-    hasher.update(`gen:${snapshot.generation}`);
-    hasher.update(`dict:${snapshot.activeVersion ?? 'none'}`);
-    hasher.update(`fmt:${snapshot.format}:${snapshot.modules.join(',')}:${snapshot.datePreset}:${snapshot.from ?? ''}:${snapshot.through ?? ''}:${snapshot.includeWordId ? 1 : 0}`);
-    hasher.update(`counts:${recallRecords.length}:${spellingRecords.length}:${consolidationRecords.length}:${unresolvedWordCount}`);
-    for (const row of unified) {
-      hasher.update(
-        `${row.moduleRank}|${row.studyDate}|${row.timestamp}|${row.id}|${row.word}|${row.rating}|${row.wordbookLabel}|${row.durationMs ?? ''}`,
-      );
+    hasher.fieldString('learning-records-snapshot:v2');
+    hasher.fieldNumber(snapshot.generation);
+    hasher.fieldString(snapshot.format);
+    hasher.fieldStringArray(snapshot.modules);
+    hasher.fieldString(snapshot.datePreset);
+    hasher.fieldNullableString(snapshot.from);
+    hasher.fieldNullableString(snapshot.through);
+    hasher.fieldNumber(recallRecords.length);
+    hasher.fieldNumber(spellingRecords.length);
+    hasher.fieldNumber(consolidationRecords.length);
+    hasher.fieldNumber(unresolvedWordCount);
+
+    if (snapshot.format === 'csv') {
+      hasher.fieldBoolean(snapshot.includeWordId);
+      hasher.fieldStringArray(learningRecordsCsvHeaders(snapshot.includeWordId));
+      for (let i = 0; i < unified.length; i++) {
+        const row = unified[i];
+        hasher.fieldNumber(row.moduleRank);
+        hasher.fieldString(row.id);
+        hasher.fieldString(row.studyDate);
+        hasher.fieldNumber(row.timestamp);
+        hasher.fieldString(formatExportTimestamp(row.timestamp));
+        hasher.fieldString(row.moduleLabel);
+        hasher.fieldString(row.wordId);
+        hasher.fieldNullableString(row.resolvedWord);
+        hasher.fieldString(row.taskLabel);
+        hasher.fieldString(row.rating);
+        hasher.fieldString(row.ratingLabel);
+        hasher.fieldString(row.wordbookLabel);
+        hasher.fieldString(row.outcome);
+        hasher.fieldNumber(row.durationMs);
+      }
+    } else {
+      hasher.fieldString(LEARNING_RECORDS_EXPORT_FORMAT);
+      hasher.fieldNumber(LEARNING_RECORDS_EXPORT_VERSION);
+      hasher.fieldString(appVersion);
+      hasher.fieldString(EXPORT_NON_BACKUP_NOTICE);
+
+      hasher.fieldNumber(recallRecords.length);
+      for (let i = 0; i < recallRecords.length; i++) {
+        const r = recallRecords[i];
+        hasher.fieldString(r.id);
+        hasher.fieldString(r.wordId);
+        hasher.fieldNullableString(r.word);
+        hasher.fieldString(r.studyDate);
+        hasher.fieldNumber(r.reviewedAt);
+        hasher.fieldString(r.reviewedAtIso);
+        hasher.fieldString(r.task);
+        hasher.fieldString(r.source);
+        hasher.fieldString(r.rating);
+        hasher.fieldString(r.ratingLabel);
+        hasher.fieldString(r.sessionId);
+        hasher.fieldNullableString(r.sessionScope);
+        hasher.fieldNullableString(r.wordbookId);
+        hasher.fieldNullableString(r.wordbookName);
+        hasher.fieldNumber(r.durationMs);
+      }
+
+      hasher.fieldNumber(spellingRecords.length);
+      for (let i = 0; i < spellingRecords.length; i++) {
+        const s = spellingRecords[i];
+        hasher.fieldString(s.id);
+        hasher.fieldString(s.wordId);
+        hasher.fieldNullableString(s.word);
+        hasher.fieldString(s.studyDate);
+        hasher.fieldNumber(s.reviewedAt);
+        hasher.fieldString(s.reviewedAtIso);
+        hasher.fieldString(s.rating);
+        hasher.fieldString(s.ratingLabel);
+        hasher.fieldString(s.outcome);
+        hasher.fieldNullableString(s.prompt);
+        hasher.fieldNullableString(s.selection);
+        hasher.fieldNullableString(s.legacyMode);
+        hasher.fieldNullableString(s.source);
+        hasher.fieldNumber(s.hintsUsedCount);
+        hasher.fieldStringArray(s.hintsUsed);
+        hasher.fieldNumber(s.durationMs);
+        hasher.fieldString(s.sessionId);
+        hasher.fieldNullableString(s.sessionScope);
+        hasher.fieldNullableString(s.wordbookId);
+        hasher.fieldNullableString(s.wordbookName);
+      }
+
+      hasher.fieldNumber(consolidationRecords.length);
+      for (let i = 0; i < consolidationRecords.length; i++) {
+        const c = consolidationRecords[i];
+        hasher.fieldString(c.id);
+        hasher.fieldString(c.wordId);
+        hasher.fieldNullableString(c.word);
+        hasher.fieldString(c.studyDate);
+        hasher.fieldNumber(c.ratedAt);
+        hasher.fieldString(c.ratedAtIso);
+        hasher.fieldString(c.rating);
+        hasher.fieldString(c.ratingLabel);
+        hasher.fieldNumber(c.position);
+        hasher.fieldNumber(c.durationMs);
+        hasher.fieldString(c.sessionId);
+        hasher.fieldNullableString(c.sessionStudyDate);
+        hasher.fieldNullableString(c.selection);
+        hasher.fieldNullableString(c.order);
+        hasher.fieldNullableString(c.wordbookId);
+        hasher.fieldNullableString(c.wordbookName);
+      }
     }
 
     return {
