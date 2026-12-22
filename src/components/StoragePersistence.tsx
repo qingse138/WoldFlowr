@@ -1,46 +1,29 @@
-import { useEffect, useState } from 'react';
+import { useStoragePersistence, type StoragePersistenceStatus } from '../hooks/useStoragePersistence';
 import { Button } from './Button';
+import styles from './StoragePersistence.module.css';
 
-type Status = 'checking' | 'granted' | 'ungranted' | 'unsupported' | 'unknown';
-const labels: Record<Status, string> = {
-  checking: '正在检查', granted: '已获批', ungranted: '未获批', unsupported: '浏览器不支持', unknown: '无法确认',
+const DESCRIPTIONS: Record<StoragePersistenceStatus, string> = {
+  checking: '正在向浏览器确认当前站点的持久存储状态。',
+  granted: '浏览器已批准持久存储，但卸载应用、清理网站数据或更换设备仍会导致数据丢失，请定期保存完整备份。',
+  ungranted: '尚未获批持久存储，存储空间不足时浏览器可能清理本地数据。可尝试主动申请，并定期保存完整备份。',
+  unsupported: '当前浏览器不支持持久存储申请接口，请定期保存完整备份。',
+  unknown: '暂时无法确认持久存储状态，请定期保存完整备份。',
 };
 
 export function StoragePersistence() {
-  const storage = navigator.storage;
-  const [status, setStatus] = useState<Status>('checking');
-  const [requesting, setRequesting] = useState(false);
-
-  useEffect(() => {
-    if (typeof storage?.persisted !== 'function') {
-      setStatus('unsupported');
-      return;
-    }
-    let active = true;
-    void storage.persisted().then(
-      granted => { if (active) setStatus(granted ? 'granted' : 'ungranted'); },
-      () => { if (active) setStatus('unknown'); },
-    );
-    return () => { active = false; };
-  }, [storage]);
-
-  async function request() {
-    setRequesting(true);
-    try {
-      setStatus(await storage.persist() ? 'granted' : 'ungranted');
-    } catch {
-      setStatus('unknown');
-    } finally {
-      setRequesting(false);
-    }
-  }
+  const { status, label, canRequest, requesting, request } = useStoragePersistence();
 
   return (
-    <div>
-      <p>存储持久化：{labels[status]}</p>
-      {typeof storage?.persist === 'function' && (status === 'ungranted' || status === 'unknown') && (
-        <Button variant="secondary" busy={requesting} onClick={() => void request()}>申请持久存储</Button>
-      )}
+    <div className={styles.block} aria-label="存储管理">
+      <div className={styles.header}>
+        <p className={styles.status}>存储持久化：{label}</p>
+        {canRequest && (
+          <Button variant="secondary" compact busy={requesting} onClick={() => void request()}>
+            申请持久存储
+          </Button>
+        )}
+      </div>
+      <p className={styles.hint}>{DESCRIPTIONS[status]}</p>
     </div>
   );
 }

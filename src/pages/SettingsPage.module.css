@@ -1,7 +1,7 @@
 .page {
   max-width: var(--content-max);
   margin: 0 auto;
-  padding: 0 max(16px, var(--safe-right)) 0 max(16px, var(--safe-left));
+  padding: 0 max(16px, var(--safe-right)) calc(var(--safe-bottom) + 20px) max(16px, var(--safe-left));
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
@@ -56,14 +56,11 @@
   color: var(--text);
   font-weight: 500;
   overflow-wrap: anywhere;
-}
-
-.backupValue {
-  composes: infoValue;
-  margin: 0;
+  word-break: break-word;
 }
 
 .subtext {
+  margin: 0;
   font-size: var(--text-footnote);
   color: var(--text-2);
   line-height: 1.55;
@@ -79,7 +76,8 @@
 .linkList {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  align-items: center;
+  gap: 10px 12px;
 }
 
 .docLink {
@@ -170,26 +168,149 @@
   transform: translateX(24px);
 }
 
-.group { margin: 22px 0; }
-.group h2 { color: var(--text-2); font-size: 14px; padding-bottom: 6px; }
-.group button {
+.categories {
+  display: flex;
+  flex-direction: column;
+}
+
+.categoriesHiddenMobile {
+  display: none;
+}
+
+.group {
+  margin: 18px 0 6px;
+}
+
+.group h2 {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  padding: 0 4px 6px;
+}
+
+.categoryRow {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
-  min-height: 56px;
-  padding: 10px 0;
+  min-height: 54px;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--separator);
+  border-radius: 0;
   color: var(--text-2);
-  font-size: 14px;
+  font-size: var(--text-footnote);
+  text-align: left;
+  transition: background-color 120ms ease;
 }
-.group strong { font-size: 16px; font-weight: 500; color: var(--text); flex-shrink: 0; }
-.group span { margin-left: auto; overflow-wrap: anywhere; text-align: right; }
-.group [aria-current] strong { color: var(--primary); font-weight: 700; }
-.categories { display: none; }
-.details { display: grid; gap: 24px; align-content: start; min-width: 0; padding-top: 18px; }
+
+.categoryRow:hover {
+  background: var(--surface-2);
+}
+
+.categoryRow strong {
+  font-size: var(--text-body);
+  font-weight: 500;
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+.rowValue {
+  margin-left: auto;
+  overflow-wrap: anywhere;
+  text-align: right;
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+}
+
+.valueWarning {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.valueDanger {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.chevron {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+
+.categoryRowActive {
+  background: var(--primary-tint);
+  border-radius: var(--radius-control);
+  border-bottom-color: transparent;
+}
+
+.categoryRowActive:hover {
+  background: var(--primary-tint);
+}
+
+.categoryRowActive strong {
+  color: var(--primary);
+  font-weight: 700;
+}
+
+.expandAllRow {
+  padding-top: 12px;
+}
+
+.details {
+  display: grid;
+  gap: 24px;
+  align-content: start;
+  min-width: 0;
+  padding-top: 16px;
+}
+
+.diagnosticsDetails {
+  border-top: 1px solid var(--separator);
+  padding-top: 8px;
+}
+
+.diagnosticsSummary {
+  cursor: pointer;
+  min-height: var(--touch);
+  display: flex;
+  align-items: center;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.diagnosticsTextarea {
+  width: 100%;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
 @media (min-width: 960px) {
-  .page { max-width: 1100px; display: grid; grid-template-columns: minmax(280px, 36%) minmax(0, 1fr); gap: 36px; }
-  .categories { display: block; }
-  .index { grid-column: 1 / -1; width: min(100%, 680px); justify-self: center; }
+  .page {
+    max-width: 1120px;
+    display: grid;
+    grid-template-columns: minmax(280px, 35%) minmax(0, 1fr);
+    gap: 32px;
+    align-items: start;
+  }
+
+  .categories,
+  .categoriesHiddenMobile {
+    display: flex;
+    position: sticky;
+    top: calc(var(--navbar-h) + 12px);
+  }
+
+  .details {
+    padding-top: 18px;
+  }
 }

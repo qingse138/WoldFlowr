@@ -5,28 +5,89 @@
   gap: var(--space-2);
 }
 
-.section h2 {
-  padding: 0 4px;
-  font-size: var(--text-footnote);
-  font-weight: 600;
-  color: var(--text-2);
-}
-
 .card {
   gap: var(--space-3);
   color: var(--text-2);
   font-size: var(--text-footnote);
 }
 
+.headerBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .version {
+  margin: 0;
   color: var(--text);
   font-size: var(--text-subhead);
   font-weight: 600;
   overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.statusText {
+  margin: 0;
+  color: var(--text-2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.pendingText {
+  margin: 0;
+  color: var(--primary);
+  font-weight: 600;
+  line-height: 1.5;
 }
 
 .actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+.buildDetails {
+  border-top: 1px solid var(--separator);
+  padding-top: var(--space-2);
+}
+
+.buildSummary {
+  cursor: pointer;
+  min-height: var(--touch);
+  display: flex;
+  align-items: center;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.buildBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: 4px;
+}
+
+.buildCode {
+  display: block;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text);
+  font-size: var(--text-caption);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.fallbackInput {
+  width: 100%;
+  min-height: var(--touch);
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-caption);
 }

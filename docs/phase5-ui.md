@@ -369,3 +369,61 @@
   - `e2e/phase5-ui.spec.ts` **20/20**（Chromium 10/10、WebKit 10/10）。
   - `e2e/study-experience-refinement.spec.ts` **8/8**（Chromium 4/4、WebKit 4/4）。
   - `e2e/pwa.spec.ts`（Chromium **6/6**）与 `e2e/phase4-integration.spec.ts`（Chromium **2/2**，历史产物归档 1 跳过；同步补齐 `handleSaveNote` 核验无冲突后的离页写保护，并修正两处旧 E2E `getByText` 命中 `<textarea>` 的等待竞态）。
+
+
+---
+
+## 阶段五第六批：设置与数据管理体验完善验收
+
+- **分支与基线**：`ag/settings-data-management-refinement`，基线 `main` `98c65acb62017095b468eded7bef45f71964c1bc`（PR #22 已合并，main CI `50994750010` 与 Pages `50994749769` 均成功）。
+- **边界遵守**：全程仅调整界面层与轻量 UI Hook（`AppLayout`、`SettingsPage`、`DataBackupSettings`、`BackupFileActions`、`StoragePersistence`、`AppUpdateCard`、`diagnostics.ts`、`useStoragePersistence.ts`），未修改 FSRS-6、Dexie v3（原生版本 30）、备份格式 v4、13 张用户逻辑表、`runDataWrite` 持久代次机制、核心业务服务、公共业务接口、Service Worker、项目依赖或无关已验收模块；前端无任何 Dexie 直接导入。
+
+### 核心功能与安全实现
+
+1. **设置页导航与响应式布局（`AppLayout.tsx`、`SettingsPage.tsx`）**：
+   - **手机端（`<960px`）**：`/settings` 及所有 `?panel=` 子面板隐藏手机底部导航栏，保留明确顶部返回入口并适配底部安全区与软键盘滚动；首页、单词本、拼写、统计四个一级入口底栏不受影响。
+   - **宽屏端（`>=960px`）**：保留应用左侧全局导航；打开 `/settings` 且无 `panel` 参数时默认以双栏展示左侧分类列表与右侧「学习规则」（当前分类具备清晰激活视觉状态），消除右侧大面积留白，且不产生无限 `replace` 或冗余历史记录。
+   - **路由与返回闭环**：完整保留 `/settings`、`?panel=rules|sound|appearance|backup|dictionary|about|all`；二级深链接返回安全回到应用内设置首页，再次返回安全回到首页（绝不跳出应用或死循环）；兼容首页/拼写进入返回、浏览器前进后退、窄宽屏动态切换与未知 `panel` 兜底；每日计划继续复用既有 `DailyPlanEditor` 不改保存语义。
+2. **设置首页信息层级与学习设置**：
+   - 沿用「学习（每日计划、学习规则、发音、外观）/ 数据（备份与恢复、离线词典）/ 软件（关于 WordFlow）」三分组；明确区分读取中、读取失败、未设置、有效值与不可用，加载失败绝不伪装成默认值已生效。
+   - 统一「学习规则」入口与详情标题，补充保持率与日界线范围校验、无修改零写入与单字段局部 patch 提交，防止覆盖他页并发修改。
+   - 发音面板抽离独立生命周期（`SoundSettingsPanel`），保留英音/美音选择与试听，处理无本地语音、浏览器不支持、连点、切换面板及卸载清理；外观面板实时同步系统深浅色生效说明且不覆盖用户明确选择。
+3. **完整备份与恢复及存储管理（`DataBackupSettings.tsx`、`BackupFileActions.tsx`、`StoragePersistence.tsx`）**：
+   - 设置首页与详情准确基于 `settings.lastBackupAt` 与 `isBackupReminderDue()` 展示未备份、上次确认日期与提醒状态；严格区分快照生成时间、下载/分享与用户手动确认保存，分享取消或传输异常绝不记录备份时间。
+   - 明确分区展示「导出完整备份」与「从备份文件恢复」，为恢复流程提供五步轻量引导（选择文件 → 校验预览 → 保存保护备份 → 确认替换 → 恢复结果），并在预览中展示版本信息、旧版缺失巩固警告与全部 13 张逻辑表逐表数量。
+   - 完整保留全部既有安全确认与异常隔离：错误文件与读取失败清旧预览且零写入；`confirmation-expired` 递增保护快照序号强制保存并重新确认新保护备份；`generation-changed` 立即进入旧代次锁定态禁用旧页写操作并引导重载；`restored + syncWarning` 明确提示数据已提交且无需重复恢复；备份提醒支持整数校验、无修改零写入、取消草稿与跨页变化提示；存储管理整合在备份面板内，准确区分五态并仅在用户主动点击时调用 `navigator.storage.persist()`，明确提示仍需定期保存完整备份。
+4. **离线词典、关于 WordFlow、更新横幅与结构化诊断（`AppUpdateCard.tsx`、`diagnostics.ts`）**：
+   - 离线词典准确分离本地可用性与后台更新/失败/他页已更新状态，仅在 `progress.version === activeVersion && progress.totalEntries > 0` 时显示真实词条数，绝不硬编码 38,243 或将远端新版本数量套用到旧本地版本。
+   - 统一「关于 WordFlow」标题，区分 WordFlow 应用 MIT 许可（`Copyright (c) 2026 qingse138`）与 ECDICT 词典 MIT 许可（`Copyright (c) 2025 Linwei`），提供可展开复制的完整构建 SHA；保留全部软件更新与在途写入保护。
+   - 非专注学习页的新版本更新横幅新增纯导航「前往更新设置」链接（不自动安装/刷新、不跳过确认），背诵/拼写/巩固专注学习页隐藏该跳转以保护退出与断点。
+   - 移除 `innerText` 复制，改用 `buildDiagnosticsText` 生成结构化纯文本诊断，严守隐私（不含笔记、词本、词条、学习记录、备份、URL 参数或按钮文案），支持用户主动点击复制及剪贴板失败时的可手动选择复制文本域降级。
+
+### 生产构建截图索引（24 张，5 视口 + 深色模式，0 报错、0 横向溢出）
+
+目录：`docs/screenshots/settings-data-management-refinement/`（由 `node e2e/settings-data-management-screenshots.mjs` 生成，全部使用合成测试数据）
+
+| 场景 | 截图文件 |
+| --- | --- |
+| 手机/平板竖屏设置首页（隐藏手机底栏） | `320x568-settings-home.png`、`390x844-settings-home.png`、`820x1180-settings-home.png`、`390x844-settings-home-dark.png` |
+| 宽屏设置双栏（默认展示学习规则） | `1180x820-settings-wide-split.png`、`1440x900-settings-wide-split.png`、`1440x900-settings-wide-split-dark.png` |
+| 学习规则 / 发音 / 外观 | `390x844-settings-rules.png`、`390x844-settings-sound.png`、`390x844-settings-appearance.png` |
+| 备份摘要与完整备份导出 | `390x844-backup-summary.png`、`1440x900-backup-summary.png`、`390x844-backup-export.png` |
+| 恢复文件预览（含 13 表数量）、保护备份与最终危险确认 | `390x844-restore-preview.png`、`1180x820-restore-preview.png`、`390x844-restore-protection.png`、`390x844-restore-final-confirm.png`、`390x844-restore-final-confirm-dark.png` |
+| 离线词典 | `390x844-settings-dictionary.png`、`1440x900-settings-dictionary.png` |
+| 关于 WordFlow、软件更新与结构化诊断信息 | `390x844-settings-about-update.png`、`1440x900-settings-about-update.png`、`390x844-settings-diagnostics.png`、`390x844-settings-diagnostics-dark.png` |
+
+### 自动化验证与接口/真机边界
+
+- **Vitest 单元与集成测试**：`npm test` **55 文件 445/445 通过**（保留原 435 项 + 新增 10 项第六批回归 `src/pages/__tests__/settings-data-management-refinement.test.tsx`）。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + SW precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量词典）**6/6 通过**。
+- **生产 PWA 双端回归（Chromium + WebKit，串行执行）**：
+  - `e2e/settings-data-management-refinement.spec.ts`：**8/8 通过**（Chromium 4/4、WebKit 4/4，0 失败、0 跳过）。
+  - `e2e/backup.spec.ts`：**22/22 通过**（Chromium 11 通过 / 6 跳过，WebKit 11 通过 / 6 跳过；跳过项均为缺历史构建归档环境变量）。
+  - `e2e/pwa.spec.ts`：**12/12 通过**（Chromium 6/6、WebKit 6/6，0 失败、0 跳过）。
+  - `e2e/pwa-audit.spec.ts`：**18/18 通过**（Chromium 9/9、WebKit 9/9，0 失败、0 跳过）。
+  - `e2e/home-plan-refinement.spec.ts`：**10/10 通过**（Chromium 5/5；WebKit 首轮 4/5，1 项命中已登记的桌面 WebKit 偶发冷离线初始化超时，单跑复验通过后 5/5）。
+  - `e2e/phase5-ui.spec.ts`：**20/20 通过**（Chromium 10/10、WebKit 10/10，0 失败、0 跳过）。
+  - `e2e/statistics.spec.ts`（Chromium 确认 CI 基线）：**12/12 通过**（0 失败、0 跳过）。
+- **13 张用户逻辑表与持久代次核验**：纯设置浏览、复制诊断、错误文件校验、合法文件预览、完整备份生成与保护备份生成均逐表核实零写入；设置保存仅改 `settings`；确认备份保存仅记录 `settings.lastBackupAt`；`confirmation-expired` 拒绝沿用旧确认并要求新保护备份；合法恢复全量替换 13 表并推进代次；无广播恢复后旧页写操作被 `generation-changed` 拒绝且零越代次写入。
+- **第八批只读接口缺口与第十二批真机边界**：离线冷启动未拉取 manifest 时的本地词典词条总数登记为第八批只读接口缺口；系统分享保存到「文件 App」、主屏幕 PWA 离线冷启动、卸载重装完整恢复及 iOS 存储持久化实际表现保留至第十二批真机验收，桌面 WebKit 自动化不替代真机验证。

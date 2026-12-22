@@ -13,11 +13,26 @@
 }
 
 .notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 12px;
   background: var(--primary-tint);
   color: var(--text);
   padding: calc(var(--safe-top) + 8px) max(16px, var(--safe-right)) 8px max(16px, var(--safe-left));
   font-size: var(--text-footnote);
   text-align: center;
+}
+
+.noticeLink {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  color: var(--primary);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 @media (display-mode: standalone) {

@@ -1,0 +1,27 @@
+.block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.status {
+  margin: 0;
+  font-size: var(--text-subhead);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.hint {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+  line-height: 1.55;
+}
