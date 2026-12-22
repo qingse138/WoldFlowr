@@ -447,3 +447,58 @@
   - `e2e/backup.spec.ts`：**22 通过 / 0 失败 / 12 跳过**（Chromium 11 通过 / 6 历史归档跳过，WebKit 11 通过 / 6 历史归档跳过）。
   - `e2e/pwa.spec.ts`：**12/12 通过**（Chromium 6/6、WebKit 6/6）。
   - `e2e/pwa-audit.spec.ts`：**18/18 通过**（Chromium 9/9、WebKit 9/9）。
+
+---
+
+## 阶段五第七批：独立数据导出验收
+
+2026-12-22，基于已核实 `main`（`b6d81f33049f602a2914a90bace4b3fc786afdf5`，PR #23 已合并，CI `51035744343` 与 Pages `51035744499` 均成功）在独立分支 `ag/independent-data-export` 交付独立数据导出功能（单词本导出与学习记录导出）。全程未修改 Dexie v3（原生版本 30）表结构与索引、FSRS-6、背诵/拼写/巩固评分与调度逻辑、完整备份格式 v4 与恢复事务、`runDataWrite` 与持久代次机制、既有核心业务服务契约或运行时第三方依赖，界面层零 Dexie 直接导入，绝不调用 `confirmBackupSaved` 或修改 `lastBackupAt`。
+
+### 核心实现与安全边界
+
+1. **新增纯只读导出服务与安全格式化工具（`src/types/export.ts`、`src/lib/export-format.ts`、`src/services/export.ts`）**：
+   - 新增 `previewWordbookExport`、`exportWordbook`、`previewLearningRecordsExport`、`exportLearningRecords` 及工厂 `createExportService`，全部使用单一只读事务（`r!`）与分块 `bulkGet`（1,000 条/批），在事务外完成 CSV/TXT/JSON 格式化并支持 `AbortSignal` 取消。
+   - **CSV 安全策略**：UTF-8 BOM + CRLF；标准 RFC 4180 转义完整保留逗号、引号、多行文本、中文、Unicode/Emoji、制表符与前后空白；不可信文本列对以 `=`、`+`、`-`、`@`、制表符、换行及前导空白后危险字符开头的内容前置单引号 `'` 防范电子表格公式注入；可信数值用时列保持纯数值；文件名净化非法字符、路径穿越、控制字符、Windows 保留名及 Unicode 码点截断。
+2. **单独导出单词本（`src/components/WordbookExportSheet.tsx`）**：
+   - 从单词本管理菜单「导出单词本」进入，严格绑定所选 `wordbookId`，支持导出当前与非当前词本且不改变 `activeWordbookId`。
+   - 支持 **TXT 纯单词**（UTF-8 无 BOM，按成员 `position` 顺序输出原始拼写，不合并不同 `WordId` 大小写变体，验证与既有 TXT 导入兼容）与 **CSV 表格**（10 项可选字段，默认仅勾选单词/音标/中文释义，个人笔记、例句与私人学习状态默认关闭并附隐私提醒；音标/中文释义沿用自定义优先规则，背诵与拼写状态及下次复习时间独立读取）。
+   - 缺失词条或本地词典不可用时绝不自动联网下载词典、绝不从 `WordId` 猜测拼写、绝不静默遗漏；明确展示总数、可导出数与无法解析数，需用户显式勾选「仅导出可解析词条」后方可生成部分导出文件；空词本与他页已删词本均有明确空态/错误态。
+3. **独立导出学习记录（`src/components/LearningRecordsExportPanel.tsx`、`src/pages/LearningRecordsExportPage.tsx`）**：
+   - 在设置「数据」区新增独立「导出学习记录」入口（`/settings?panel=export`），并在统计页总览新增轻量快捷入口跳转 `/export/records` 复用同一导出面板。
+   - 支持背诵、拼写、今日巩固单选/多选及全部、近 7 天、近 30 天、自定义学习日闭区间筛选（按持久化 `studyDate` 过滤，不以当前日界线重算历史归属，拦截非法或倒序日期）。
+   - 完整保留已删词本、已移出成员、已重置背诵卡、缺失会话、无法解析历史 `WordId`、多本共享及同日/同时间戳多次真实评分，按确定性顺序输出；背诵单题用时留空不伪造，所属词本仅取可靠会话来源不反推，严格排除用户拼写答案与个人笔记；独立 JSON 格式 `wordflow-learning-records` v1 已验证被完整恢复入口 `validateBackup` 拒绝。
+4. **通用只读文件交付与代次隔离（`src/components/ExportFileActions.tsx`）**：
+   - 同步点击触发 `navigator.share` 保留瞬时用户激活；取消分享（`AbortError`）不提示失败或已保存，分享失败保留文件并降级 Blob 下载；下载后准确说明浏览器已开始处理；按单调递增 `attemptId` 隔离同名不同内容文件的迟到回调且父组件普通重渲染保留有效交付状态。
+   - 预览上限 5 条且与最终导出字段/顺序/转义一致；修改筛选条件、前台检测数据快照变更、收到恢复广播或无广播恢复（`generation-changed`）及代次读取异常（`generation-unavailable`）时立即失效并清除旧预览与旧文件。
+
+### 生产构建截图索引（24 张，5 视口 + 深色模式，0 报错、0 横向溢出）
+
+目录：`docs/screenshots/independent-data-export/`（由 `node e2e/independent-data-export-screenshots.mjs` 基于生产构建与合成数据生成）
+
+| 场景 | 截图文件 |
+| --- | --- |
+| 单词本导出入口（管理菜单） | `390x844-wordbook-export-entry.png` |
+| 单词本 TXT 导出与预览（多视口） | `320x568-wordbook-txt-preview.png`、`390x844-wordbook-txt-preview.png`、`820x1180-wordbook-txt-preview.png` |
+| 单词本 CSV 字段选择与个人笔记隐私提醒 | `390x844-wordbook-csv-fields.png`、`390x844-wordbook-csv-privacy-warning.png`、`1180x820-wordbook-csv-privacy-warning.png` |
+| 单词本文件交付界面（手机/宽屏/深色） | `390x844-wordbook-file-delivery.png`、`1440x900-wordbook-file-delivery.png`、`390x844-wordbook-export-dark.png` |
+| 空词本与缺失词条警告及显式选择 | `390x844-wordbook-empty-state.png`、`390x844-wordbook-unresolved-warning.png` |
+| 学习记录模块与日期范围选择（5 视口） | `320x568-records-export-options.png`、`390x844-records-export-options.png`、`820x1180-records-export-options.png`、`1180x820-records-export-wide.png`、`1440x900-records-export-wide.png` |
+| 学习记录 CSV / JSON 生成结果与交付（手机/宽屏/深色） | `390x844-records-csv-generated.png`、`1440x900-records-csv-generated.png`、`390x844-records-json-generated.png`、`390x844-records-export-dark.png`、`1440x900-records-export-wide-dark.png` |
+| 非法日期错误提示与统计页快捷入口 | `390x844-records-date-error.png`、`390x844-statistics-export-shortcut.png` |
+
+### 自动化验证与大数据量性能结果
+
+- **Vitest 单元与集成测试**：保留既有 456 项并新增 17 项（`src/lib/export-format.test.ts` 5 项、`src/services/export.test.ts` 6 项、`src/pages/__tests__/independent-data-export.test.tsx` 6 项），**连续三次全量 `npm test` 全部通过（均 59 文件 473/473 通过）**。
+- **大数据量性能实测（Windows / Node + fake-indexeddb，单次只读事务 + 事务外分片格式化）**：2,000 词本 CSV 耗时 `37.6–41.8 ms`，10,500 条学习记录 CSV 耗时 `102.0–113.4 ms`，10,500 条学习记录 JSON 耗时 `77.2–79.8 ms`；全部记录零截断，13 张用户逻辑表及持久代次零写入。
+- **TypeScript 检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + SW precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量词典）**6/6 通过**。
+- **双端生产 PWA 回归（Chromium + WebKit，串行执行，合计 98 通过 / 0 本批失败 / 12 历史归档跳过）**：
+  - `e2e/independent-data-export.spec.ts`：**6/6 通过**（Chromium 3/3、WebKit 3/3，读取并解析真实下载文件字节验证 TXT/CSV BOM/转义/公式安全/JSON 结构/分享降级/独立 JSON 拒收/无广播恢复锁定/13 表零写入）。
+  - `e2e/settings-data-management-refinement.spec.ts`：**10/10 通过**（Chromium 5/5、WebKit 5/5）。
+  - `e2e/backup.spec.ts`：**22 通过 / 12 跳过**（Chromium 11/6、WebKit 11/6；跳过项均为缺历史构建归档环境变量）。
+  - `e2e/pwa.spec.ts`：**12/12 通过**（Chromium 6/6、WebKit 6/6）。
+  - `e2e/phase5-ui.spec.ts`：**20/20 通过**（Chromium 10/10、WebKit 10/10）。
+  - `e2e/wordbook-refinement.spec.ts`：**16/16 通过**（Chromium 8/8、WebKit 8/8）。
+  - `e2e/statistics.spec.ts`（Chromium）：**12/12 通过**；注：桌面 WebKit（iPhone 13 390px）上该既有测试在 `/settings?panel=all` 直接点击手机端已被第六批隐藏的底栏主导航，属第六批既有测试定位差异，与本批无关，已如实记录。
+- **真机待验事项**：桌面 WebKit 无法替代真实 iPhone / iPad Safari 及主屏幕 PWA 环境下的系统分享表单（`navigator.share`）、文件保存至「文件 App」、大文件导出内存占用及 Excel/Numbers 打开 BOM CSV 的真机验收，保留至后续真机验收统一核验。
+

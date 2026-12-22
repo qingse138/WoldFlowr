@@ -36,6 +36,7 @@ export interface StatisticsOverviewProps {
   activeView: StatisticsView | null;
   isWide: boolean;
   onOpenView: (view: StatisticsView, options?: { tab?: RecordsTab; date?: StudyDate }) => void;
+  onExportRecords?: () => void;
 }
 
 export function StatisticsOverview({
@@ -49,6 +50,7 @@ export function StatisticsOverview({
   activeView,
   isWide,
   onOpenView,
+  onExportRecords,
 }: StatisticsOverviewProps) {
   const { current, forecast, history, streak, wordbooks } = data;
   const { recall, spelling } = history;
@@ -376,6 +378,23 @@ export function StatisticsOverview({
             </button>
           );
         })}
+        {onExportRecords && (
+          <button
+            type="button"
+            className={styles.entryRow}
+            onClick={onExportRecords}
+          >
+            <span className={styles.entryMain}>
+              <span className={styles.entryTitle}>导出学习记录</span>
+              <span className={styles.entryDetail}>
+                导出背诵、拼写与今日巩固记录（CSV / JSON，仅供查看或归档）
+              </span>
+            </span>
+            <span className={styles.entryTrailing}>
+              <Icon name="download" size={18} />
+            </span>
+          </button>
+        )}
       </nav>
     </div>
   );

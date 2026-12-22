@@ -216,6 +216,11 @@ export function StatisticsPage() {
     }
   }, [navState, range, metric, dateParam, navigate, setSearch, buildParams]);
 
+  const handleExportRecords = useCallback(() => {
+    const preset = range === '7d' || range === '30d' ? range : 'all';
+    void navigate(`/export/records?preset=${preset}`);
+  }, [navigate, range]);
+
   return (
     <StatisticsRead
       key={range}
@@ -231,6 +236,7 @@ export function StatisticsPage() {
       onTabChange={handleTabChange}
       onOpenView={handleOpenView}
       onBackToOverview={handleBackToOverview}
+      onExportRecords={handleExportRecords}
     />
   );
 }
@@ -248,6 +254,7 @@ function StatisticsRead({
   onTabChange,
   onOpenView,
   onBackToOverview,
+  onExportRecords,
 }: {
   range: StatisticsRange;
   view: StatisticsView | null;
@@ -261,6 +268,7 @@ function StatisticsRead({
   onTabChange: (tab: RecordsTab) => void;
   onOpenView: (view: StatisticsView, options?: { tab?: RecordsTab; date?: StudyDate }) => void;
   onBackToOverview: () => void;
+  onExportRecords: () => void;
 }) {
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<ReadResult | null>(null);
@@ -416,6 +424,7 @@ function StatisticsRead({
             onTabChange={onTabChange}
             onOpenView={onOpenView}
             onBackToOverview={onBackToOverview}
+            onExportRecords={onExportRecords}
           />
         )}
       </div>

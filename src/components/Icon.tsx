@@ -27,7 +27,8 @@ export type IconName =
   | 'sliders'
   | 'eye'
   | 'layers'
-  | 'rotateCcw';
+  | 'rotateCcw'
+  | 'download';
 
 export interface IconProps extends SVGProps<SVGSVGElement> {
   name: IconName;
@@ -203,6 +204,14 @@ function renderGlyph(name: IconName) {
         <>
           <path d="M5 12a7 7 0 1 0 2-4.9" />
           <path d="M5 4.5v3.8h3.8" />
+        </>
+      );
+    case 'download':
+      return (
+        <>
+          <path d="M12 4.5v10.5" />
+          <path d="m7.5 11.5 4.5 4.5 4.5-4.5" />
+          <path d="M4.5 19.5h15" />
         </>
       );
   }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useNavigate } from 'react-router';
 import { BackupFileActions } from '../components/BackupFileActions';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -73,6 +74,7 @@ function parsePositiveReminderDays(raw: string): number | null {
 export function DataBackupSettings() {
   const { settings, error: settingsError, update } = useSettings();
   const generation = useDataGeneration();
+  const navigate = useNavigate();
   const { showToast } = useToast();
   const updates = useAppUpdates();
   const fileInput = useRef<HTMLInputElement>(null);
@@ -342,6 +344,13 @@ export function DataBackupSettings() {
               }
             >
               完整备份
+            </Button>
+            <Button
+              variant="plain"
+              compact
+              onClick={() => void navigate('/settings?panel=export')}
+            >
+              导出学习记录（非备份）
             </Button>
           </div>
 

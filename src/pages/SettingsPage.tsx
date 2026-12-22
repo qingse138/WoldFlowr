@@ -13,6 +13,7 @@ import {
   formatShortDate,
 } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
+import { LearningRecordsExportPanel } from '../components/LearningRecordsExportPanel';
 import { NavBar } from '../components/NavBar';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
@@ -35,13 +36,14 @@ const WIDE_QUERY = '(min-width: 960px)';
 const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
 const DEFAULT_WIDE_PANEL = 'rules' as const;
 
-type PanelId = 'rules' | 'sound' | 'appearance' | 'backup' | 'dictionary' | 'about' | 'all';
+type PanelId = 'rules' | 'sound' | 'appearance' | 'backup' | 'export' | 'dictionary' | 'about' | 'all';
 
 const VALID_PANELS = new Set<PanelId>([
   'rules',
   'sound',
   'appearance',
   'backup',
+  'export',
   'dictionary',
   'about',
   'all',
@@ -489,6 +491,7 @@ export function SettingsPage() {
       name: '数据',
       items: [
         { id: 'backup', label: '备份与恢复', value: backupSummaryText, tone: backupSummaryTone },
+        { id: 'export', label: '导出学习记录', value: 'CSV / JSON' },
         { id: 'dictionary', label: '离线词典', value: dictSummaryText, tone: dictSummaryTone },
       ],
     },
@@ -818,6 +821,13 @@ export function SettingsPage() {
             )}
 
             {show('backup') && <DataBackupSettings />}
+
+            {show('export') && (
+              <section className={styles.section} aria-label="导出学习记录">
+                <h2 className={styles.sectionTitle}>导出学习记录</h2>
+                <LearningRecordsExportPanel />
+              </section>
+            )}
 
             {show('dictionary') && (
               <section className={styles.section} aria-label="离线词典">
