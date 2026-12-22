@@ -108,6 +108,7 @@ test('候选更新可推迟，确认后只刷新确认页并保留真实学习�
   await page.getByRole('button', { name: '添加笔记' }).click();
   await page.getByRole('textbox', { name: '笔记', exact: true }).fill('跨版本保留的笔记');
   await page.getByRole('button', { name: '保存笔记' }).click();
+  await expect(page.getByRole('button', { name: '删除笔记' })).toBeVisible();
   await expect(page.getByText('跨版本保留的笔记')).toBeVisible();
   await page.goto(pages.url + '#/');
   await page.getByRole('button', { name: '修改今日新词计划' }).click();

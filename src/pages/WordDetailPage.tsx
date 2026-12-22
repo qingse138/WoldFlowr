@@ -1,5 +1,3 @@
-import { useDataGeneration } from '../hooks/useDataGeneration';
-import { trackAppWrite } from '../lib/app-writes';
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -20,15 +18,24 @@ import {
 import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import { PronounceButtons } from '../components/PronounceButtons';
+import { SegmentedControl } from '../components/SegmentedControl';
 import { Spinner } from '../components/Spinner';
 import { Tag } from '../components/Tag';
 import { TextArea } from '../components/TextField';
 import { useToast } from '../components/Toast';
 import { WordbookPicker } from '../components/WordbookPicker';
+import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useSettings } from '../hooks/useSettings';
 import { useWordbooks } from '../hooks/useWordbooks';
+import { trackAppWrite } from '../lib/app-writes';
 import { now } from '../lib/clock';
+import { spellingMasteryStreak } from '../lib/spelling';
+import {
+  DataGenerationError,
+  getDataGeneration,
+  type DataGeneration,
+} from '../services/data-generation';
 import {
   deleteCustomWord,
   deleteWordNote,
@@ -41,8 +48,17 @@ import {
   getWordLearningHistory,
   type WordLearningHistory,
 } from '../services/word-learning-history';
-import { addWordbookWords } from '../services/wordbooks';
-import type { FsrsMemoryState, SpellingReview, Wordbook, WordId, WordNote } from '../types';
+import { addWordbookWords, getActiveWordbook, WordbookError } from '../services/wordbooks';
+import type {
+  FsrsCardState,
+  FsrsMemoryState,
+  SpellingReview,
+  SpellingStatus,
+  Timestamp,
+  Wordbook,
+  WordId,
+  WordNote,
+} from '../types';
 import styles from './WordDetailPage.module.css';
 
 const HISTORY_PAGE_SIZE = 20;
@@ -55,6 +71,7 @@ const spellingRatingLabels: Record<SpellingReview['rating'], string> = {
 };
 
 type HistoryKind = 'recall' | 'spelling';
+type HistoryFilter = 'all' | 'recall' | 'spelling';
 
 interface HistoryRow {
   id: string;
@@ -62,6 +79,58 @@ interface HistoryRow {
   task?: string;
   reviewedAt: SpellingReview['reviewedAt'];
   studyDate: SpellingReview['studyDate'];
+}
+
+type VerifiedNoteRead =
+  | { kind: 'ok'; note: WordNote | null }
+  | { kind: 'generation-changed' }
+  | { kind: 'error'; message: string };
+
+type NoteConflictState =
+  | { kind: 'read-failed'; message: string }
+  | { kind: 'loaded'; note: WordNote | null };
+
+function isValidTimestamp(value: Timestamp | null | undefined): value is Timestamp {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function sameNoteSnapshot(left: WordNote | null, right: WordNote | null): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  if (
+    left.wordId !== right.wordId ||
+    left.text !== right.text ||
+    left.updatedAt !== right.updatedAt ||
+    left.examples.length !== right.examples.length
+  ) {
+    return false;
+  }
+  return left.examples.every((item, index) => item === right.examples[index]);
+}
+
+function sameExamples(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((item, index) => item === right[index]);
+}
+
+async function readVerifiedLatestNote(
+  targetWordId: WordId,
+  targetGeneration: DataGeneration,
+): Promise<VerifiedNoteRead> {
+  try {
+    // Always verify persisted generation sequentially after business read.
+    const latestDetails = await getWordDetails(targetWordId);
+    const liveGeneration = await getDataGeneration();
+    if (liveGeneration !== targetGeneration) {
+      return { kind: 'generation-changed' };
+    }
+    return { kind: 'ok', note: latestDetails?.note ?? null };
+  } catch (err: unknown) {
+    if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+      return { kind: 'generation-changed' };
+    }
+    return { kind: 'error', message: describeError(err) };
+  }
 }
 
 function extendHistory<T>(
@@ -72,12 +141,69 @@ function extendHistory<T>(
   return fromStart ? next : { total: next.total, items: [...previous.items, ...next.items] };
 }
 
+function spellingStatusTone(status: SpellingStatus): 'default' | 'primary' | 'warning' {
+  switch (status) {
+    case 'mastered':
+    case 'correct':
+      return 'primary';
+    case 'incorrect':
+      return 'warning';
+    case 'unpracticed':
+      return 'default';
+  }
+}
+
+function spellingSubmissionMeta(item: SpellingReview): string | undefined {
+  if (!item.submission) return undefined;
+  const sourceLabel = item.submission.source === 'daily' ? '每日拼写' : '主动练习';
+  const hintCount = item.submission.hintsUsed.length;
+  return hintCount > 0 ? `${sourceLabel} · 提示 ${hintCount} 次` : sourceLabel;
+}
+
+function FsrsDetailsGrid({ fsrs, includeLapses = false }: { fsrs: FsrsCardState; includeLapses?: boolean }) {
+  return (
+    <div className={styles.fsrsGrid}>
+      <div className={styles.fsrsItem}>
+        <span className={styles.fieldLabel}>稳定性 (Stability)</span>
+        <span className={styles.metricVal}>{fsrs.stability.toFixed(2)} 天</span>
+      </div>
+      <div className={styles.fsrsItem}>
+        <span className={styles.fieldLabel}>难度 (Difficulty)</span>
+        <span className={styles.metricVal}>{fsrs.difficulty.toFixed(2)}</span>
+      </div>
+      <div className={styles.fsrsItem}>
+        <span className={styles.fieldLabel}>FSRS 状态</span>
+        <span className={styles.metricVal}>{fsrsStateLabel(fsrs.state)}</span>
+      </div>
+      <div className={styles.fsrsItem}>
+        <span className={styles.fieldLabel}>累计评分次数</span>
+        <span className={styles.metricVal}>{formatCount(fsrs.reps)}</span>
+      </div>
+      {includeLapses && (
+        <div className={styles.fsrsItem}>
+          <span className={styles.fieldLabel}>遗忘次数</span>
+          <span className={styles.metricVal}>{formatCount(fsrs.lapses)}</span>
+        </div>
+      )}
+      <div className={styles.fsrsItem}>
+        <span className={styles.fieldLabel}>计划间隔</span>
+        <span className={styles.metricVal}>{formatCount(fsrs.scheduledDays)} 天</span>
+      </div>
+      <div className={styles.fsrsItem}>
+        <span className={styles.fieldLabel}>距上次间隔</span>
+        <span className={styles.metricVal}>{formatCount(fsrs.elapsedDays)} 天</span>
+      </div>
+    </div>
+  );
+}
+
 function HistoryList({
   title,
   moreLabel,
   rows,
   total,
   busy,
+  error,
   onLoadMore,
 }: {
   title: string;
@@ -85,11 +211,12 @@ function HistoryList({
   rows: HistoryRow[];
   total: number;
   busy: boolean;
+  error: string | null;
   onLoadMore: () => void;
 }) {
   return (
     <section className={styles.historyBlock} aria-label={title}>
-      <h3 className={styles.fieldLabel}>
+      <h3 className={styles.historyTitle}>
         {title}（共 {formatCount(total)} 条）
       </h3>
       {rows.length === 0 ? (
@@ -110,6 +237,16 @@ function HistoryList({
               </li>
             ))}
           </ul>
+          {error && (
+            <InlineMessage tone="error">
+              <div className={styles.inlineRetryRow}>
+                <span>加载更多失败：{error}</span>
+                <Button variant="secondary" compact busy={busy} onClick={onLoadMore}>
+                  重试加载
+                </Button>
+              </div>
+            </InlineMessage>
+          )}
           {rows.length < total && (
             <div className={styles.historyMoreWrap}>
               <Button variant="secondary" compact busy={busy} onClick={onLoadMore}>
@@ -183,13 +320,21 @@ export function WordDetailPage() {
   return <WordDetail key={wordId ?? 'invalid'} validWordId={wordId} />;
 }
 
-export function WordDetail({ validWordId, onClose }: { validWordId: WordId | null; onClose?: () => void }) {
+export function WordDetail({
+  validWordId,
+  onClose,
+  hideNavBar = false,
+}: {
+  validWordId: WordId | null;
+  onClose?: () => void;
+  hideNavBar?: boolean;
+}) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
   const location = useLocation();
   const { settings } = useSettings();
   const { view } = useDictionaryStatus();
-  const { active } = useWordbooks();
+  const { active, refresh: refreshWordbooks } = useWordbooks();
   const { showToast } = useToast();
 
   const [details, setDetails] = useState<WordDetails | null>(null);
@@ -199,8 +344,14 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   const [history, setHistory] = useState<WordLearningHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyLoadingMore, setHistoryLoadingMore] = useState({ recall: false, spelling: false });
+  const [historyMoreError, setHistoryMoreError] = useState<{
+    recall: string | null;
+    spelling: string | null;
+  }>({ recall: null, spelling: null });
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
   const [fsrsExpanded, setFsrsExpanded] = useState(false);
+  const [spellingFsrsExpanded, setSpellingFsrsExpanded] = useState(false);
 
   const [addingActive, setAddingActive] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -216,12 +367,17 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   const [examplesText, setExamplesText] = useState('');
   const [savingNote, setSavingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
+  const [noteConflict, setNoteConflict] = useState<NoteConflictState | null>(null);
+  const [noteGenerationExpired, setNoteGenerationExpired] = useState(false);
   const [noteToDelete, setNoteToDelete] = useState<WordNote | null>(null);
   const [deletingNote, setDeletingNote] = useState(false);
   const noteActionRef = useRef(false);
   const noteAtEditRef = useRef<WordNote | null>(null);
 
   const aliveRef = useRef(true);
+  const currentWordIdRef = useRef<WordId | null>(validWordId);
+  currentWordIdRef.current = validWordId;
+  const noteSessionSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
   const historySeqRef = useRef(0);
   const historyMoreLocksRef = useRef(new Set<HistoryKind>());
@@ -237,6 +393,7 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      noteSessionSeqRef.current += 1;
     };
   }, []);
 
@@ -269,6 +426,7 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
     historyMoreLocksRef.current.clear();
     setHistoryLoading(true);
     setHistoryLoadingMore({ recall: false, spelling: false });
+    setHistoryMoreError({ recall: null, spelling: null });
     setHistoryError(null);
     try {
       const first = await getWordLearningHistory(id, {
@@ -302,6 +460,7 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
     const current = history[kind];
     historyMoreLocksRef.current.add(kind);
     setHistoryLoadingMore((prev) => ({ ...prev, [kind]: true }));
+    setHistoryMoreError((prev) => ({ ...prev, [kind]: null }));
     try {
       const options = { recall: OTHER_HISTORY_PAGE, spelling: OTHER_HISTORY_PAGE };
       let next = await getWordLearningHistory(validWordId, {
@@ -321,15 +480,20 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
       if (updateCards) latestCardPageRef.current = pageSeq;
       setHistory((prev) => {
         if (!prev) return prev;
-        const pages = kind === 'recall'
-          ? { recall: extendHistory(prev.recall, next.recall, historyChanged) }
-          : { spelling: extendHistory(prev.spelling, next.spelling, historyChanged) };
-        const cards = updateCards ? { recallCard: next.recallCard, spellingCard: next.spellingCard } : {};
+        const pages =
+          kind === 'recall'
+            ? { recall: extendHistory(prev.recall, next.recall, historyChanged) }
+            : { spelling: extendHistory(prev.spelling, next.spelling, historyChanged) };
+        const cards = updateCards
+          ? { recallCard: next.recallCard, spellingCard: next.spellingCard }
+          : {};
         return { ...prev, ...cards, ...pages };
       });
     } catch (err: unknown) {
       if (aliveRef.current && seq === historySeqRef.current) {
-        showToast(describeError(err));
+        const message = describeError(err);
+        setHistoryMoreError((prev) => ({ ...prev, [kind]: message }));
+        showToast(message);
       }
     } finally {
       if (aliveRef.current && seq === historySeqRef.current) {
@@ -340,6 +504,20 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   };
 
   useEffect(() => {
+    // Invalidate any in-flight note verification/editing session when switching words.
+    noteSessionSeqRef.current += 1;
+    noteActionRef.current = false;
+    noteAtEditRef.current = null;
+    setEditingNote(false);
+    setNoteText('');
+    setExamplesText('');
+    setSavingNote(false);
+    setNoteError(null);
+    setNoteConflict(null);
+    setNoteGenerationExpired(false);
+    setNoteToDelete(null);
+    setDeletingNote(false);
+
     if (validWordId) {
       void loadDetails(validWordId);
       void loadHistory(validWordId);
@@ -382,8 +560,10 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   }, [validWordId, view.activeVersion, loading, editingNote, savingNote, deletingNote, deletingCustom]);
 
   const handleAddToBook = trackAppWrite(async (book: Wordbook) => {
-    if (!details) return;
-    const result = await addWordbookWords(book.id, [details.wordId], generation);
+    const targetDetails = details;
+    if (!targetDetails) return;
+    const result = await addWordbookWords(book.id, [targetDetails.wordId], generation);
+    if (!aliveRef.current || currentWordIdRef.current !== targetDetails.wordId) return;
     if (result.added > 0) {
       showToast(`已加入「${book.name}」`);
     } else {
@@ -392,12 +572,45 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   });
 
   const handleAddActive = trackAppWrite(async () => {
-    if (!active || !details || addingActive || addingActiveRef.current) return;
+    const targetBook = active;
+    const targetDetails = details;
+    if (!targetBook || !targetDetails || addingActive || addingActiveRef.current) return;
     addingActiveRef.current = true;
     setAddingActive(true);
     try {
-      await handleAddToBook(active);
+      const liveActive = await getActiveWordbook();
+      const liveGeneration = await getDataGeneration();
+      if (liveGeneration !== generation) {
+        if (aliveRef.current) {
+          showToast(new DataGenerationError('generation-changed').message);
+        }
+        return;
+      }
+      if (!liveActive) {
+        if (aliveRef.current) {
+          void refreshWordbooks();
+          showToast('当前没有选中的单词本，本次未写入。');
+        }
+        return;
+      }
+      if (liveActive.id !== targetBook.id) {
+        if (aliveRef.current) {
+          void refreshWordbooks();
+          showToast(
+            `当前单词本已切换为「${liveActive.name}」，本次未写入「${targetBook.name}」，请确认后重试。`,
+          );
+        }
+        return;
+      }
+      const result = await addWordbookWords(targetBook.id, [targetDetails.wordId], generation);
+      if (aliveRef.current) {
+        showToast(result.added > 0 ? `已加入「${targetBook.name}」` : `已在「${targetBook.name}」中`);
+      }
     } catch (err: unknown) {
+      if (!aliveRef.current) return;
+      if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
+        void refreshWordbooks();
+      }
       showToast(describeError(err));
     } finally {
       addingActiveRef.current = false;
@@ -450,47 +663,158 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
 
   const startEditNote = () => {
     if (!details || noteActionRef.current || deletingCustomRef.current) return;
+    noteSessionSeqRef.current += 1;
     noteAtEditRef.current = details.note;
     setNoteText(details.note?.text ?? '');
     setExamplesText((details.note?.examples ?? []).join('\n'));
     setNoteError(null);
+    setNoteConflict(null);
+    setNoteGenerationExpired(false);
     setEditingNote(true);
   };
 
-  const showChangedNote = async (wordId: WordId) => {
+  const cancelEditNote = () => {
+    if (savingNote) return;
+    noteSessionSeqRef.current += 1;
     setEditingNote(false);
-    setNoteToDelete(null);
-    setNoteError('笔记已在其他页面修改。请查看最新内容后重新操作。');
-    await loadDetails(wordId);
+    setNoteError(null);
+    setNoteConflict(null);
+    setNoteGenerationExpired(false);
+  };
+
+  const handleLoadLatestNote = () => {
+    if (noteConflict?.kind !== 'loaded' || savingNote || noteGenerationExpired) return;
+    const latest = noteConflict.note;
+    noteAtEditRef.current = latest;
+    setNoteText(latest?.text ?? '');
+    setExamplesText((latest?.examples ?? []).join('\n'));
+    setDetails((prev) => (prev ? { ...prev, note: latest } : prev));
+    setNoteConflict(null);
+    setNoteError(null);
+  };
+
+  const handleRetryNoteConflictRead = async () => {
+    if (!details || noteActionRef.current || noteGenerationExpired || noteConflict?.kind !== 'read-failed') {
+      return;
+    }
+    const targetWordId = details.wordId;
+    const sessionSeq = noteSessionSeqRef.current;
+    const isStaleSession = () =>
+      !aliveRef.current ||
+      sessionSeq !== noteSessionSeqRef.current ||
+      currentWordIdRef.current !== targetWordId;
+
+    noteActionRef.current = true;
+    setSavingNote(true);
+    setNoteError(null);
+    try {
+      const verified = await readVerifiedLatestNote(targetWordId, generation);
+      if (isStaleSession()) return;
+      if (verified.kind === 'generation-changed') {
+        setNoteConflict(null);
+        setNoteGenerationExpired(true);
+        setNoteError(new DataGenerationError('generation-changed').message);
+        return;
+      }
+      if (verified.kind === 'error') {
+        setNoteConflict({ kind: 'read-failed', message: verified.message });
+        setNoteError(
+          `重新读取最新笔记失败：${verified.message}。已保留原笔记与当前草稿，未执行写入，请稍后重试。`,
+        );
+        return;
+      }
+      if (sameNoteSnapshot(verified.note, noteAtEditRef.current)) {
+        setNoteConflict(null);
+        setNoteError(null);
+        showToast('已核对最新笔记，可继续保存');
+        return;
+      }
+      setNoteConflict({ kind: 'loaded', note: verified.note });
+      setDetails((prev) => (prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev));
+      setNoteError(
+        verified.note === null
+          ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认后再继续编辑。'
+          : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。点击「加载最新笔记」后再重新编辑。',
+      );
+    } finally {
+      if (sessionSeq === noteSessionSeqRef.current) {
+        noteActionRef.current = false;
+        if (aliveRef.current) {
+          setSavingNote(false);
+        }
+      }
+    }
   };
 
   const handleSaveNote = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
-    if (!details || noteActionRef.current || deletingCustomRef.current) return;
+    if (!details || noteActionRef.current || deletingCustomRef.current || noteGenerationExpired || noteConflict !== null) {
+      return;
+    }
 
     const trimmedText = noteText.trim();
     const cleanExamples = splitLines(examplesText);
     const isBlank = trimmedText.length === 0 && cleanExamples.length === 0;
 
     const targetWordId = details.wordId;
-    const note = noteAtEditRef.current;
-    if (isBlank && !note) {
+    const expectedNote = noteAtEditRef.current;
+
+    // Zero writes when nothing actually changed.
+    const origText = expectedNote?.text.trim() ?? '';
+    const origExamples = expectedNote?.examples.map((item) => item.trim()).filter(Boolean) ?? [];
+    if (trimmedText === origText && sameExamples(cleanExamples, origExamples)) {
       setNoteError(null);
       setEditingNote(false);
       return;
     }
 
+    if (isBlank && !expectedNote) {
+      setNoteError(null);
+      setEditingNote(false);
+      return;
+    }
+
+    const sessionSeq = noteSessionSeqRef.current;
+    const isStaleSession = () =>
+      !aliveRef.current ||
+      sessionSeq !== noteSessionSeqRef.current ||
+      currentWordIdRef.current !== targetWordId;
+
     noteActionRef.current = true;
     detailSeqRef.current += 1;
     setSavingNote(true);
     setNoteError(null);
+    setNoteConflict(null);
 
     try {
-      if (isBlank && note) {
-        const deleted = await deleteWordNote(targetWordId, note, generation);
-        if (!aliveRef.current) return;
+      if (isBlank && expectedNote) {
+        const deleted = await deleteWordNote(targetWordId, expectedNote, generation);
+        if (isStaleSession()) return;
         if (!deleted) {
-          await showChangedNote(targetWordId);
+          const verified = await readVerifiedLatestNote(targetWordId, generation);
+          if (isStaleSession()) return;
+          if (verified.kind === 'generation-changed') {
+            setNoteConflict(null);
+            setNoteGenerationExpired(true);
+            setNoteError(new DataGenerationError('generation-changed').message);
+            return;
+          }
+          if (verified.kind === 'error') {
+            setNoteConflict({ kind: 'read-failed', message: verified.message });
+            setNoteError(
+              `笔记已在其他页面修改，本次删除未生效，且重新读取失败：${verified.message}。已保留原笔记与当前草稿，未执行写入，请重试只读核对。`,
+            );
+            return;
+          }
+          setNoteConflict({ kind: 'loaded', note: verified.note });
+          setDetails((prev) =>
+            prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
+          );
+          setNoteError(
+            verified.note === null
+              ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认。'
+              : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请加载最新笔记后再编辑。',
+          );
           return;
         }
         setDetails((prev) =>
@@ -498,42 +822,112 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
         );
         setEditingNote(false);
         showToast('已删除笔记');
-      } else {
-        const saved = await saveWordNote(targetWordId, {
+        return;
+      }
+
+      // Pre-write freshness & generation verification (business read first, then persisted generation).
+      // Any verification read failure keeps the original note & user draft intact and blocks writes.
+      // When verified unchanged, proceed with the confirmed save even if the page unmounted mid-flight,
+      // while suppressing all UI state updates/toasts if the note session is no longer active.
+      const verified = await readVerifiedLatestNote(targetWordId, generation);
+      if (verified.kind === 'generation-changed') {
+        if (!isStaleSession()) {
+          setNoteConflict(null);
+          setNoteGenerationExpired(true);
+          setNoteError(new DataGenerationError('generation-changed').message);
+        }
+        return;
+      }
+      if (verified.kind === 'error') {
+        if (!isStaleSession()) {
+          setNoteConflict({ kind: 'read-failed', message: verified.message });
+          setNoteError(
+            `无法核对最新笔记与数据状态：${verified.message}。已保留原笔记与当前草稿，未执行写入，请点击「重新读取最新笔记」进行只读核对。`,
+          );
+        }
+        return;
+      }
+      if (!sameNoteSnapshot(verified.note, expectedNote)) {
+        if (!isStaleSession()) {
+          setNoteConflict({ kind: 'loaded', note: verified.note });
+          setDetails((prev) =>
+            prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
+          );
+          setNoteError(
+            verified.note === null
+              ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认后再继续编辑。'
+              : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请先加载最新笔记后再重新编辑。',
+          );
+        }
+        return;
+      }
+
+      const saved = await saveWordNote(
+        targetWordId,
+        {
           text: trimmedText,
           examples: cleanExamples,
-        }, generation);
-        if (!aliveRef.current) return;
-        setDetails((prev) =>
-          prev && prev.wordId === targetWordId ? { ...prev, note: saved } : prev,
-        );
-        setEditingNote(false);
-        showToast('笔记已保存');
-      }
+        },
+        generation,
+      );
+      if (isStaleSession()) return;
+      setDetails((prev) =>
+        prev && prev.wordId === targetWordId ? { ...prev, note: saved } : prev,
+      );
+      setEditingNote(false);
+      showToast('笔记已保存');
     } catch (err: unknown) {
-      if (aliveRef.current) {
+      if (!isStaleSession()) {
+        if (err instanceof DataGenerationError) {
+          setNoteConflict(null);
+          setNoteGenerationExpired(true);
+        }
         setNoteError(describeError(err));
       }
     } finally {
-      noteActionRef.current = false;
-      if (aliveRef.current) {
-        setSavingNote(false);
+      if (sessionSeq === noteSessionSeqRef.current) {
+        noteActionRef.current = false;
+        if (aliveRef.current) {
+          setSavingNote(false);
+        }
       }
     }
   });
 
   const handleDeleteNote = trackAppWrite(async () => {
     if (!noteToDelete || noteActionRef.current || deletingCustomRef.current) return;
+    const targetWordId = noteToDelete.wordId;
+    const sessionSeq = noteSessionSeqRef.current;
+    const isStaleSession = () =>
+      !aliveRef.current ||
+      sessionSeq !== noteSessionSeqRef.current ||
+      currentWordIdRef.current !== targetWordId;
+
     noteActionRef.current = true;
     detailSeqRef.current += 1;
     setDeletingNote(true);
     setNoteError(null);
-    const targetWordId = noteToDelete.wordId;
     try {
       const deleted = await deleteWordNote(targetWordId, noteToDelete, generation);
-      if (!aliveRef.current) return;
+      if (isStaleSession()) return;
       if (!deleted) {
-        await showChangedNote(targetWordId);
+        setNoteToDelete(null);
+        setEditingNote(false);
+        const verified = await readVerifiedLatestNote(targetWordId, generation);
+        if (isStaleSession()) return;
+        if (verified.kind === 'generation-changed') {
+          setNoteGenerationExpired(true);
+          setNoteError(new DataGenerationError('generation-changed').message);
+          return;
+        }
+        if (verified.kind === 'error') {
+          setNoteError(`笔记已在其他页面修改，且重新读取失败：${verified.message}`);
+          return;
+        }
+        setDetails((prev) =>
+          prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
+        );
+        setNoteError('笔记已在其他页面修改。请查看最新内容后重新操作。');
         return;
       }
       setDetails((prev) =>
@@ -543,14 +937,16 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
       setEditingNote(false);
       showToast('已删除笔记');
     } catch (err: unknown) {
-      if (aliveRef.current) {
+      if (!isStaleSession()) {
         setNoteError(describeError(err));
         setNoteToDelete(null);
       }
     } finally {
-      noteActionRef.current = false;
-      if (aliveRef.current) {
-        setDeletingNote(false);
+      if (sessionSeq === noteSessionSeqRef.current) {
+        noteActionRef.current = false;
+        if (aliveRef.current) {
+          setDeletingNote(false);
+        }
       }
     }
   });
@@ -558,8 +954,8 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   if (loading) {
     return (
       <>
-        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
-        <div className={styles.page}>
+        {!hideNavBar && <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />}
+        <div className={`${styles.page} ${hideNavBar ? styles.pageEmbedded : ''}`}>
           <div className={styles.loadingWrap}>
             <Spinner size={20} />
             <span>正在加载词条…</span>
@@ -572,8 +968,8 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   if (loadError) {
     return (
       <>
-        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
-        <div className={styles.page}>
+        {!hideNavBar && <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />}
+        <div className={`${styles.page} ${hideNavBar ? styles.pageEmbedded : ''}`}>
           <InlineMessage tone="error">{loadError}</InlineMessage>
           {validWordId && (
             <Button variant="secondary" onClick={() => void loadDetails(validWordId)}>
@@ -588,8 +984,8 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   if (!details) {
     return (
       <>
-        <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />
-        <div className={styles.page}>
+        {!hideNavBar && <NavBar onBack={onClose} title="词条详情" fallbackPath="/search" />}
+        <div className={`${styles.page} ${hideNavBar ? styles.pageEmbedded : ''}`}>
           <EmptyState
             icon="search"
             title="找不到这个词条"
@@ -618,8 +1014,10 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   const dict = details.dictionary;
   const custom = details.custom;
   const note = details.note;
-  const recallCard = history?.recallCard;
-  const spellingCard = history?.spellingCard;
+  const recallCard = history?.recallCard ?? null;
+  const spellingCard = history?.spellingCard ?? null;
+  const currentTimeMs = +now();
+
   const headerPhonetic = custom?.phonetic?.trim() || dict?.phonetic || '';
   const hasTags =
     Boolean(dict?.tags.length) ||
@@ -630,6 +1028,9 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
   const dictDefinitions = dict ? splitLines(dict.definition) : [];
   const dictPos = dict?.partOfSpeech.trim() ?? '';
   const dictInflections = dict?.inflections ?? [];
+  const hasDictCoreMeaning =
+    dictTranslations.length > 0 || dictDefinitions.length > 0 || Boolean(dictPos);
+  const hasDictSupplemental = dictInflections.length > 0 || hasTags;
 
   const customTranslations = custom ? splitLines(custom.translation) : [];
   const customDefinitions = custom?.definition ? splitLines(custom.definition) : [];
@@ -647,17 +1048,53 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
     note && (note.text.trim().length > 0 || noteExamples.length > 0),
   );
 
+  // Recall card derived state (strictly from RecallCard contract)
+  const hasLearnedRecallCard = Boolean(recallCard && recallCard.firstLearnedAt !== null);
+  const hasValidRecallDue = Boolean(
+    hasLearnedRecallCard && recallCard && isValidTimestamp(recallCard.fsrs.dueAt),
+  );
+  const isRecallDue = Boolean(
+    hasValidRecallDue && recallCard && recallCard.fsrs.dueAt <= currentTimeMs,
+  );
+
+  // Spelling card derived state (strictly from SpellingCard contract & spellingMasteryStreak)
+  const spellingStatus: SpellingStatus = spellingCard?.status ?? 'unpracticed';
+  const hasPracticedSpellingCard = Boolean(spellingCard && spellingCard.status !== 'unpracticed');
+  const hasValidSpellingDue = Boolean(
+    hasPracticedSpellingCard && spellingCard && isValidTimestamp(spellingCard.fsrs.dueAt),
+  );
+  const isSpellingDue = Boolean(
+    hasValidSpellingDue && spellingCard && spellingCard.fsrs.dueAt <= currentTimeMs,
+  );
+  const spellingStreak = spellingCard
+    ? Math.max(0, spellingCard.consecutiveFirstTryWithoutHints)
+    : 0;
+  const spellingMasteryProgress =
+    spellingStatus === 'mastered'
+      ? spellingMasteryStreak
+      : Math.min(spellingStreak, spellingMasteryStreak);
+
+  const totalHistoryCount = (history?.recall.total ?? 0) + (history?.spelling.total ?? 0);
+  const historyFilterOptions = [
+    { value: 'all' as const, label: `全部 (${formatCount(totalHistoryCount)})` },
+    { value: 'recall' as const, label: `背诵 (${formatCount(history?.recall.total ?? 0)})` },
+    { value: 'spelling' as const, label: `拼写 (${formatCount(history?.spelling.total ?? 0)})` },
+  ];
+
   return (
     <>
-      <NavBar onBack={onClose} fallbackPath="/search" />
+      {!hideNavBar && <NavBar onBack={onClose} fallbackPath="/search" />}
 
-      <div className={styles.page}>
-        <Card className={styles.headerCard}>
-          <h1 className={styles.word}>{details.word}</h1>
+      <div className={`${styles.page} ${hideNavBar ? styles.pageEmbedded : ''}`}>
+        {/* Layer 1: Word, phonetic, pronunciation */}
+        <section className={styles.heroBlock} aria-label="单词概览">
+          <div className={styles.wordHeadRow}>
+            <h1 className={styles.word}>{details.word}</h1>
+            {custom && <Tag tone="primary">自定义</Tag>}
+          </div>
 
           {headerPhonetic && (
             <div className={styles.phoneticRow}>
-              <span className={styles.phoneticLabel}>音标</span>
               <span className={styles.phoneticText}>/{headerPhonetic}/</span>
             </div>
           )}
@@ -666,156 +1103,173 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
             word={details.word}
             preferredAccent={settings?.pronunciation ?? 'en-GB'}
           />
+        </section>
 
-          {hasTags && dict && (
-            <div className={styles.tagsRow}>
-              {dict.tags.map((tag) => (
-                <Tag key={tag} tone={tag.toLowerCase() === 'ky' ? 'primary' : 'default'}>
-                  {tagLabel(tag)}
-                </Tag>
-              ))}
-              {dict.collins > 0 && <Tag>柯林斯 {dict.collins} 星</Tag>}
-              {dict.oxford && <Tag>牛津核心词</Tag>}
+        {/* Layer 2 & Layer 3: Core meanings (custom first, then builtin) + supplemental inflections & tags */}
+        <Card className={styles.sectionCard} role="region" aria-label="核心释义">
+          {custom && (
+            <div className={styles.meaningGroup}>
+              <div className={styles.sectionHead}>
+                <h2 className={styles.sectionTitle}>自定义释义</h2>
+                <div className={styles.headActions}>
+                  <Button
+                    variant="plain"
+                    compact
+                    onClick={() => void navigate(customEditPath(details.wordId))}
+                  >
+                    编辑
+                  </Button>
+                  <Button
+                    variant="dangerTint"
+                    compact
+                    onClick={openDialog(() => setDeleteCustomOpen(true))}
+                  >
+                    删除自定义词条
+                  </Button>
+                </div>
+              </div>
+
+              {customHasAnyField ? (
+                <div className={styles.meaningFields}>
+                  {customTranslations.length > 0 && (
+                    <div className={styles.fieldBlock}>
+                      <span className={styles.fieldLabel}>中文释义</span>
+                      <div className={styles.lines}>
+                        {customTranslations.map((line, i) => (
+                          <p key={`${i}-${line}`} className={styles.line}>
+                            {line}
+                          </p>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {customPos && (
+                    <div className={styles.fieldBlock}>
+                      <span className={styles.fieldLabel}>词性</span>
+                      <p className={styles.line}>{customPos}</p>
+                    </div>
+                  )}
+                  {customDefinitions.length > 0 && (
+                    <div className={styles.fieldBlock}>
+                      <span className={styles.fieldLabel}>英文释义</span>
+                      <div className={styles.lines}>
+                        {customDefinitions.map((line, i) => (
+                          <p key={`${i}-${line}`} className={styles.enLine}>
+                            {line}
+                          </p>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {customPhonetic && customPhonetic !== headerPhonetic && (
+                    <div className={styles.fieldBlock}>
+                      <span className={styles.fieldLabel}>自定义音标</span>
+                      <p className={styles.line}>/{customPhonetic}/</p>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className={styles.emptyHint}>尚未填写自定义释义。</p>
+              )}
+
+              {customDeleteError && (
+                <InlineMessage tone="error">{customDeleteError}</InlineMessage>
+              )}
+            </div>
+          )}
+
+          {dict && hasDictCoreMeaning && (
+            <div
+              className={`${styles.meaningGroup} ${custom ? styles.meaningGroupDivided : ''}`}
+            >
+              {custom && <h2 className={styles.subGroupTitle}>内置词典释义</h2>}
+              <div className={styles.meaningFields}>
+                {dictTranslations.length > 0 && (
+                  <div className={styles.fieldBlock}>
+                    <h3 className={styles.fieldLabel}>中文释义</h3>
+                    <div className={styles.lines}>
+                      {dictTranslations.map((line, i) => renderMeaningLine(line, i, styles.line))}
+                    </div>
+                  </div>
+                )}
+
+                {dictPos && (
+                  <div className={styles.fieldBlock}>
+                    <h3 className={styles.fieldLabel}>词性</h3>
+                    <p className={styles.line}>{dictPos}</p>
+                  </div>
+                )}
+
+                {dictDefinitions.length > 0 && (
+                  <div className={styles.fieldBlock}>
+                    <h3 className={styles.fieldLabel}>英文释义</h3>
+                    <div className={styles.lines}>
+                      {dictDefinitions.map((line, i) => renderMeaningLine(line, i, styles.enLine))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {!dict && !custom && (
+            <div className={styles.meaningGroup}>
+              <p className={styles.emptyHint}>暂无释义</p>
+              <div className={styles.inlineActions}>
+                <Button
+                  variant="secondary"
+                  compact
+                  onClick={() => void navigate(customEditPath(details.wordId))}
+                >
+                  添加释义
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* Layer 3: Inflections, exam tags & dictionary supplemental info */}
+          {dict && hasDictSupplemental && (
+            <div
+              className={`${styles.supplementalBlock} ${
+                custom || hasDictCoreMeaning ? styles.meaningGroupDivided : ''
+              }`}
+            >
+              {dictInflections.length > 0 && (
+                <div className={styles.fieldBlock}>
+                  <h3 className={styles.fieldLabel}>词形变化</h3>
+                  <div className={styles.inflections}>
+                    {dictInflections.map((item, idx) => (
+                      <span
+                        key={`${item.label}-${item.form}-${idx}`}
+                        className={styles.inflectionChip}
+                      >
+                        <span className={styles.inflectionLabel}>{item.label}：</span>
+                        <span className={styles.inflectionForm}>{item.form}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {hasTags && (
+                <div className={styles.fieldBlock}>
+                  <h3 className={styles.fieldLabel}>词典标签</h3>
+                  <div className={styles.tagsRow}>
+                    {dict.tags.map((tag) => (
+                      <Tag key={tag} tone={tag.toLowerCase() === 'ky' ? 'primary' : 'default'}>
+                        {tagLabel(tag)}
+                      </Tag>
+                    ))}
+                    {dict.collins > 0 && <Tag>柯林斯 {dict.collins} 星</Tag>}
+                    {dict.oxford && <Tag>牛津核心词</Tag>}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </Card>
 
-        {custom && (
-          <Card className={styles.sectionCard}>
-            <div className={styles.sectionHead}>
-              <h2 className={styles.sectionTitle}>
-                <span>自定义释义</span>
-                <Tag tone="primary">自定义</Tag>
-              </h2>
-            </div>
-
-            {customHasAnyField ? (
-              <>
-                {customPhonetic && (
-                  <div className={styles.fieldBlock}>
-                    <span className={styles.fieldLabel}>音标</span>
-                    <p className={styles.line}>/{customPhonetic}/</p>
-                  </div>
-                )}
-                {customPos && (
-                  <div className={styles.fieldBlock}>
-                    <span className={styles.fieldLabel}>词性</span>
-                    <p className={styles.line}>{customPos}</p>
-                  </div>
-                )}
-                {customTranslations.length > 0 && (
-                  <div className={styles.fieldBlock}>
-                    <span className={styles.fieldLabel}>中文释义</span>
-                    <div className={styles.lines}>
-                      {customTranslations.map((line, i) => (
-                        <p key={`${i}-${line}`} className={styles.line}>
-                          {line}
-                        </p>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {customDefinitions.length > 0 && (
-                  <div className={styles.fieldBlock}>
-                    <span className={styles.fieldLabel}>英文释义</span>
-                    <div className={styles.lines}>
-                      {customDefinitions.map((line, i) => (
-                        <p key={`${i}-${line}`} className={styles.enLine}>
-                          {line}
-                        </p>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </>
-            ) : (
-              <p className={styles.emptyHint}>尚未填写自定义释义。</p>
-            )}
-
-            {customDeleteError && (
-              <InlineMessage tone="error">{customDeleteError}</InlineMessage>
-            )}
-
-            <div className={styles.inlineActions}>
-              <Button
-                variant="secondary"
-                compact
-                onClick={() => void navigate(customEditPath(details.wordId))}
-              >
-                编辑
-              </Button>
-              <Button
-                variant="dangerTint"
-                compact
-                onClick={openDialog(() => setDeleteCustomOpen(true))}
-              >
-                删除自定义词条
-              </Button>
-            </div>
-          </Card>
-        )}
-
-        {dict && (
-          <Card className={styles.sectionCard}>
-            {dictTranslations.length > 0 && (
-              <div className={styles.fieldBlock}>
-                <h2 className={styles.fieldLabel}>中文释义</h2>
-                <div className={styles.lines}>
-                  {dictTranslations.map((line, i) => renderMeaningLine(line, i, styles.line))}
-                </div>
-              </div>
-            )}
-
-            {dictDefinitions.length > 0 && (
-              <div className={styles.fieldBlock}>
-                <h2 className={styles.fieldLabel}>英文释义</h2>
-                <div className={styles.lines}>
-                  {dictDefinitions.map((line, i) => renderMeaningLine(line, i, styles.enLine))}
-                </div>
-              </div>
-            )}
-
-            {dictPos && (
-              <div className={styles.fieldBlock}>
-                <h2 className={styles.fieldLabel}>词性</h2>
-                <p className={styles.line}>{dictPos}</p>
-              </div>
-            )}
-
-            {dictInflections.length > 0 && (
-              <div className={styles.fieldBlock}>
-                <h2 className={styles.fieldLabel}>词形变化</h2>
-                <div className={styles.inflections}>
-                  {dictInflections.map((item, idx) => (
-                    <span
-                      key={`${item.label}-${item.form}-${idx}`}
-                      className={styles.inflectionChip}
-                    >
-                      <span className={styles.inflectionLabel}>{item.label}：</span>
-                      <span className={styles.inflectionForm}>{item.form}</span>
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </Card>
-        )}
-
-        {!dict && !custom && (
-          <Card className={styles.sectionCard}>
-            <p className={styles.emptyHint}>暂无释义</p>
-            <div className={styles.inlineActions}>
-              <Button
-                variant="secondary"
-                compact
-                onClick={() => void navigate(customEditPath(details.wordId))}
-              >
-                添加释义
-              </Button>
-            </div>
-          </Card>
-        )}
-
+        {/* Layer 4: Personal notes & custom examples */}
         <Card className={styles.sectionCard} role="region" aria-label="我的笔记">
           <div className={styles.sectionHead}>
             <h2 className={styles.sectionTitle}>我的笔记</h2>
@@ -835,23 +1289,43 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
                 placeholder="记录助记方法、搭配或易混点…"
                 value={noteText}
                 onChange={(e) => setNoteText(e.target.value)}
-                disabled={savingNote}
+                disabled={savingNote || noteGenerationExpired}
               />
               <TextArea
                 label="我的例句（每行一句）"
                 placeholder="每行输入一条自己的例句"
                 value={examplesText}
                 onChange={(e) => setExamplesText(e.target.value)}
-                disabled={savingNote}
+                disabled={savingNote || noteGenerationExpired}
               />
               <div className={styles.inlineActions}>
-                <Button type="submit" busy={savingNote}>
-                  保存笔记
-                </Button>
+                {noteConflict?.kind === 'read-failed' ? (
+                  <Button
+                    type="button"
+                    busy={savingNote}
+                    disabled={noteGenerationExpired}
+                    onClick={() => void handleRetryNoteConflictRead()}
+                  >
+                    重新读取最新笔记
+                  </Button>
+                ) : noteConflict?.kind === 'loaded' ? (
+                  <Button
+                    type="button"
+                    disabled={savingNote || noteGenerationExpired}
+                    onClick={handleLoadLatestNote}
+                  >
+                    加载最新笔记
+                  </Button>
+                ) : (
+                  <Button type="submit" busy={savingNote} disabled={noteGenerationExpired}>
+                    保存笔记
+                  </Button>
+                )}
                 <Button
+                  type="button"
                   variant="secondary"
                   disabled={savingNote}
-                  onClick={() => setEditingNote(false)}
+                  onClick={cancelEditNote}
                 >
                   取消
                 </Button>
@@ -877,7 +1351,12 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
                   </ul>
                 </div>
               )}
-              <div className={styles.inlineActions}>
+              <div className={styles.noteFootRow}>
+                {isValidTimestamp(note.updatedAt) && (
+                  <span className={styles.noteUpdated}>
+                    更新于 {formatDateTime(note.updatedAt)}
+                  </span>
+                )}
                 <Button
                   variant="dangerTint"
                   compact
@@ -909,6 +1388,7 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
           )}
         </Card>
 
+        {/* Layer 5 & Layer 6: Recall & Spelling status + collapsible FSRS + paginated history */}
         <Card className={styles.sectionCard} role="region" aria-label="学习记录">
           <div className={styles.sectionHead}>
             <h2 className={styles.sectionTitle}>学习记录</h2>
@@ -920,181 +1400,260 @@ export function WordDetail({ validWordId, onClose }: { validWordId: WordId | nul
               <span>正在加载学习记录…</span>
             </div>
           ) : historyError ? (
-            <InlineMessage tone="error">{historyError}</InlineMessage>
-          ) : history && (
-            <>
-              <div className={styles.statusPair}>
-                <div className={styles.statusItem}>
-                  <span className={styles.fieldLabel}>背诵状态</span>
-                  <div className={styles.statusTags}>
-                    {recallCard && recallCard.firstLearnedAt !== null ? (
-                      <>
-                        {recallCard.fsrs.state === 'review' ? (
-                          <Tag tone="primary">已进入复习阶段</Tag>
-                        ) : recallCard.fsrs.state === 'relearning' ? (
-                          <Tag tone="warning">重学巩固中</Tag>
-                        ) : recallCard.fsrs.state === 'learning' ? (
-                          <Tag tone="primary">学习阶段</Tag>
+            <InlineMessage tone="error">
+              <div className={styles.inlineRetryRow}>
+                <span>{historyError}</span>
+                {validWordId && (
+                  <Button
+                    variant="secondary"
+                    compact
+                    onClick={() => void loadHistory(validWordId)}
+                  >
+                    重新读取
+                  </Button>
+                )}
+              </div>
+            </InlineMessage>
+          ) : (
+            history && (
+              <>
+                {/* Layer 5: Side-by-side Recall & Spelling learning status */}
+                <div className={styles.statusCardsGrid}>
+                  {/* Recall Status Panel */}
+                  <section className={styles.statusPanel} aria-label="背诵学习状态">
+                    <div className={styles.statusPanelHead}>
+                      <h3 className={styles.statusPanelTitle}>背诵状态</h3>
+                      <div className={styles.statusTags}>
+                        {hasLearnedRecallCard && recallCard ? (
+                          <>
+                            {recallCard.fsrs.state === 'review' ? (
+                              <Tag tone="primary">已进入复习阶段</Tag>
+                            ) : recallCard.fsrs.state === 'relearning' ? (
+                              <Tag tone="warning">重学巩固中</Tag>
+                            ) : recallCard.fsrs.state === 'learning' ? (
+                              <Tag tone="primary">学习阶段</Tag>
+                            ) : (
+                              <Tag>未学习</Tag>
+                            )}
+                            {isRecallDue && <Tag tone="warning">待复习</Tag>}
+                          </>
                         ) : (
                           <Tag>未学习</Tag>
                         )}
-                        {recallCard.fsrs.dueAt <= +now() && (
-                          <Tag tone="warning">待复习</Tag>
+                      </div>
+                    </div>
+
+                    {hasLearnedRecallCard && recallCard ? (
+                      <>
+                        {recallCard.fsrs.state === 'review' && (
+                          <p className={styles.statusHint}>
+                            该词已进入间隔复习阶段，将按记忆曲线定期安排复习，并非永久免复习。
+                          </p>
                         )}
+
+                        <div className={styles.metricsGrid}>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>下次复习</span>
+                            <span className={styles.metricVal}>
+                              {hasValidRecallDue ? formatDateTime(recallCard.fsrs.dueAt) : '—'}
+                            </span>
+                          </div>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>上次复习</span>
+                            <span className={styles.metricVal}>
+                              {isValidTimestamp(recallCard.fsrs.lastReviewAt)
+                                ? formatDateTime(recallCard.fsrs.lastReviewAt)
+                                : '—'}
+                            </span>
+                          </div>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>首次学习</span>
+                            <span className={styles.metricVal}>
+                              {isValidTimestamp(recallCard.firstLearnedAt)
+                                ? formatDateTime(recallCard.firstLearnedAt)
+                                : '—'}
+                            </span>
+                          </div>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>学习次数</span>
+                            <span className={styles.metricVal}>
+                              {formatCount(recallCard.learningCount)}
+                            </span>
+                          </div>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>复习次数</span>
+                            <span className={styles.metricVal}>
+                              {formatCount(recallCard.reviewCount)}
+                            </span>
+                          </div>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>遗忘次数</span>
+                            <span className={styles.metricVal}>
+                              {formatCount(recallCard.fsrs.lapses)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className={styles.fsrsDisclosure}>
+                          <button
+                            type="button"
+                            className={styles.fsrsToggle}
+                            aria-expanded={fsrsExpanded}
+                            onClick={() => setFsrsExpanded((prev) => !prev)}
+                          >
+                            <span>{fsrsExpanded ? '收起 FSRS 记忆参数' : '展开 FSRS 记忆参数'}</span>
+                          </button>
+
+                          {fsrsExpanded && <FsrsDetailsGrid fsrs={recallCard.fsrs} />}
+                        </div>
                       </>
                     ) : (
-                      <Tag>未学习</Tag>
+                      <p className={styles.emptyHint}>
+                        {history.recall.total > 0
+                          ? `当前背诵状态为未学习（进度曾重置），保留 ${formatCount(history.recall.total)} 条历史背诵记录。`
+                          : '该词当前尚未开始背诵学习。'}
+                      </p>
                     )}
-                  </div>
-                </div>
+                  </section>
 
-                <div className={styles.statusItem}>
-                  <span className={styles.fieldLabel}>拼写状态</span>
-                  <div className={styles.statusTags}>
-                    <Tag>{spellingStatusLabel(spellingCard?.status ?? 'unpracticed')}</Tag>
-                  </div>
-                </div>
-              </div>
-
-              {recallCard && recallCard.firstLearnedAt !== null ? (
-                <>
-                  {recallCard.fsrs.state === 'review' && (
-                    <p className={styles.statusHint}>
-                      该词已进入间隔复习阶段，将按记忆曲线定期安排复习，并非永久免复习。
-                    </p>
-                  )}
-
-                  <div className={styles.metricsGrid}>
-                    <div className={styles.metricCell}>
-                      <span className={styles.fieldLabel}>首次学习</span>
-                      <span className={styles.metricVal}>
-                        {formatDateTime(recallCard.firstLearnedAt)}
-                      </span>
-                    </div>
-                    <div className={styles.metricCell}>
-                      <span className={styles.fieldLabel}>上次复习</span>
-                      <span className={styles.metricVal}>
-                        {recallCard.fsrs.lastReviewAt !== null
-                          ? formatDateTime(recallCard.fsrs.lastReviewAt)
-                          : '—'}
-                      </span>
-                    </div>
-                    <div className={styles.metricCell}>
-                      <span className={styles.fieldLabel}>下次复习</span>
-                      <span className={styles.metricVal}>
-                        {formatDateTime(recallCard.fsrs.dueAt)}
-                      </span>
-                    </div>
-                    <div className={styles.metricCell}>
-                      <span className={styles.fieldLabel}>学习次数</span>
-                      <span className={styles.metricVal}>
-                        {formatCount(recallCard.learningCount)}
-                      </span>
-                    </div>
-                    <div className={styles.metricCell}>
-                      <span className={styles.fieldLabel}>复习次数</span>
-                      <span className={styles.metricVal}>
-                        {formatCount(recallCard.reviewCount)}
-                      </span>
-                    </div>
-                    <div className={styles.metricCell}>
-                      <span className={styles.fieldLabel}>遗忘次数</span>
-                      <span className={styles.metricVal}>
-                        {formatCount(recallCard.fsrs.lapses)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className={styles.fsrsDisclosure}>
-                    <button
-                      type="button"
-                      className={styles.fsrsToggle}
-                      aria-expanded={fsrsExpanded}
-                      onClick={() => setFsrsExpanded((prev) => !prev)}
-                    >
-                      <span>{fsrsExpanded ? '收起 FSRS 记忆参数' : '展开 FSRS 记忆参数'}</span>
-                    </button>
-
-                    {fsrsExpanded && (
-                      <div className={styles.fsrsGrid}>
-                        <div className={styles.fsrsItem}>
-                          <span className={styles.fieldLabel}>稳定性 (Stability)</span>
-                          <span className={styles.metricVal}>
-                            {recallCard.fsrs.stability.toFixed(2)} 天
-                          </span>
-                        </div>
-                        <div className={styles.fsrsItem}>
-                          <span className={styles.fieldLabel}>难度 (Difficulty)</span>
-                          <span className={styles.metricVal}>
-                            {recallCard.fsrs.difficulty.toFixed(2)}
-                          </span>
-                        </div>
-                        <div className={styles.fsrsItem}>
-                          <span className={styles.fieldLabel}>FSRS 状态</span>
-                          <span className={styles.metricVal}>
-                            {fsrsStateLabel(recallCard.fsrs.state)}
-                          </span>
-                        </div>
-                        <div className={styles.fsrsItem}>
-                          <span className={styles.fieldLabel}>累计评分次数</span>
-                          <span className={styles.metricVal}>
-                            {formatCount(recallCard.fsrs.reps)}
-                          </span>
-                        </div>
-                        <div className={styles.fsrsItem}>
-                          <span className={styles.fieldLabel}>计划间隔</span>
-                          <span className={styles.metricVal}>
-                            {formatCount(recallCard.fsrs.scheduledDays)} 天
-                          </span>
-                        </div>
-                        <div className={styles.fsrsItem}>
-                          <span className={styles.fieldLabel}>距上次间隔</span>
-                          <span className={styles.metricVal}>
-                            {formatCount(recallCard.fsrs.elapsedDays)} 天
-                          </span>
-                        </div>
+                  {/* Spelling Status Panel */}
+                  <section className={styles.statusPanel} aria-label="拼写学习状态">
+                    <div className={styles.statusPanelHead}>
+                      <h3 className={styles.statusPanelTitle}>拼写状态</h3>
+                      <div className={styles.statusTags}>
+                        <Tag tone={spellingStatusTone(spellingStatus)}>
+                          {spellingStatusLabel(spellingStatus)}
+                        </Tag>
+                        {isSpellingDue && <Tag tone="warning">已到期</Tag>}
                       </div>
+                    </div>
+
+                    {hasPracticedSpellingCard && spellingCard ? (
+                      <>
+                        <p className={styles.statusHint}>
+                          {spellingStatus === 'mastered'
+                            ? '已达成拼写熟练，仍会按独立拼写 FSRS 排程定期复习。'
+                            : spellingStatus === 'incorrect'
+                              ? `最近一次拼写错误，连续无提示次数已归零，需连续 ${spellingMasteryStreak} 次无提示拼对达成熟练。`
+                              : spellingStreak === 0
+                                ? `最近一次在提示后拼对，连续无提示次数已归零，需连续 ${spellingMasteryStreak} 次无提示拼对达成熟练。`
+                                : `再连续无提示拼对 ${formatCount(Math.max(1, spellingMasteryStreak - spellingStreak))} 次即可达成拼写熟练。`}
+                        </p>
+
+                        <div className={styles.metricsGrid}>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>下次拼写复习</span>
+                            <span className={styles.metricVal}>
+                              {hasValidSpellingDue
+                                ? formatDateTime(spellingCard.fsrs.dueAt)
+                                : '暂无有效排程'}
+                            </span>
+                          </div>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>上次拼写</span>
+                            <span className={styles.metricVal}>
+                              {isValidTimestamp(spellingCard.fsrs.lastReviewAt)
+                                ? formatDateTime(spellingCard.fsrs.lastReviewAt)
+                                : '—'}
+                            </span>
+                          </div>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>连续无提示拼对</span>
+                            <span className={styles.metricVal}>
+                              {formatCount(spellingStreak)} 次
+                            </span>
+                          </div>
+                          <div className={styles.metricCell}>
+                            <span className={styles.fieldLabel}>熟练进度</span>
+                            <span className={styles.metricVal}>
+                              {formatCount(spellingMasteryProgress)} / {spellingMasteryStreak}
+                              {spellingStatus === 'mastered' ? '（已熟练）' : ''}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className={styles.fsrsDisclosure}>
+                          <button
+                            type="button"
+                            className={styles.fsrsToggle}
+                            aria-expanded={spellingFsrsExpanded}
+                            onClick={() => setSpellingFsrsExpanded((prev) => !prev)}
+                          >
+                            <span>
+                              {spellingFsrsExpanded ? '收起拼写 FSRS 参数' : '展开拼写 FSRS 参数'}
+                            </span>
+                          </button>
+
+                          {spellingFsrsExpanded && (
+                            <FsrsDetailsGrid fsrs={spellingCard.fsrs} includeLapses />
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <p className={styles.emptyHint}>
+                        {history.spelling.total > 0
+                          ? `当前无有效拼写卡片状态（未拼写），保留 ${formatCount(history.spelling.total)} 条历史拼写记录。`
+                          : `该词尚未进行拼写练习。连续 ${spellingMasteryStreak} 次无提示一次拼对后达成拼写熟练。`}
+                      </p>
+                    )}
+                  </section>
+                </div>
+
+                {/* Layer 6: Paginated Recall & Spelling History */}
+                <div className={styles.historySection}>
+                  <div className={styles.historyHeader}>
+                    <h3 className={styles.sectionTitle}>详细学习记录</h3>
+                    {totalHistoryCount > 0 && (
+                      <SegmentedControl
+                        options={historyFilterOptions}
+                        value={historyFilter}
+                        onChange={setHistoryFilter}
+                        aria-label="筛选学习记录类型"
+                      />
                     )}
                   </div>
-                </>
-              ) : (
-                <p className={styles.emptyHint}>
-                  {history.recall.total > 0
-                    ? `当前背诵状态为未学习（进度曾重置），保留 ${formatCount(history.recall.total)} 条历史背诵记录。`
-                    : '该词当前尚未开始背诵学习。'}
-                </p>
-              )}
 
-              <HistoryList
-                title="历史背诵记录"
-                moreLabel="加载更多历史记录"
-                rows={history.recall.items.map((item) => ({
-                  ...item,
-                  label: `${recallRatingLabel(item.rating)} (${item.rating})`,
-                  task: historySourceLabel(item),
-                }))}
-                total={history.recall.total}
-                busy={historyLoadingMore.recall}
-                onLoadMore={() => void handleLoadMoreHistory('recall')}
-              />
-              <HistoryList
-                title="历史拼写记录"
-                moreLabel="加载更多拼写记录"
-                rows={history.spelling.items.map((item) => ({
-                  ...item,
-                  label: `${spellingRatingLabels[item.rating]} (${item.rating})`,
-                }))}
-                total={history.spelling.total}
-                busy={historyLoadingMore.spelling}
-                onLoadMore={() => void handleLoadMoreHistory('spelling')}
-              />
-            </>
+                  {(historyFilter === 'all' || historyFilter === 'recall') && (
+                    <HistoryList
+                      title="历史背诵记录"
+                      moreLabel="加载更多历史记录"
+                      rows={history.recall.items.map((item) => ({
+                        ...item,
+                        label: `${recallRatingLabel(item.rating)} (${item.rating})`,
+                        task: historySourceLabel(item),
+                      }))}
+                      total={history.recall.total}
+                      busy={historyLoadingMore.recall}
+                      error={historyMoreError.recall}
+                      onLoadMore={() => void handleLoadMoreHistory('recall')}
+                    />
+                  )}
+                  {(historyFilter === 'all' || historyFilter === 'spelling') && (
+                    <HistoryList
+                      title="历史拼写记录"
+                      moreLabel="加载更多拼写记录"
+                      rows={history.spelling.items.map((item) => ({
+                        ...item,
+                        label: `${spellingRatingLabels[item.rating]} (${item.rating})`,
+                        task: spellingSubmissionMeta(item),
+                      }))}
+                      total={history.spelling.total}
+                      busy={historyLoadingMore.spelling}
+                      error={historyMoreError.spelling}
+                      onLoadMore={() => void handleLoadMoreHistory('spelling')}
+                    />
+                  )}
+                </div>
+              </>
+            )
           )}
         </Card>
 
         <div className={styles.bottomActions}>
           {onClose ? (
-            <Button variant="secondary" fullWidth onClick={openDialog(() => setPickerOpen(true))}>加入其他单词本…</Button>
+            <Button variant="secondary" fullWidth onClick={openDialog(() => setPickerOpen(true))}>
+              加入其他单词本…
+            </Button>
           ) : active ? (
             <>
               <Button fullWidth busy={addingActive} onClick={() => void handleAddActive()}>
