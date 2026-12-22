@@ -528,3 +528,14 @@
   - `e2e/backup.spec.ts`：**22 通过 / 0 失败 / 12 历史归档跳过**（Chromium 11/6、WebKit 11/6）。
   - `e2e/phase5-ui.spec.ts`：**20/20 通过**（Chromium 10/10、WebKit 10/10）。
 
+### PR #24 第二轮最小定向修复（待修复基线 `a73902b9a9b598745aeb7d08f099f99b7a0a2469`）
+
+1. **NEW-P1-1（NB-1：生成结果迟于新快照复核返回）**：`WordbookExportSheet.tsx` 与 `LearningRecordsExportPanel.tsx` 维护 `latestPreviewRef`、`previewRevisionRef`、`optionsKeyRef` 与 `generatingContextRef`，新快照复核完成时同步作废被取代的在途生成（并同步加固「取消生成」、预览失败与删本路径），不依赖 `AbortController`；`handleGenerate` 成功/失败/`finally` 均按最新会话上下文与序号严格隔离，同时保留同快照复核不误伤在途生成、预览后正常更新为最新数据及同步点击 `navigator.share`。
+2. **NEW-P1-2（NB-5：部分导出授权撤销后迟到文件仍可交付）**：`WordbookExportSheet.tsx` 为每次部分导出授权分配单调 `token` 并绑定在途生成上下文，撤销授权时同步作废已生成与在途生成任务，杜绝同数量换词、A→B→A、取消重勾、关闭重开、切本或切格式后旧任务复活。
+3. **NEW-P3-1（测试并行等待竞态）**：修正 `src/pages/__tests__/independent-data-export-review-fixes.test.tsx` L234 及同类预览断言等待真实最新预览结果，并新增 NB-1a–e 与 NB-5a–e 确定性回归测试。
+
+**第二轮验证结果**：
+- **Vitest**：保留全部 484 项 + 新增 4 项（NB-1a–e / NB-5a–e），默认并行配置下**连续五次全量 `npm test` 全部通过（均 61 文件 488/488 通过）**。
+- **构建**：`npm run build`（4 套 `tsconfig` + Vite + SW precache 13 项）通过。
+- **双端生产 PWA（Chromium + WebKit 串行，合计 36 通过 / 0 失败 / 0 跳过）**：`e2e/independent-data-export.spec.ts` **10/10**、`e2e/settings-data-management-refinement.spec.ts` **10/10**、`e2e/wordbook-refinement.spec.ts` **16/16**；13 表与持久代次零写入。
+

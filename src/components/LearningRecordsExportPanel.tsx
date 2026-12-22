@@ -35,6 +35,13 @@ interface GeneratedRecordsExport {
   readonly result: LearningRecordsExportResult;
 }
 
+interface InFlightRecordsGeneration {
+  readonly seq: number;
+  readonly optionsKey: string;
+  readonly baseSnapshotSignature: string;
+  readonly basePreviewRevision: number;
+}
+
 const FORMAT_OPTIONS: ReadonlyArray<{ value: LearningRecordsExportFormat; label: string }> = [
   { value: 'csv', label: 'CSV 表格' },
   { value: 'json', label: 'JSON 结构化记录' },
@@ -87,6 +94,7 @@ export function LearningRecordsExportPanel({
   const aliveRef = useRef(true);
   const generationLockRef = useRef<GenerationLock>(null);
   const previewSeqRef = useRef(0);
+  const previewRevisionRef = useRef(0);
   const generateSeqRef = useRef(0);
   const verifySeqRef = useRef(0);
   const attemptSeqRef = useRef(0);
@@ -95,6 +103,8 @@ export function LearningRecordsExportPanel({
   const verifyFailedRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const lastKnownStudyDateRef = useRef<StudyDate | null>(null);
+  const latestPreviewRef = useRef<LearningRecordsExportPreview | null>(null);
+  const generatingContextRef = useRef<InFlightRecordsGeneration | null>(null);
   const generatedRef = useRef<GeneratedRecordsExport | null>(null);
   generatedRef.current = generated;
   const generatedSignatureRef = useRef<string | null>(null);
@@ -118,9 +128,12 @@ export function LearningRecordsExportPanel({
     generatingRef.current = false;
     verifyingRef.current = false;
     verifyFailedRef.current = false;
+    latestPreviewRef.current = null;
+    generatingContextRef.current = null;
     generatedRef.current = null;
     generatedSignatureRef.current = null;
     previewSeqRef.current += 1;
+    previewRevisionRef.current += 1;
     generateSeqRef.current += 1;
     verifySeqRef.current += 1;
     if (aliveRef.current) {
@@ -141,6 +154,7 @@ export function LearningRecordsExportPanel({
     abortControllerRef.current = null;
     generateSeqRef.current += 1;
     generatingRef.current = false;
+    generatingContextRef.current = null;
     generatedRef.current = null;
     generatedSignatureRef.current = null;
     setGenerating(false);
@@ -153,8 +167,12 @@ export function LearningRecordsExportPanel({
     return () => {
       aliveRef.current = false;
       previewSeqRef.current += 1;
+      previewRevisionRef.current += 1;
       generateSeqRef.current += 1;
       verifySeqRef.current += 1;
+      generatingRef.current = false;
+      generatingContextRef.current = null;
+      latestPreviewRef.current = null;
       verifyingRef.current = false;
       verifyFailedRef.current = false;
       abortControllerRef.current?.abort();
@@ -181,17 +199,47 @@ export function LearningRecordsExportPanel({
   }, [modules, datePreset, customFrom, customThrough]);
 
   const modulesKey = useMemo(() => modules.join(','), [modules]);
+  const optionsKey = useMemo(
+    () =>
+      JSON.stringify([
+        format,
+        modulesKey,
+        datePreset,
+        datePreset === 'custom' ? customFrom : '',
+        datePreset === 'custom' ? customThrough : '',
+        format === 'csv' ? includeWordId : false,
+      ]),
+    [format, modulesKey, datePreset, customFrom, customThrough, includeWordId],
+  );
+  const optionsKeyRef = useRef(optionsKey);
+  optionsKeyRef.current = optionsKey;
 
   const applyResolvedPreview = useCallback(
     (nextPreview: LearningRecordsExportPreview) => {
+      const prevPreviewSignature = latestPreviewRef.current?.snapshotSignature ?? null;
+      latestPreviewRef.current = nextPreview;
+      if (prevPreviewSignature !== null && prevPreviewSignature !== nextPreview.snapshotSignature) {
+        previewRevisionRef.current += 1;
+      }
+
       lastKnownStudyDateRef.current = nextPreview.currentStudyDate;
       setPreview(nextPreview);
       setPreviewError(null);
-      if (
+
+      const generatedChanged =
         generatedSignatureRef.current !== null &&
-        generatedSignatureRef.current !== nextPreview.snapshotSignature
-      ) {
-        invalidateGenerated('本地学习记录已更新，旧导出文件已失效，请重新生成最新文件。');
+        generatedSignatureRef.current !== nextPreview.snapshotSignature;
+      const inFlight = generatingContextRef.current;
+      const wasGenerating = generatingRef.current && inFlight !== null;
+      const inFlightChanged =
+        wasGenerating && inFlight.baseSnapshotSignature !== nextPreview.snapshotSignature;
+
+      if (generatedChanged || inFlightChanged) {
+        invalidateGenerated(
+          wasGenerating
+            ? '本地学习记录已更新，正在进行的导出已失效，请按最新预览重新生成最新文件。'
+            : '本地学习记录已更新，旧导出文件已失效，请重新生成最新文件。',
+        );
       }
     },
     [invalidateGenerated],
@@ -202,6 +250,8 @@ export function LearningRecordsExportPanel({
       if (generationLockRef.current !== null || validationError !== null) {
         if (validationError !== null) {
           previewSeqRef.current += 1;
+          previewRevisionRef.current += 1;
+          latestPreviewRef.current = null;
           setPreviewLoading(false);
           setPreview(null);
           setPreviewError(null);
@@ -241,10 +291,10 @@ export function LearningRecordsExportPanel({
           lockGeneration(error.code);
           return;
         }
+        latestPreviewRef.current = null;
+        previewRevisionRef.current += 1;
         setPreview(null);
-        generatedRef.current = null;
-        generatedSignatureRef.current = null;
-        setGenerated(null);
+        invalidateGenerated();
         setPreviewError(describeError(error));
       } finally {
         if (aliveRef.current && seq === previewSeqRef.current) {
@@ -270,6 +320,8 @@ export function LearningRecordsExportPanel({
   // Invalidate generated file and reload preview whenever any export option changes.
   useEffect(() => {
     if (generationLockRef.current !== null) return;
+    latestPreviewRef.current = null;
+    previewRevisionRef.current += 1;
     clearVerificationState();
     invalidateGenerated();
     void loadPreview(false);
@@ -430,10 +482,18 @@ export function LearningRecordsExportPanel({
     }
 
     const previewSnapshotSignature = preview.snapshotSignature;
+    const basePreviewRevision = previewRevisionRef.current;
+    const targetOptionsKey = optionsKeyRef.current;
     const seq = ++generateSeqRef.current;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     generatingRef.current = true;
+    generatingContextRef.current = {
+      seq,
+      optionsKey: targetOptionsKey,
+      baseSnapshotSignature: previewSnapshotSignature,
+      basePreviewRevision,
+    };
     generatedRef.current = null;
     generatedSignatureRef.current = null;
     setGenerating(true);
@@ -456,7 +516,9 @@ export function LearningRecordsExportPanel({
       if (
         !aliveRef.current ||
         seq !== generateSeqRef.current ||
-        generationLockRef.current !== null
+        optionsKeyRef.current !== targetOptionsKey ||
+        generationLockRef.current !== null ||
+        previewRevisionRef.current !== basePreviewRevision
       ) {
         return;
       }
@@ -482,10 +544,19 @@ export function LearningRecordsExportPanel({
           tone: 'info',
           text: '学习记录在预览后已更新，已按最新数据生成导出文件，并已同步刷新预览。',
         });
-        void loadPreview(true);
+        if (!verifyingRef.current) {
+          void loadPreview(true);
+        }
       }
     } catch (error: unknown) {
-      if (!aliveRef.current || seq !== generateSeqRef.current) return;
+      if (
+        !aliveRef.current ||
+        seq !== generateSeqRef.current ||
+        optionsKeyRef.current !== targetOptionsKey ||
+        generationLockRef.current !== null
+      ) {
+        return;
+      }
       if (error instanceof DataGenerationError) {
         lockGeneration(error.code);
         return;
@@ -501,6 +572,7 @@ export function LearningRecordsExportPanel({
     } finally {
       if (seq === generateSeqRef.current) {
         generatingRef.current = false;
+        generatingContextRef.current = null;
         abortControllerRef.current = null;
         if (aliveRef.current) {
           setGenerating(false);
@@ -836,6 +908,12 @@ export function LearningRecordsExportPanel({
                 variant="plain"
                 onClick={() => {
                   abortControllerRef.current?.abort();
+                  abortControllerRef.current = null;
+                  generateSeqRef.current += 1;
+                  generatingRef.current = false;
+                  generatingContextRef.current = null;
+                  setGenerating(false);
+                  setGenerateMessage({ tone: 'info', text: '已取消本次文件生成。' });
                 }}
               >
                 取消生成

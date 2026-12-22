@@ -36,8 +36,19 @@ interface GeneratedWordbookExport {
 }
 
 interface PartialExportAuthorization {
+  readonly token: number;
   readonly wordbookId: WordbookId;
   readonly signature: string;
+}
+
+interface InFlightWordbookGeneration {
+  readonly seq: number;
+  readonly wordbookId: WordbookId;
+  readonly optionsKey: string;
+  readonly baseSnapshotSignature: string;
+  readonly basePreviewRevision: number;
+  readonly partialAuthToken: number | null;
+  readonly expectedUnresolvedSignature: string | undefined;
 }
 
 const FORMAT_OPTIONS: ReadonlyArray<{ value: WordbookExportFormat; label: string }> = [
@@ -96,13 +107,17 @@ export function WordbookExportSheet({
   const prevWordbookIdRef = useRef(wordbookId);
   const generationLockRef = useRef<GenerationLock>(null);
   const previewSeqRef = useRef(0);
+  const previewRevisionRef = useRef(0);
   const generateSeqRef = useRef(0);
   const verifySeqRef = useRef(0);
   const attemptSeqRef = useRef(0);
+  const authTokenSeqRef = useRef(0);
   const generatingRef = useRef(false);
   const verifyingRef = useRef(false);
   const verifyFailedRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const latestPreviewRef = useRef<WordbookExportPreview | null>(null);
+  const generatingContextRef = useRef<InFlightWordbookGeneration | null>(null);
   const generatedRef = useRef<GeneratedWordbookExport | null>(null);
   generatedRef.current = generated;
   const generatedSignatureRef = useRef<string | null>(null);
@@ -133,10 +148,13 @@ export function WordbookExportSheet({
     generatingRef.current = false;
     verifyingRef.current = false;
     verifyFailedRef.current = false;
+    latestPreviewRef.current = null;
+    generatingContextRef.current = null;
     generatedRef.current = null;
     generatedSignatureRef.current = null;
     authorizedUnresolvedRef.current = null;
     previewSeqRef.current += 1;
+    previewRevisionRef.current += 1;
     generateSeqRef.current += 1;
     verifySeqRef.current += 1;
     if (aliveRef.current) {
@@ -158,6 +176,7 @@ export function WordbookExportSheet({
     abortControllerRef.current = null;
     generateSeqRef.current += 1;
     generatingRef.current = false;
+    generatingContextRef.current = null;
     generatedRef.current = null;
     generatedSignatureRef.current = null;
     setGenerating(false);
@@ -170,8 +189,12 @@ export function WordbookExportSheet({
     return () => {
       aliveRef.current = false;
       previewSeqRef.current += 1;
+      previewRevisionRef.current += 1;
       generateSeqRef.current += 1;
       verifySeqRef.current += 1;
+      generatingRef.current = false;
+      generatingContextRef.current = null;
+      latestPreviewRef.current = null;
       verifyingRef.current = false;
       verifyFailedRef.current = false;
       abortControllerRef.current?.abort();
@@ -184,11 +207,14 @@ export function WordbookExportSheet({
   useEffect(() => {
     if (!open) {
       previewSeqRef.current += 1;
+      previewRevisionRef.current += 1;
       generateSeqRef.current += 1;
       verifySeqRef.current += 1;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
       generatingRef.current = false;
+      generatingContextRef.current = null;
+      latestPreviewRef.current = null;
       verifyingRef.current = false;
       verifyFailedRef.current = false;
       generatedRef.current = null;
@@ -210,6 +236,12 @@ export function WordbookExportSheet({
   }, [open, wordbookId]);
 
   const fieldsKey = useMemo(() => selectedFields.join(','), [selectedFields]);
+  const optionsKey = useMemo(
+    () => `${wordbookId}|${format}|${format === 'csv' ? fieldsKey : ''}`,
+    [wordbookId, format, fieldsKey],
+  );
+  const optionsKeyRef = useRef(optionsKey);
+  optionsKeyRef.current = optionsKey;
   const hasPrivateFields = useMemo(
     () =>
       format === 'csv' &&
@@ -219,15 +251,23 @@ export function WordbookExportSheet({
 
   const applyResolvedPreview = useCallback(
     (targetBookId: WordbookId, nextPreview: WordbookExportPreview) => {
+      const prevPreviewSignature = latestPreviewRef.current?.snapshotSignature ?? null;
+      latestPreviewRef.current = nextPreview;
+      if (prevPreviewSignature !== null && prevPreviewSignature !== nextPreview.snapshotSignature) {
+        previewRevisionRef.current += 1;
+      }
+
       setPreview(nextPreview);
       setPreviewError(null);
 
-      // P2-2: Check whether existing partial export authorization still matches the exact unresolved set.
+      // P2-2 / NEW-P1-2: Check whether existing partial export authorization still matches the exact unresolved set.
       const prevAuth = authorizedUnresolvedRef.current;
       let partialAuthInvalidated = false;
+      let partialAuthClearedAllResolved = false;
       if (prevAuth !== null) {
         if (nextPreview.unresolvedSignature === null) {
           clearAuthorizedUnresolved();
+          partialAuthClearedAllResolved = true;
         } else if (
           prevAuth.wordbookId !== targetBookId ||
           prevAuth.signature !== nextPreview.unresolvedSignature
@@ -238,21 +278,44 @@ export function WordbookExportSheet({
       }
 
       const hadGenerated = generatedSignatureRef.current !== null;
-      const snapshotChanged =
+      const generatedChanged =
         hadGenerated && generatedSignatureRef.current !== nextPreview.snapshotSignature;
 
-      if (snapshotChanged || (hadGenerated && partialAuthInvalidated)) {
-        invalidateGenerated(
-          partialAuthInvalidated
-            ? '无法解析的词条范围已发生变化，原有的部分导出授权与旧文件已失效，请重新核对并确认后再生成。'
-            : '本地数据已更新，旧导出文件已失效，请重新生成最新文件。',
-        );
+      // NEW-P1-1 / NEW-P1-2: Also invalidate any in-flight generation whose snapshot or partial authorization was superseded.
+      const inFlight = generatingContextRef.current;
+      const wasGenerating = generatingRef.current && inFlight !== null;
+      const inFlightSnapshotChanged =
+        wasGenerating && inFlight.baseSnapshotSignature !== nextPreview.snapshotSignature;
+      const inFlightAuthInvalidated =
+        wasGenerating &&
+        inFlight.partialAuthToken !== null &&
+        (partialAuthInvalidated ||
+          partialAuthClearedAllResolved ||
+          authorizedUnresolvedRef.current?.token !== inFlight.partialAuthToken ||
+          authorizedUnresolvedRef.current.wordbookId !== targetBookId ||
+          authorizedUnresolvedRef.current.signature !== nextPreview.unresolvedSignature);
+
+      const mustInvalidateGenerated =
+        generatedChanged || (hadGenerated && (partialAuthInvalidated || partialAuthClearedAllResolved));
+      const mustInvalidateInFlight = inFlightSnapshotChanged || inFlightAuthInvalidated;
+
+      if (mustInvalidateGenerated || mustInvalidateInFlight) {
+        const notice = partialAuthInvalidated
+          ? wasGenerating
+            ? '无法解析的词条范围已发生变化，原有的部分导出授权与正在进行的导出已失效，请重新核对并确认后再生成。'
+            : '无法解析的词条范围已发生变化，原有的部分导出授权与旧文件已失效，请重新核对并确认后再生成。'
+          : partialAuthClearedAllResolved && wasGenerating
+            ? '原本无法解析的词条已恢复可解析，正在进行的部分导出已取消，请按最新预览重新生成完整文件。'
+            : wasGenerating
+              ? '本地数据已更新，正在进行的导出已失效，请按最新预览重新生成最新文件。'
+              : '本地数据已更新，旧导出文件已失效，请重新生成最新文件。';
+        invalidateGenerated(notice);
       } else if (partialAuthInvalidated) {
         setGenerateMessage({
           tone: 'warning',
           text: '无法解析的词条范围已发生变化，原有的部分导出授权已失效，请重新确认后再生成。',
         });
-      } else if (nextPreview.unresolvedCount === 0 && !hadGenerated) {
+      } else if (nextPreview.unresolvedCount === 0 && !hadGenerated && !wasGenerating) {
         setGenerateMessage((prev) => (prev?.tone === 'warning' ? null : prev));
       }
     },
@@ -302,10 +365,10 @@ export function WordbookExportSheet({
           return;
         }
         const missingBook = error instanceof ExportError && error.code === 'wordbook-not-found';
+        latestPreviewRef.current = null;
+        previewRevisionRef.current += 1;
         setPreview(null);
-        generatedRef.current = null;
-        generatedSignatureRef.current = null;
-        setGenerated(null);
+        invalidateGenerated();
         clearAuthorizedUnresolved();
         setPreviewError({
           text: describeError(error),
@@ -336,6 +399,8 @@ export function WordbookExportSheet({
     const bookChanged = prevWordbookIdRef.current !== wordbookId;
     if (bookChanged) {
       prevWordbookIdRef.current = wordbookId;
+      latestPreviewRef.current = null;
+      previewRevisionRef.current += 1;
       clearVerificationState();
       clearAuthorizedUnresolved();
       invalidateGenerated();
@@ -350,6 +415,8 @@ export function WordbookExportSheet({
       return;
     }
 
+    latestPreviewRef.current = null;
+    previewRevisionRef.current += 1;
     clearVerificationState();
     clearAuthorizedUnresolved();
     invalidateGenerated();
@@ -424,10 +491,10 @@ export function WordbookExportSheet({
         verifyFailedRef.current = false;
         setVerifying(false);
         setVerifyFailed(null);
+        latestPreviewRef.current = null;
+        previewRevisionRef.current += 1;
         setPreview(null);
-        generatedRef.current = null;
-        generatedSignatureRef.current = null;
-        setGenerated(null);
+        invalidateGenerated();
         clearAuthorizedUnresolved();
         setPreviewError({ text: error.message, missingBook: true });
         return;
@@ -510,14 +577,30 @@ export function WordbookExportSheet({
     }
 
     const targetBookId = wordbookIdRef.current;
-    const expectedUnresolvedSignature = isPartialAuthorized
-      ? (preview.unresolvedSignature ?? undefined)
-      : undefined;
+    const targetOptionsKey = optionsKeyRef.current;
+    const activeAuth = isPartialAuthorized ? authorizedUnresolvedRef.current : null;
+    const partialAuthToken =
+      activeAuth && activeAuth.wordbookId === targetBookId ? activeAuth.token : null;
+    const expectedUnresolvedSignature =
+      partialAuthToken !== null ? (preview.unresolvedSignature ?? undefined) : undefined;
+    if (preview.unresolvedCount > 0 && (partialAuthToken === null || !expectedUnresolvedSignature)) {
+      return;
+    }
     const previewSnapshotSignature = preview.snapshotSignature;
+    const basePreviewRevision = previewRevisionRef.current;
     const seq = ++generateSeqRef.current;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     generatingRef.current = true;
+    generatingContextRef.current = {
+      seq,
+      wordbookId: targetBookId,
+      optionsKey: targetOptionsKey,
+      baseSnapshotSignature: previewSnapshotSignature,
+      basePreviewRevision,
+      partialAuthToken,
+      expectedUnresolvedSignature,
+    };
     generatedRef.current = null;
     generatedSignatureRef.current = null;
     setGenerating(true);
@@ -530,7 +613,7 @@ export function WordbookExportSheet({
           wordbookId: targetBookId,
           format,
           fields: format === 'csv' ? selectedFields : undefined,
-          includeResolvableOnly: isPartialAuthorized,
+          includeResolvableOnly: partialAuthToken !== null,
           expectedUnresolvedSignature,
           expectedGeneration: generation,
         },
@@ -541,9 +624,25 @@ export function WordbookExportSheet({
         !openRef.current ||
         seq !== generateSeqRef.current ||
         wordbookIdRef.current !== targetBookId ||
-        generationLockRef.current !== null
+        optionsKeyRef.current !== targetOptionsKey ||
+        generationLockRef.current !== null ||
+        previewRevisionRef.current !== basePreviewRevision
       ) {
         return;
+      }
+      // NEW-P1-2: Synchronously verify partial export authorization is still active and matches the generated result.
+      if (partialAuthToken !== null || result.partial || result.skippedUnresolvedCount > 0) {
+        const currentAuth = authorizedUnresolvedRef.current;
+        if (
+          partialAuthToken === null ||
+          currentAuth === null ||
+          currentAuth.token !== partialAuthToken ||
+          currentAuth.wordbookId !== targetBookId ||
+          currentAuth.signature !== expectedUnresolvedSignature ||
+          result.unresolvedSignature !== expectedUnresolvedSignature
+        ) {
+          return;
+        }
       }
 
       const attemptId = ++attemptSeqRef.current;
@@ -568,14 +667,19 @@ export function WordbookExportSheet({
           tone: 'info',
           text: '词本数据在预览后已更新，已按最新数据生成导出文件，并已同步刷新预览。',
         });
-        void loadPreview(true);
+        // Avoid colliding with an already in-flight foreground verification which will refresh preview itself.
+        if (!verifyingRef.current) {
+          void loadPreview(true);
+        }
       }
     } catch (error: unknown) {
       if (
         !aliveRef.current ||
         !openRef.current ||
         seq !== generateSeqRef.current ||
-        wordbookIdRef.current !== targetBookId
+        wordbookIdRef.current !== targetBookId ||
+        optionsKeyRef.current !== targetOptionsKey ||
+        generationLockRef.current !== null
       ) {
         return;
       }
@@ -588,6 +692,8 @@ export function WordbookExportSheet({
         return;
       }
       if (error instanceof ExportError && error.code === 'wordbook-not-found') {
+        latestPreviewRef.current = null;
+        previewRevisionRef.current += 1;
         setPreview(null);
         clearAuthorizedUnresolved();
         setPreviewError({ text: error.message, missingBook: true });
@@ -605,7 +711,9 @@ export function WordbookExportSheet({
               ? '无法解析的词条范围在生成前已发生变化，已停止生成并刷新预览，请重新确认后再导出。'
               : '词本中出现无法解析的词条，已停止生成并刷新预览，请先确认处理方式。',
         });
-        void loadPreview(false);
+        if (!verifyingRef.current) {
+          void loadPreview(false);
+        }
         return;
       }
       setGenerateMessage({
@@ -615,6 +723,7 @@ export function WordbookExportSheet({
     } finally {
       if (seq === generateSeqRef.current) {
         generatingRef.current = false;
+        generatingContextRef.current = null;
         abortControllerRef.current = null;
         if (aliveRef.current) {
           setGenerating(false);
@@ -893,6 +1002,7 @@ export function WordbookExportSheet({
                               onChange={(event) => {
                                 if (event.target.checked && preview.unresolvedSignature) {
                                   const nextAuth: PartialExportAuthorization = {
+                                    token: ++authTokenSeqRef.current,
                                     wordbookId,
                                     signature: preview.unresolvedSignature,
                                   };
@@ -981,6 +1091,12 @@ export function WordbookExportSheet({
                   variant="plain"
                   onClick={() => {
                     abortControllerRef.current?.abort();
+                    abortControllerRef.current = null;
+                    generateSeqRef.current += 1;
+                    generatingRef.current = false;
+                    generatingContextRef.current = null;
+                    setGenerating(false);
+                    setGenerateMessage({ tone: 'info', text: '已取消本次文件生成。' });
                   }}
                 >
                   取消生成
