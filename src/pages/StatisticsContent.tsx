@@ -45,6 +45,7 @@ export interface StatisticsContentProps {
   onOpenView?: (view: StatisticsView, options?: { tab?: RecordsTab; date?: StudyDate }) => void;
   onTabChange?: (tab: RecordsTab) => void;
   onBackToOverview?: () => void;
+  onExportRecords?: () => void;
 }
 
 export function StatisticsContent({
@@ -67,6 +68,7 @@ export function StatisticsContent({
   onOpenView,
   onTabChange,
   onBackToOverview,
+  onExportRecords,
 }: StatisticsContentProps) {
   const [localView, setLocalView] = useState<StatisticsView | null>(null);
   const [localTab, setLocalTab] = useState<RecordsTab>('recall');
@@ -154,6 +156,7 @@ export function StatisticsContent({
           activeView={isWide ? effectiveView : view}
           isWide={isWide}
           onOpenView={handleOpenView}
+          onExportRecords={onExportRecords}
         />
       )}
 

@@ -27,6 +27,7 @@ import { Spinner } from '../components/Spinner';
 import { Tag } from '../components/Tag';
 import { TextField } from '../components/TextField';
 import { useToast } from '../components/Toast';
+import { WordbookExportSheet } from '../components/WordbookExportSheet';
 import { WordbookPicker } from '../components/WordbookPicker';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
@@ -462,6 +463,7 @@ export function WordbookDetail({
   const selectedIds = activeSelection?.ids ?? NO_SELECTION;
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [settingActive, setSettingActive] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState('');
@@ -2043,6 +2045,15 @@ export function WordbookDetail({
             }}
           />
           <ListRow
+            title="导出单词本"
+            subtitle="导出为 TXT 纯词表或 CSV 表格（仅供查看或归档）"
+            leading={<Icon name="download" size={18} />}
+            onClick={() => {
+              setMenuOpen(false);
+              setExportOpen(true);
+            }}
+          />
+          <ListRow
             title="新建自定义词条"
             subtitle="词典未收录的单词可自行编写释义"
             leading={<Icon name="plus" size={18} />}
@@ -2078,6 +2089,14 @@ export function WordbookDetail({
           />
         </div>
       </Sheet>
+
+      <WordbookExportSheet
+        open={exportOpen}
+        wordbookId={book.id}
+        wordbookName={book.name}
+        isActiveWordbook={isCurrentActive}
+        onClose={() => setExportOpen(false)}
+      />
 
       <Sheet
         open={renameOpen}

@@ -11,6 +11,7 @@ import { ConsolidationPage } from './pages/ConsolidationPage';
 import { ConsolidationRoundPage } from './pages/ConsolidationRoundPage';
 import { HomePage } from './pages/HomePage';
 import { ImportPage } from './pages/ImportPage';
+import { LearningRecordsExportPage } from './pages/LearningRecordsExportPage';
 import { RecallStudyPage } from './pages/RecallStudyPage';
 import { RecallSummaryPage } from './pages/RecallSummaryPage';
 import { SearchPage } from './pages/SearchPage';
@@ -75,6 +76,7 @@ function UserDataRoutes() {
               <Route path="spelling" element={<SpellingPage />} />
               <Route path="spelling/:sessionId" element={<SpellingRoundPage />} />
               <Route path="statistics" element={<StatisticsPage />} />
+              <Route path="export/records" element={<LearningRecordsExportPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
           </Routes>

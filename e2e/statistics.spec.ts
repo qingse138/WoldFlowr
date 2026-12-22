@@ -13,6 +13,26 @@ const rangeOptionLabels = { '7d': '7天', '30d': '30天', '90d': '90天', all: '
 type RangeKey = keyof typeof rangeOptionLabels;
 
 const nav = (page: Page) => page.getByRole('navigation', { name: '主导航' });
+
+async function leaveSettingsIfNavHidden(page: Page) {
+  if (await nav(page).isVisible()) return;
+  if (page.url().includes('panel=')) {
+    await page.getByRole('button', { name: '返回' }).click();
+    await expect(page).not.toHaveURL(/panel=/);
+  }
+  if (!(await nav(page).isVisible())) {
+    await page.getByRole('button', { name: '返回' }).click();
+  }
+  await expect(nav(page)).toBeVisible();
+}
+
+async function openTabFromSettings(page: Page, tab: '学习' | '统计') {
+  await leaveSettingsIfNavHidden(page);
+  const link = nav(page).getByRole('link', { name: tab });
+  if ((await link.getAttribute('aria-current')) !== 'page') {
+    await link.click();
+  }
+}
 const dataPanel = (page: Page) => page.getByRole('region', { name: '数据备份与恢复' });
 const overview = (page: Page) => page.getByRole('region', { name: '区间摘要' });
 const trend = (page: Page) => page.getByRole('region', { name: '学习趋势' });
@@ -103,7 +123,7 @@ test('统计入口、空数据、范围切换、深色显示与读取失败重�
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
-  await nav(page).getByRole('link', { name: '学习' }).click();
+  await openTabFromSettings(page, '学习');
   const baseline = await readLearningData(page);
   await nav(page).getByRole('link', { name: '统计' }).click();
   await expect(page.getByRole('heading', { name: '学习统计' })).toBeVisible();
@@ -149,7 +169,7 @@ test('跨页评分、全量恢复、离线重开均刷新对应快照并保留�
   await page.clock.setFixedTime(fixedTime);
   await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
-  await nav(page).getByRole('link', { name: '学习' }).click();
+  await openTabFromSettings(page, '学习');
   await createBook(page);
 
   await page.goto(pages.url + '#/settings?panel=all');
@@ -241,6 +261,7 @@ for (const fault of ['abort', 'unknown'] as const) {
     await page.goto(pages.url + '#/settings?panel=all');
     await expect(software(page).getByText('可完整离线使用')).toBeVisible();
     await seedOrClearRecall(page, true);
+    await leaveSettingsIfNavHidden(page);
     const baseline = await readLearningData(page);
     expect(baseline).toMatchObject({ version: 30, generation: 0 });
     expect(Object.keys(baseline.stores)).toHaveLength(13);
@@ -267,6 +288,7 @@ test('P2-1 已有统计后中止、故障期间离页、迟到错误及重新进
   await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
   await seedOrClearRecall(page, true);
+  await leaveSettingsIfNavHidden(page);
   const baseline = await readLearningData(page);
   await nav(page).getByRole('link', { name: '统计' }).click();
   await expectCounts(page, 1, 0, 0);
@@ -291,7 +313,7 @@ test('P2-1 已有统计后中止、故障期间离页、迟到错误及重新进
   await releaseStatisticsRead(page, held.id);
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(await readLearningData(page)).toEqual(baseline);
-  await nav(page).getByRole('link', { name: '统计' }).click();
+  await openTabFromSettings(page, '统计');
   await expectCounts(page, 1, 0, 0);
   await expect(refresh(page)).toBeEnabled();
   expect(await readLearningData(page)).toEqual(baseline);
@@ -303,7 +325,7 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
   await page.clock.setFixedTime(fixedTime);
   await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
-  await nav(page).getByRole('link', { name: '统计' }).click();
+  await openTabFromSettings(page, '统计');
   await expectCounts(page, 0, 0, 0);
   const baseline = await readLearningData(page);
   const first = (await readStatisticsTrace(page)).at(-1)!;
@@ -354,7 +376,7 @@ test('P2-2 快速范围往返、刷新重叠和浏览器后退前进保持读取
     const count = (await readStatisticsTrace(page)).length;
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     expect((await readStatisticsTrace(page)).length).toBe(count);
-    await nav(page).getByRole('link', { name: '统计' }).click();
+    await openTabFromSettings(page, '统计');
     await expectCounts(page, 1, 0, 0);
     expect((await readStatisticsTrace(page)).length).toBe(count + 1);
     expect(await readLearningData(page)).toEqual(scored);
@@ -453,6 +475,7 @@ test('大词本和大量历史仍可读取，查询前后 13 张用户表与代�
     }
   }, memberCount);
 
+  await leaveSettingsIfNavHidden(page);
   const baseline = await readLearningData(page);
   const started = performance.now();
   await nav(page).getByRole('link', { name: '统计' }).click();
@@ -547,7 +570,7 @@ test('统计子视图深链接、浏览器往返、各词本不切换当前本�
   await page.clock.setFixedTime(fixedTime);
   await page.goto(pages.url + '#/settings?panel=all');
   await expect(software(page).getByText('可完整离线使用')).toBeVisible();
-  await nav(page).getByRole('link', { name: '学习' }).click();
+  await openTabFromSettings(page, '学习');
   await createBook(page);
 
   // Seed a second wordbook so we can verify browsing it from Statistics does not alter activeWordbookId.
