@@ -1,31 +1,58 @@
-import { DictionaryStatusCard } from '../components/DictionaryStatusCard';
-import { useRef, useState, useCallback } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { AppUpdateCard } from '../components/AppUpdateCard';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
+import { DailyPlanEditor } from '../components/DailyPlanEditor';
+import { DictionaryStatusCard } from '../components/DictionaryStatusCard';
+import { buildDiagnosticsText, readSafeEnvironmentInfo } from '../components/diagnostics';
 import {
   describeError,
   describeImportError,
   formatCount,
+  formatShortDate,
 } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
-import { useSearchParams, useLocation, useNavigate } from 'react-router';
 import { NavBar } from '../components/NavBar';
-import { DailyPlanEditor } from '../components/DailyPlanEditor';
-import { useStudyRefresh } from '../hooks/useStudyRefresh';
-import { useAppUpdates } from '../hooks/useAppUpdates';
-import { appRelease } from '../pwa/release';
-import { getDailyRecallPlan } from '../services/daily-recall-plan';
-import { getDailySpellingPlan } from '../services/spelling-sessions';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { useToast } from '../components/Toast';
 import { useSpeech, type Accent } from '../hooks/speech';
+import { useAppUpdates } from '../hooks/useAppUpdates';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useSettings } from '../hooks/useSettings';
+import { useStoragePersistence } from '../hooks/useStoragePersistence';
+import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { appRelease } from '../pwa/release';
+import { isBackupReminderDue } from '../services/backup';
+import { getDailyRecallPlan } from '../services/daily-recall-plan';
+import { getDailySpellingPlan } from '../services/spelling-sessions';
 import type { AppSettings } from '../types';
 import { DataBackupSettings } from './DataBackupSettings';
 import styles from './SettingsPage.module.css';
+
+const WIDE_QUERY = '(min-width: 960px)';
+const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
+const DEFAULT_WIDE_PANEL = 'rules' as const;
+
+type PanelId = 'rules' | 'sound' | 'appearance' | 'backup' | 'dictionary' | 'about' | 'all';
+
+const VALID_PANELS = new Set<PanelId>([
+  'rules',
+  'sound',
+  'appearance',
+  'backup',
+  'dictionary',
+  'about',
+  'all',
+]);
+
+interface SettingsNavState {
+  fromSettingsIndex?: boolean;
+  fromAppBeforeSettings?: boolean;
+  directDeepLink?: boolean;
+  fallbackToHome?: boolean;
+}
 
 const THEME_OPTIONS: ReadonlyArray<{ value: AppSettings['theme']; label: string }> = [
   { value: 'system', label: '跟随系统' },
@@ -48,10 +75,117 @@ function formatBoundaryTime(minutes: number): string {
   return `${h}:${m}`;
 }
 
+function useMediaMatches(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(query).matches
+      : false,
+  );
+
+  useLayoutEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia(query);
+    setMatches(media.matches);
+    const onChange = (event: MediaQueryListEvent) => setMatches(event.matches);
+    if (typeof media.addEventListener === 'function') {
+      media.addEventListener('change', onChange);
+      return () => media.removeEventListener('change', onChange);
+    }
+    if (typeof media.addListener === 'function') {
+      media.addListener(onChange);
+      return () => media.removeListener(onChange);
+    }
+    return undefined;
+  }, [query]);
+
+  return matches;
+}
+
+function SoundSettingsPanel({
+  settings,
+  settingsError,
+  saving,
+  onAccentChange,
+}: {
+  settings: AppSettings | null;
+  settingsError: unknown;
+  saving: boolean;
+  onAccentChange: (accent: Accent) => Promise<void>;
+}) {
+  const speech = useSpeech(15_000);
+  const speakingRef = useRef(false);
+  speakingRef.current = speech.speakingAccent !== null;
+
+  useEffect(() => {
+    return () => {
+      if (speakingRef.current && typeof window !== 'undefined' && window.speechSynthesis) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore browser speech cancellation failures on unmount.
+        }
+      }
+    };
+  }, []);
+
+  const currentAccent: Accent = settings?.pronunciation ?? 'en-GB';
+  const localVoices = speech.getLocalVoices(currentAccent);
+  const accentLabel = currentAccent === 'en-GB' ? '英音' : '美音';
+
+  return (
+    <section className={styles.section} aria-label="发音设置">
+      <h2 className={styles.sectionTitle}>发音</h2>
+      <Card className={styles.cardBody}>
+        {settingsError ? (
+          <InlineMessage tone="error">无法读取发音设置，请稍后重试或重新打开页面。</InlineMessage>
+        ) : !settings ? (
+          <p className={styles.subtext}>正在读取发音设置…</p>
+        ) : (
+          <>
+            <SegmentedControl
+              aria-label="发音口音偏好"
+              options={ACCENT_OPTIONS}
+              value={currentAccent}
+              disabled={saving}
+              onChange={(value) => {
+                speech.clearError();
+                void onAccentChange(value);
+              }}
+            />
+
+            <div className={styles.rowBetween}>
+              <span className={styles.subtext}>
+                {!speech.supported
+                  ? '当前浏览器不支持语音朗读'
+                  : localVoices.length > 0
+                    ? `本机可用的本地${accentLabel}语音：${localVoices.length} 个`
+                    : `未找到本地${accentLabel}语音，可在系统语音设置中安装后重试`}
+              </span>
+              <Button
+                variant="secondary"
+                compact
+                disabled={!speech.supported}
+                onClick={() => {
+                  speech.speak('Hello, WordFlow', currentAccent);
+                }}
+              >
+                {speech.speakingAccent ? '试听中…' : '试听'}
+              </Button>
+            </div>
+
+            {speech.error && <InlineMessage tone="warning">{speech.error}</InlineMessage>}
+          </>
+        )}
+      </Card>
+    </section>
+  );
+}
+
 export function SettingsPage() {
   const { settings, error: settingsError, update } = useSettings();
   const { progress, view, retry } = useDictionaryStatus();
   const speech = useSpeech();
+  const storagePersistence = useStoragePersistence();
   const { showToast } = useToast();
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -60,26 +194,52 @@ export function SettingsPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
+  const isWide = useMediaMatches(WIDE_QUERY);
+  const systemDark = useMediaMatches(DARK_SCHEME_QUERY);
+
   const [editing, setEditing] = useState(false);
-  const [summary, setSummary] = useState('读取中…');
+  const [planSummary, setPlanSummary] = useState('读取中…');
+  const [planFailed, setPlanFailed] = useState(false);
   const revision = useRef(0);
+
+  const [diagnosticsPreviewOpen, setDiagnosticsPreviewOpen] = useState(false);
+  const [diagnosticsFallbackOpen, setDiagnosticsFallbackOpen] = useState(false);
+  const diagnosticsTextRef = useRef<HTMLTextAreaElement>(null);
+  const showDiagnosticsText = diagnosticsPreviewOpen || diagnosticsFallbackOpen;
+
   const refreshPlan = useCallback(() => {
     const id = ++revision.current;
-    void Promise.all([getDailyRecallPlan(), getDailySpellingPlan()]).then(([recall, spell]) => {
-      if (id !== revision.current) return;
-      setSummary(recall.studyDate === spell.studyDate
-        ? `新词 ${recall.targets.newWordTarget} · 复习上限 ${recall.targets.reviewTarget} · 拼写 ${spell.spellingTarget}`
-        : '重新查看今日计划');
-    }, () => { if (id === revision.current) setSummary('读取失败，点击重试'); });
+    setPlanFailed(false);
+    void Promise.all([getDailyRecallPlan(), getDailySpellingPlan()]).then(
+      ([recall, spell]) => {
+        if (id !== revision.current) return;
+        if (recall.studyDate !== spell.studyDate) {
+          setPlanSummary('学习日已切换，点击查看');
+          return;
+        }
+        const spellText = spell.spellingTarget > 0 ? String(spell.spellingTarget) : '未设';
+        setPlanSummary(
+          `新词 ${recall.targets.newWordTarget} · 复习上限 ${recall.targets.reviewTarget} · 拼写 ${spellText}`,
+        );
+      },
+      () => {
+        if (id !== revision.current) return;
+        setPlanFailed(true);
+        setPlanSummary('读取失败，点击重试');
+      },
+    );
   }, []);
+
   useStudyRefresh(refreshPlan);
+
   const currentTheme = settings?.theme ?? 'system';
   const currentAccent: Accent = settings?.pronunciation ?? 'en-GB';
   const currentRetention = settings?.desiredRetention ?? 0.9;
   const currentBoundaryMinutes = settings?.dayBoundaryMinutes ?? 240;
   const currentReviewAcross = settings?.reviewAcrossWordbooks ?? false;
-  const localVoices = speech.getLocalVoices(currentAccent);
+
   const accentLabel = currentAccent === 'en-GB' ? '英音' : '美音';
+  const localVoices = speech.getLocalVoices(currentAccent);
 
   const retentionValue = Number(currentRetention.toFixed(4));
   const retentionOptions = RETENTION_PERCENTS.map((pct) => {
@@ -109,14 +269,11 @@ export function SettingsPage() {
       : [...DAY_BOUNDARY_SLOTS, currentBoundaryMinutes].sort((a, b) => a - b)
   ).map((mins) => ({
     value: mins,
-    label:
-      mins === 240
-        ? '04:00（默认 · 凌晨 4 点）'
-        : formatBoundaryTime(mins),
+    label: mins === 240 ? '04:00（默认 · 凌晨 4 点）' : formatBoundaryTime(mins),
   }));
 
   const handleThemeChange = async (theme: AppSettings['theme']) => {
-    if (saving || savingRef.current || theme === settings?.theme) return;
+    if (!settings || saving || savingRef.current || theme === settings.theme) return;
     savingRef.current = true;
     setSaving(true);
     try {
@@ -130,10 +287,9 @@ export function SettingsPage() {
   };
 
   const handleAccentChange = async (pronunciation: Accent) => {
-    if (saving || savingRef.current || pronunciation === settings?.pronunciation) return;
+    if (!settings || saving || savingRef.current || pronunciation === settings.pronunciation) return;
     savingRef.current = true;
     setSaving(true);
-    speech.clearError();
     try {
       await update({ pronunciation });
     } catch (err: unknown) {
@@ -145,7 +301,12 @@ export function SettingsPage() {
   };
 
   const handleRetentionChange = async (desiredRetention: number) => {
-    if (saving || savingRef.current || desiredRetention === settings?.desiredRetention) return;
+    if (!settings || saving || savingRef.current) return;
+    if (!Number.isFinite(desiredRetention) || desiredRetention < 0.8 || desiredRetention > 0.95) {
+      showToast('期望记忆保持率须在 80% 至 95% 之间');
+      return;
+    }
+    if (Math.abs(desiredRetention - settings.desiredRetention) < 1e-9) return;
     savingRef.current = true;
     setSaving(true);
     try {
@@ -160,7 +321,12 @@ export function SettingsPage() {
   };
 
   const handleBoundaryChange = async (dayBoundaryMinutes: number) => {
-    if (saving || savingRef.current || dayBoundaryMinutes === settings?.dayBoundaryMinutes) return;
+    if (!settings || saving || savingRef.current) return;
+    if (!Number.isSafeInteger(dayBoundaryMinutes) || dayBoundaryMinutes < 0 || dayBoundaryMinutes > 1439) {
+      showToast('学习日切换时间须在 00:00 至 23:59 之间');
+      return;
+    }
+    if (dayBoundaryMinutes === settings.dayBoundaryMinutes) return;
     savingRef.current = true;
     setSaving(true);
     try {
@@ -192,10 +358,10 @@ export function SettingsPage() {
 
   const dictBaseUrl = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/dict/`;
 
-  let localStatusText = '未就绪';
+  let localStatusText = '本地不可用';
   if (view.checking) localStatusText = '正在检查…';
-  else if (view.localReady) localStatusText = '可用';
-  else if (view.storageUnknown) localStatusText = '读取失败';
+  else if (view.localReady) localStatusText = '本地可用';
+  else if (view.storageUnknown) localStatusText = '暂时无法确认';
 
   let updateStatusText = '尚未检查更新';
   if (view.firstImport) {
@@ -211,326 +377,657 @@ export function SettingsPage() {
   } else if (view.updating) {
     updateStatusText = '正在检查更新…';
   } else if (view.upToDate) {
-    updateStatusText = '已是最新';
+    updateStatusText = '已是最新（当前版本已激活）';
   } else if (view.updateFailed) {
     updateStatusText = '更新检查失败（本地词典仍可正常使用）';
   } else if (view.firstImportFailed) {
-    updateStatusText = '首次导入失败';
+    updateStatusText = '首次初始化失败';
   } else if (view.superseded) {
-    updateStatusText = '另一标签页已更新词典';
+    updateStatusText = '其他页面已完成更新';
   }
 
-  const groups = [
-    { name: '学习', items: [
-      ['plan', '每日计划', summary],
-      ['rules', '学习规则', `保持率 ${Math.round(currentRetention * 100)}% · ${formatBoundaryTime(currentBoundaryMinutes)}`],
-      ['sound', '发音', accentLabel],
-      ['appearance', '外观', THEME_OPTIONS.find(item => item.value === currentTheme)?.label],
-    ] },
-    { name: '数据', items: [
-      ['backup', '备份与恢复', settingsError ? '读取失败' : !settings ? '读取中…' : settings.lastBackupAt ? '已确认备份' : '尚未确认备份'],
-      ['dictionary', '离线词典', localStatusText],
-    ] },
-    { name: '软件', items: [['about', '关于 WordFlow', updates.pending ? '有新版本' : appRelease.version]] },
-  ] as const;
+  let dictSummaryText = '本地不可用';
+  let dictSummaryTone: 'normal' | 'warning' | 'danger' = 'normal';
+  if (view.checking) {
+    dictSummaryText = '正在检查…';
+  } else if (view.storageUnknown) {
+    dictSummaryText = '暂时无法确认';
+    dictSummaryTone = 'danger';
+  } else if (view.firstImport) {
+    dictSummaryText =
+      progress.totalEntries > 0
+        ? `导入中 ${Math.round((progress.completedEntries / progress.totalEntries) * 100)}%`
+        : '正在导入…';
+  } else if (view.firstImportFailed) {
+    dictSummaryText = '首次初始化失败';
+    dictSummaryTone = 'danger';
+  } else if (view.localReady) {
+    if (view.updatingNewVersion) {
+      dictSummaryText = '本地可用 · 更新中';
+    } else if (view.updateFailed) {
+      dictSummaryText = '本地可用 · 更新检查失败';
+      dictSummaryTone = 'warning';
+    } else if (view.superseded) {
+      dictSummaryText = '本地可用 · 他页已更新';
+    } else if (view.knownTotalEntries !== null) {
+      dictSummaryText = `本地可用 · ${formatCount(view.knownTotalEntries)} 词条`;
+    } else {
+      dictSummaryText = '本地可用';
+    }
+  } else {
+    dictSummaryTone = 'warning';
+  }
+
+  let backupSummaryText = '读取中…';
+  let backupSummaryTone: 'normal' | 'warning' | 'danger' = 'normal';
+  if (settingsError) {
+    backupSummaryText = '读取失败';
+    backupSummaryTone = 'danger';
+  } else if (settings) {
+    if (settings.lastBackupAt === null) {
+      backupSummaryText = '尚未确认备份';
+      backupSummaryTone = 'warning';
+    } else if (isBackupReminderDue(settings)) {
+      backupSummaryText = `需备份 · 上次 ${formatShortDate(settings.lastBackupAt)}`;
+      backupSummaryTone = 'warning';
+    } else {
+      backupSummaryText = `已确认 · ${formatShortDate(settings.lastBackupAt)}`;
+    }
+  }
+
+  const rulesSummaryText = settingsError
+    ? '读取失败'
+    : !settings
+      ? '读取中…'
+      : `保持率 ${Math.round(settings.desiredRetention * 100)}% · ${formatBoundaryTime(settings.dayBoundaryMinutes)}${settings.reviewAcrossWordbooks ? ' · 跨词本' : ''}`;
+
+  const soundSummaryText = settingsError
+    ? '读取失败'
+    : !settings
+      ? '读取中…'
+      : !speech.supported
+        ? `${accentLabel} · 不可用`
+        : localVoices.length === 0
+          ? `${accentLabel} · 无本地语音`
+          : accentLabel;
+
+  const appearanceSummaryText = settingsError
+    ? '读取失败'
+    : !settings
+      ? '读取中…'
+      : THEME_OPTIONS.find((item) => item.value === settings.theme)?.label ?? '跟随系统';
+
+  const aboutSummaryText = updates.pending
+    ? '有新版本'
+    : updates.checking === 'failed'
+      ? `${appRelease.version} · 检查失败`
+      : appRelease.version;
+  const aboutSummaryTone: 'normal' | 'warning' | 'danger' = updates.pending
+    ? 'warning'
+    : updates.checking === 'failed'
+      ? 'warning'
+      : 'normal';
+
+  type GroupItem = {
+    id: 'plan' | Exclude<PanelId, 'all'>;
+    label: string;
+    value: string;
+    tone?: 'normal' | 'warning' | 'danger';
+  };
+
+  const groups: ReadonlyArray<{ name: string; items: readonly GroupItem[] }> = [
+    {
+      name: '学习',
+      items: [
+        { id: 'plan', label: '每日计划', value: planSummary, tone: planFailed ? 'danger' : 'normal' },
+        { id: 'rules', label: '学习规则', value: rulesSummaryText, tone: settingsError ? 'danger' : 'normal' },
+        { id: 'sound', label: '发音', value: soundSummaryText, tone: settingsError ? 'danger' : 'normal' },
+        { id: 'appearance', label: '外观', value: appearanceSummaryText, tone: settingsError ? 'danger' : 'normal' },
+      ],
+    },
+    {
+      name: '数据',
+      items: [
+        { id: 'backup', label: '备份与恢复', value: backupSummaryText, tone: backupSummaryTone },
+        { id: 'dictionary', label: '离线词典', value: dictSummaryText, tone: dictSummaryTone },
+      ],
+    },
+    {
+      name: '软件',
+      items: [{ id: 'about', label: '关于 WordFlow', value: aboutSummaryText, tone: aboutSummaryTone }],
+    },
+  ];
+
   const requested = params.get('panel');
-  const panel = requested === 'all' || groups.some(group => group.items.some(([id]) => id !== 'plan' && id === requested))
-    ? requested : null;
-  const show = (id: string) => panel === id || panel === 'all';
-  const select = (id: string) => {
-    if (id === 'plan') { setEditing(true); return; }
-    setParams({ panel: id }, {
-      replace: !!panel,
-      state: { fromSettingsIndex: !panel || location.state?.fromSettingsIndex === true },
-    });
+  const panel: PanelId | null =
+    requested && VALID_PANELS.has(requested as PanelId) ? (requested as PanelId) : null;
+  const effectivePanel: PanelId | null = panel ?? (isWide ? DEFAULT_WIDE_PANEL : null);
+  const show = (id: Exclude<PanelId, 'all'>) => effectivePanel === id || effectivePanel === 'all';
+  const navState = (location.state as SettingsNavState | null) ?? null;
+
+  const select = (id: 'plan' | PanelId) => {
+    if (id === 'plan') {
+      setEditing(true);
+      if (planFailed) refreshPlan();
+      return;
+    }
+    if (isWide && panel === null && id === DEFAULT_WIDE_PANEL) {
+      window.scrollTo(0, 0);
+      return;
+    }
+    if (panel === id) {
+      window.scrollTo(0, 0);
+      return;
+    }
+    const isDirectDeepLink =
+      navState?.directDeepLink === true || (Boolean(panel) && location.key === 'default');
+    const nextState: SettingsNavState = {
+      fromSettingsIndex: navState?.fromSettingsIndex === true || (!isWide && !panel),
+      fromAppBeforeSettings:
+        navState?.fromAppBeforeSettings === true ||
+        (isWide && !panel && location.key !== 'default' && navState?.fallbackToHome !== true),
+      directDeepLink: isDirectDeepLink,
+      fallbackToHome: navState?.fallbackToHome === true && !panel ? true : undefined,
+    };
+    setParams(
+      { panel: id },
+      {
+        replace: isWide || Boolean(panel),
+        state: nextState,
+      },
+    );
     window.scrollTo(0, 0);
   };
-  const diagnostics = useRef<HTMLDivElement>(null);
-  async function copyInfo() {
+
+  const handleBack = panel
+    ? () => {
+        const shouldFallbackHome =
+          navState?.directDeepLink === true ||
+          navState?.fallbackToHome === true ||
+          location.key === 'default';
+        if (!isWide) {
+          if (navState?.fromSettingsIndex === true) {
+            void navigate(-1);
+          } else {
+            setParams(
+              {},
+              {
+                replace: true,
+                state: shouldFallbackHome ? { fallbackToHome: true } : undefined,
+              },
+            );
+          }
+          return;
+        }
+        if (navState?.fromAppBeforeSettings === true || navState?.fromSettingsIndex === true) {
+          void navigate(-1);
+        } else {
+          setParams(
+            {},
+            {
+              replace: true,
+              state: shouldFallbackHome ? { fallbackToHome: true } : undefined,
+            },
+          );
+        }
+      }
+    : navState?.fallbackToHome === true
+      ? () => {
+          void navigate('/', { replace: true });
+        }
+      : undefined;
+
+  const diagnosticsText = useMemo(
+    () =>
+      buildDiagnosticsText({
+        appVersion: appRelease.version,
+        buildSha: appRelease.build,
+        updates,
+        dictionary: { view, progress },
+        storagePersistence: storagePersistence.status,
+        environment: readSafeEnvironmentInfo(),
+      }),
+    [updates, view, progress, storagePersistence.status],
+  );
+
+  async function copyDiagnostics() {
+    setDiagnosticsFallbackOpen(false);
     try {
-      await navigator.clipboard.writeText(diagnostics.current?.innerText ?? '');
-      showToast('已复制页面信息');
-    } catch { showToast('无法自动复制，请长按文字手动复制。'); }
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('clipboard-unavailable');
+      }
+      await navigator.clipboard.writeText(diagnosticsText);
+      showToast('已复制结构化诊断信息');
+    } catch {
+      setDiagnosticsFallbackOpen(true);
+      showToast('无法自动复制，请手动选择下方诊断文本复制。');
+    }
   }
-  return <>
-    <NavBar title="设置" onBack={panel ? () => {
-      if (location.state?.fromSettingsIndex === true) void navigate(-1);
-      else setParams({}, { replace: true });
-    } : undefined} />
-    <div className={styles.page}>
-      <div className={panel ? styles.categories : styles.index}>
-        {groups.map(group => <section key={group.name} className={styles.group}>
-          <h2>{group.name}</h2>
-          {group.items.map(([id, label, value]) => <button key={id} onClick={() => select(id)}
-            aria-current={panel === id ? 'page' : undefined}>
-            <strong>{label}</strong><span>{value}</span> 〉
-          </button>)}
-        </section>)}
-        <Button variant="plain" onClick={() => select('all')}>展开全部设置</Button>
-      </div>
-      {editing && <DailyPlanEditor initial="newWordTarget" onClose={() => setEditing(false)}
-        onPartialSaved={() => { refreshPlan(); }}
-        onSaved={() => { setEditing(false); refreshPlan(); }} />}
-      <div className={styles.details} ref={diagnostics}>
-      {show('about') && <AppUpdateCard />}
-      {show('backup') && <DataBackupSettings />}
 
-      {Boolean(settingsError) && (
-        <InlineMessage tone="error">{describeError(settingsError)}</InlineMessage>
-      )}
+  const resolvedThemeLabel =
+    currentTheme === 'system'
+      ? `跟随系统（当前生效：${systemDark ? '深色' : '浅色'}）`
+      : currentTheme === 'dark'
+        ? '深色（不随系统切换）'
+        : '浅色（不随系统切换）';
 
-      {show('appearance') && <section className={styles.section} aria-label="外观设置">
-        <h2 className={styles.sectionTitle}>外观</h2>
-        <Card className={styles.cardBody}>
-          <SegmentedControl
-            aria-label="主题模式"
-            options={THEME_OPTIONS}
-            value={currentTheme}
-            disabled={!settings || saving}
-            onChange={(value) => void handleThemeChange(value)}
-          />
-        </Card>
-      </section>}
-
-      {show('sound') && <section className={styles.section} aria-label="发音设置">
-        <h2 className={styles.sectionTitle}>发音</h2>
-        <Card className={styles.cardBody}>
-          <SegmentedControl
-            aria-label="发音口音偏好"
-            options={ACCENT_OPTIONS}
-            value={currentAccent}
-            disabled={!settings || saving}
-            onChange={(value) => void handleAccentChange(value)}
-          />
-
-          <div className={styles.rowBetween}>
-            <span className={styles.subtext}>
-              {!speech.supported
-                ? '当前浏览器不支持语音朗读'
-                : localVoices.length > 0
-                  ? `本机可用的本地${accentLabel}语音：${localVoices.length} 个`
-                  : `未找到本地${accentLabel}语音`}
-            </span>
+  return (
+    <>
+      <NavBar title="设置" onBack={handleBack} />
+      <div className={styles.page}>
+        <nav
+          aria-label="设置分类"
+          className={[styles.categories, panel && !isWide ? styles.categoriesHiddenMobile : '']
+            .filter(Boolean)
+            .join(' ')}
+        >
+          {groups.map((group) => (
+            <section key={group.name} className={styles.group}>
+              <h2>{group.name}</h2>
+              {group.items.map((item) => {
+                const isActive = item.id !== 'plan' && effectivePanel === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={[styles.categoryRow, isActive ? styles.categoryRowActive : '']
+                      .filter(Boolean)
+                      .join(' ')}
+                    onClick={() => select(item.id)}
+                    aria-current={isActive ? 'page' : undefined}
+                  >
+                    <strong>{item.label}</strong>
+                    <span
+                      className={[
+                        styles.rowValue,
+                        item.tone === 'warning'
+                          ? styles.valueWarning
+                          : item.tone === 'danger'
+                            ? styles.valueDanger
+                            : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
+                    >
+                      {item.value}
+                    </span>
+                    <span className={styles.chevron} aria-hidden="true">
+                      〉
+                    </span>
+                  </button>
+                );
+              })}
+            </section>
+          ))}
+          <div className={styles.expandAllRow}>
             <Button
-              variant="secondary"
-              compact
-              disabled={!speech.supported}
-              onClick={() => {
-                speech.speak('Hello, WordFlow', currentAccent);
-              }}
+              variant="plain"
+              aria-current={effectivePanel === 'all' ? 'page' : undefined}
+              onClick={() => select('all')}
             >
-              试听
+              展开全部设置
             </Button>
           </div>
+        </nav>
 
-          {speech.error && <InlineMessage tone="warning">{speech.error}</InlineMessage>}
-        </Card>
-      </section>}
+        {editing && (
+          <DailyPlanEditor
+            initial="newWordTarget"
+            onClose={() => setEditing(false)}
+            onPartialSaved={() => {
+              refreshPlan();
+            }}
+            onSaved={() => {
+              setEditing(false);
+              refreshPlan();
+            }}
+          />
+        )}
 
-      {show('rules') && <section className={styles.section} aria-label="学习设置">
-        <h2 className={styles.sectionTitle}>学习</h2>
-        <Card className={styles.cardBody}>
-          <div className={styles.settingBlock}>
-            <div className={styles.settingRow}>
-              <label htmlFor="settings-retention" className={styles.settingLabel}>
-                FSRS 期望记忆保持率
-              </label>
-              <select
-                id="settings-retention"
-                aria-label="FSRS 期望记忆保持率"
-                className={styles.settingSelect}
-                value={String(retentionValue)}
-                disabled={!settings || saving}
-                onChange={(event) => void handleRetentionChange(Number(event.target.value))}
-              >
-                {effectiveRetentionOptions.map((opt) => (
-                  <option key={opt.value} value={String(opt.value)}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <p className={styles.subtext}>
-              可选 80% 至 95%（默认 90%）。保持率越高，复习间隔越短。调整后对后续评分生效，不会立即重排已有卡片的到期时间。
-            </p>
-          </div>
-
-          <div className={styles.divider} />
-
-          <div className={styles.settingBlock}>
-            <div className={styles.settingRow}>
-              <label htmlFor="settings-day-boundary" className={styles.settingLabel}>
-                学习日切换时间
-              </label>
-              <select
-                id="settings-day-boundary"
-                aria-label="学习日切换时间"
-                className={styles.settingSelect}
-                value={String(currentBoundaryMinutes)}
-                disabled={!settings || saving}
-                onChange={(event) => void handleBoundaryChange(Number(event.target.value))}
-              >
-                {boundaryOptions.map((opt) => (
-                  <option key={opt.value} value={String(opt.value)}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <p className={styles.subtext}>
-              默认凌晨 04:00。「今天」、到期判断与每日计划均按此设备本地时间切换；已保存的历史记录保留原学习日。
-            </p>
-          </div>
-
-          <div className={styles.divider} />
-
-          <div className={styles.settingBlock}>
-            <div className={styles.settingRow}>
-              <span className={styles.settingLabel}>复习所有单词本的到期单词</span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={currentReviewAcross}
-                aria-label="复习所有单词本的到期单词"
-                disabled={!settings || saving}
-                className={[
-                  styles.switchTrack,
-                  currentReviewAcross ? styles.switchTrackOn : '',
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-                onClick={() => void handleReviewAcrossToggle()}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-            <p className={styles.subtext}>
-              开启后，日常背诵会纳入所有现存单词本中已到期的复习词（新词仍仅从当前单词本选取）。切换范围会保留原范围未完成会话的断点。
-            </p>
-          </div>
-        </Card>
-      </section>}
-
-      {show('dictionary') && <section className={styles.section} aria-label="离线词典">
-        <h2 className={styles.sectionTitle}>离线词典</h2>
-        {view.localReady && <DictionaryStatusCard />}
-        <Card className={styles.cardBody}>
-          <div className={styles.infoList}>
-            <div className={styles.infoItem}>
-              <span className={styles.infoLabel}>本地状态</span>
-              <span className={styles.infoValue}>{localStatusText}</span>
-            </div>
-
-            {view.activeVersion && (
-              <div className={styles.infoItem}>
-                <span className={styles.infoLabel}>当前版本</span>
-                <span className={styles.infoValue}>{view.activeVersion}</span>
-              </div>
+        {effectivePanel && (
+          <div className={styles.details}>
+            {Boolean(settingsError) && effectivePanel === 'all' && (
+              <InlineMessage tone="error">{describeError(settingsError)}</InlineMessage>
             )}
 
-            {view.knownTotalEntries !== null && (
-              <div className={styles.infoItem}>
-                <span className={styles.infoLabel}>词条数量</span>
-                <span className={styles.infoValue}>
-                  {formatCount(view.knownTotalEntries)} 条
-                </span>
-              </div>
+            {show('rules') && (
+              <section className={styles.section} aria-label="学习规则">
+                <h2 className={styles.sectionTitle}>学习规则</h2>
+                <Card className={styles.cardBody}>
+                  {settingsError ? (
+                    <InlineMessage tone="error">无法读取学习规则，请稍后重试或重新打开页面。</InlineMessage>
+                  ) : !settings ? (
+                    <p className={styles.subtext}>正在读取学习规则…</p>
+                  ) : (
+                    <>
+                      <div className={styles.settingBlock}>
+                        <div className={styles.settingRow}>
+                          <label htmlFor="settings-retention" className={styles.settingLabel}>
+                            FSRS 期望记忆保持率
+                          </label>
+                          <select
+                            id="settings-retention"
+                            aria-label="FSRS 期望记忆保持率"
+                            className={styles.settingSelect}
+                            value={String(retentionValue)}
+                            disabled={saving}
+                            onChange={(event) => void handleRetentionChange(Number(event.target.value))}
+                          >
+                            {effectiveRetentionOptions.map((opt) => (
+                              <option key={opt.value} value={String(opt.value)}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <p className={styles.subtext}>
+                          可选 80% 至 95%（默认 90%）。保持率越高，复习间隔越短。调整后对后续评分生效，不会立即重排已有卡片的到期时间。
+                        </p>
+                      </div>
+
+                      <div className={styles.divider} />
+
+                      <div className={styles.settingBlock}>
+                        <div className={styles.settingRow}>
+                          <label htmlFor="settings-day-boundary" className={styles.settingLabel}>
+                            学习日切换时间
+                          </label>
+                          <select
+                            id="settings-day-boundary"
+                            aria-label="学习日切换时间"
+                            className={styles.settingSelect}
+                            value={String(currentBoundaryMinutes)}
+                            disabled={saving}
+                            onChange={(event) => void handleBoundaryChange(Number(event.target.value))}
+                          >
+                            {boundaryOptions.map((opt) => (
+                              <option key={opt.value} value={String(opt.value)}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <p className={styles.subtext}>
+                          默认凌晨 04:00。「今天」、到期判断与每日计划均按此设备本地时间切换；已保存的历史记录保留原学习日。
+                        </p>
+                      </div>
+
+                      <div className={styles.divider} />
+
+                      <div className={styles.settingBlock}>
+                        <div className={styles.settingRow}>
+                          <span className={styles.settingLabel}>复习所有单词本的到期单词</span>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={currentReviewAcross}
+                            aria-label="复习所有单词本的到期单词"
+                            disabled={saving}
+                            className={[
+                              styles.switchTrack,
+                              currentReviewAcross ? styles.switchTrackOn : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                            onClick={() => void handleReviewAcrossToggle()}
+                          >
+                            <span className={styles.switchThumb} aria-hidden="true" />
+                          </button>
+                        </div>
+                        <p className={styles.subtext}>
+                          开启后，日常背诵会纳入所有现存单词本中已到期的复习词（新词仍仅从当前单词本选取）。切换范围会保留原范围未完成会话的断点。
+                        </p>
+                      </div>
+                    </>
+                  )}
+                </Card>
+              </section>
             )}
 
-            <div className={styles.infoItem}>
-              <span className={styles.infoLabel}>更新状态</span>
-              <span className={styles.infoValue}>{updateStatusText}</span>
-            </div>
+            {show('sound') && (
+              <SoundSettingsPanel
+                settings={settings}
+                settingsError={settingsError}
+                saving={saving}
+                onAccentChange={handleAccentChange}
+              />
+            )}
+
+            {show('appearance') && (
+              <section className={styles.section} aria-label="外观设置">
+                <h2 className={styles.sectionTitle}>外观</h2>
+                <Card className={styles.cardBody}>
+                  {settingsError ? (
+                    <InlineMessage tone="error">无法读取外观设置，请稍后重试或重新打开页面。</InlineMessage>
+                  ) : !settings ? (
+                    <p className={styles.subtext}>正在读取外观设置…</p>
+                  ) : (
+                    <>
+                      <SegmentedControl
+                        aria-label="主题模式"
+                        options={THEME_OPTIONS}
+                        value={currentTheme}
+                        disabled={saving}
+                        onChange={(value) => void handleThemeChange(value)}
+                      />
+                      <p className={styles.subtext}>当前设置：{resolvedThemeLabel}</p>
+                    </>
+                  )}
+                </Card>
+              </section>
+            )}
+
+            {show('backup') && <DataBackupSettings />}
+
+            {show('dictionary') && (
+              <section className={styles.section} aria-label="离线词典">
+                <h2 className={styles.sectionTitle}>离线词典</h2>
+                {view.localReady && <DictionaryStatusCard />}
+                <Card className={styles.cardBody}>
+                  <div className={styles.infoList}>
+                    <div className={styles.infoItem}>
+                      <span className={styles.infoLabel}>本地状态</span>
+                      <span className={styles.infoValue}>{localStatusText}</span>
+                    </div>
+
+                    {view.activeVersion && (
+                      <div className={styles.infoItem}>
+                        <span className={styles.infoLabel}>当前版本</span>
+                        <span className={styles.infoValue}>{view.activeVersion}</span>
+                      </div>
+                    )}
+
+                    {view.knownTotalEntries !== null && (
+                      <div className={styles.infoItem}>
+                        <span className={styles.infoLabel}>词条数量</span>
+                        <span className={styles.infoValue}>
+                          {formatCount(view.knownTotalEntries)} 条
+                        </span>
+                      </div>
+                    )}
+
+                    <div className={styles.infoItem}>
+                      <span className={styles.infoLabel}>更新状态</span>
+                      <span className={styles.infoValue}>{updateStatusText}</span>
+                    </div>
+                  </div>
+
+                  {(view.firstImport || view.updatingNewVersion) && (
+                    <ProgressBar
+                      value={progress.completedEntries}
+                      max={progress.totalEntries}
+                      label="词典导入进度"
+                    />
+                  )}
+
+                  {view.updateFailed && view.updateError && (
+                    <InlineMessage tone="warning">
+                      <span>{describeImportError(view.updateError.code)}（本地词典仍可正常使用）</span>
+                      <span className={styles.rawDetail}>{view.updateError.message}</span>
+                    </InlineMessage>
+                  )}
+
+                  {view.firstImportFailed && view.firstImportError && (
+                    <InlineMessage tone="error">
+                      <span>{describeImportError(view.firstImportError.code)}</span>
+                      <span className={styles.rawDetail}>{view.firstImportError.message}</span>
+                    </InlineMessage>
+                  )}
+
+                  {view.storageUnknown && view.storageError && (
+                    <InlineMessage tone="error">
+                      <span>{describeImportError(view.storageError.code)}</span>
+                      <span className={styles.rawDetail}>{view.storageError.message}</span>
+                    </InlineMessage>
+                  )}
+
+                  {view.cleanupError && (
+                    <InlineMessage tone="info">
+                      旧版词典清理未完成，不影响正常查词，下次更新时会自动重试。
+                    </InlineMessage>
+                  )}
+
+                  <div>
+                    <Button
+                      variant="secondary"
+                      busy={view.running}
+                      onClick={() => void retry()}
+                    >
+                      {view.localReady ? '检查更新' : '重试导入'}
+                    </Button>
+                  </div>
+                </Card>
+              </section>
+            )}
+
+            {show('dictionary') && (
+              <section className={styles.section} aria-label="关于词典">
+                <h2 className={styles.sectionTitle}>词典来源与许可</h2>
+                <Card className={styles.cardBody}>
+                  <p className={styles.subtext}>
+                    词典数据来自 ECDICT（skywind3000/ECDICT）基础版，修订 bc015ed，采用 MIT 许可证，
+                    Copyright (c) 2025 Linwei。
+                  </p>
+                  <p className={styles.subtext}>
+                    ECDICT 只有一个音标字段，界面不区分英美音标；不提供例句和短语，可在「我的笔记」中自行添加。
+                  </p>
+                  <div className={styles.linkList}>
+                    <a
+                      href={`${dictBaseUrl}SOURCE.md`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={styles.docLink}
+                    >
+                      来源说明
+                    </a>
+                    <a
+                      href={`${dictBaseUrl}ECDICT-LICENSE.txt`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={styles.docLink}
+                    >
+                      MIT 许可证
+                    </a>
+                    <a
+                      href={`${dictBaseUrl}processing-report.json`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={styles.docLink}
+                    >
+                      处理报告
+                    </a>
+                  </div>
+                </Card>
+              </section>
+            )}
+
+            {show('about') && (
+              <section className={styles.section} aria-label="关于 WordFlow">
+                <h2 className={styles.sectionTitle}>关于 WordFlow</h2>
+                <AppUpdateCard />
+
+                <Card className={styles.cardBody}>
+                  <div className={styles.infoList}>
+                    <div className={styles.infoItem}>
+                      <span className={styles.infoLabel}>应用名称</span>
+                      <span className={styles.infoValue}>WordFlow</span>
+                    </div>
+                    <div className={styles.infoItem}>
+                      <span className={styles.infoLabel}>应用版本</span>
+                      <span className={styles.infoValue}>{appRelease.version}</span>
+                    </div>
+                    <div className={styles.infoItem}>
+                      <span className={styles.infoLabel}>WordFlow 应用许可证</span>
+                      <span className={styles.infoValue}>MIT 许可证 · Copyright (c) 2026 qingse138</span>
+                    </div>
+                    <div className={styles.infoItem}>
+                      <span className={styles.infoLabel}>内置词典数据许可证</span>
+                      <span className={styles.infoValue}>
+                        ECDICT 基础版（修订 bc015ed）· MIT 许可证 · Copyright (c) 2025 Linwei
+                      </span>
+                    </div>
+                  </div>
+                  <p className={styles.subtext}>
+                    学习数据（词本、背诵、拼写、巩固、笔记与设置）仅保存在当前设备的本地浏览器（IndexedDB）中，不包含云端同步或账号体系。更换设备前请先在「备份与恢复」中保存完整备份。
+                  </p>
+                </Card>
+
+                <Card className={styles.cardBody}>
+                  <div className={styles.settingBlock}>
+                    <span className={styles.settingLabel}>结构化诊断信息</span>
+                    <p className={styles.subtext}>
+                      仅包含版本、构建标识、离线资源、词典版本与存储状态等运行信息，不包含个人笔记、词本、学习记录或备份内容，不会自动上传。
+                    </p>
+                  </div>
+                  <div className={styles.linkList}>
+                    <Button variant="secondary" compact onClick={() => void copyDiagnostics()}>
+                      复制诊断信息
+                    </Button>
+                    <Button
+                      variant="plain"
+                      compact
+                      aria-expanded={showDiagnosticsText}
+                      onClick={() => {
+                        setDiagnosticsPreviewOpen((open) => !open);
+                        if (showDiagnosticsText) setDiagnosticsFallbackOpen(false);
+                      }}
+                    >
+                      {showDiagnosticsText ? '收起诊断内容' : '查看纯文本诊断内容'}
+                    </Button>
+                    {showDiagnosticsText && (
+                      <Button
+                        variant="plain"
+                        compact
+                        onClick={() => {
+                          diagnosticsTextRef.current?.focus();
+                          diagnosticsTextRef.current?.select();
+                        }}
+                      >
+                        全选诊断文本
+                      </Button>
+                    )}
+                  </div>
+                  {diagnosticsFallbackOpen && (
+                    <InlineMessage tone="warning">
+                      无法自动写入剪贴板，请手动选择下方纯文本并复制。
+                    </InlineMessage>
+                  )}
+                  {showDiagnosticsText && (
+                    <textarea
+                      ref={diagnosticsTextRef}
+                      readOnly
+                      aria-label="结构化纯文本诊断信息"
+                      className={styles.diagnosticsTextarea}
+                      value={diagnosticsText}
+                      rows={12}
+                    />
+                  )}
+                </Card>
+              </section>
+            )}
           </div>
-
-          {(view.firstImport || view.updatingNewVersion) && (
-            <ProgressBar
-              value={progress.completedEntries}
-              max={progress.totalEntries}
-              label="词典导入进度"
-            />
-          )}
-
-          {view.updateFailed && view.updateError && (
-            <InlineMessage tone="warning">
-              <span>{describeImportError(view.updateError.code)}（本地词典仍可正常使用）</span>
-              <span className={styles.rawDetail}>{view.updateError.message}</span>
-            </InlineMessage>
-          )}
-
-          {view.firstImportFailed && view.firstImportError && (
-            <InlineMessage tone="error">
-              <span>{describeImportError(view.firstImportError.code)}</span>
-              <span className={styles.rawDetail}>{view.firstImportError.message}</span>
-            </InlineMessage>
-          )}
-
-          {view.storageUnknown && view.storageError && (
-            <InlineMessage tone="error">
-              <span>{describeImportError(view.storageError.code)}</span>
-              <span className={styles.rawDetail}>{view.storageError.message}</span>
-            </InlineMessage>
-          )}
-
-          {view.cleanupError && (
-            <InlineMessage tone="info">
-              旧版词典清理未完成，不影响正常查词，下次更新时会自动重试。
-            </InlineMessage>
-          )}
-
-          <div>
-            <Button
-              variant="secondary"
-              busy={view.running}
-              onClick={() => void retry()}
-            >
-              {view.localReady ? '检查更新' : '重试导入'}
-            </Button>
-          </div>
-        </Card>
-      </section>}
-
-      {show('dictionary') && <section className={styles.section} aria-label="关于词典">
-        <h2 className={styles.sectionTitle}>关于词典</h2>
-        <Card className={styles.cardBody}>
-          <p className={styles.subtext}>
-            词典数据来自 ECDICT（skywind3000/ECDICT）基础版，修订 bc015ed，采用 MIT 许可证，
-            Copyright (c) 2025 Linwei。
-          </p>
-          <p className={styles.subtext}>
-            ECDICT 只有一个音标字段，界面不区分英美音标；不提供例句和短语，可在「我的笔记」中自行添加。
-          </p>
-          <div className={styles.linkList}>
-            <a
-              href={`${dictBaseUrl}SOURCE.md`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={styles.docLink}
-            >
-              来源说明
-            </a>
-            <a
-              href={`${dictBaseUrl}ECDICT-LICENSE.txt`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={styles.docLink}
-            >
-              MIT 许可证
-            </a>
-            <a
-              href={`${dictBaseUrl}processing-report.json`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={styles.docLink}
-            >
-              处理报告
-            </a>
-          </div>
-        </Card>
-      </section>}
-      {(panel === 'about' || panel === 'dictionary' || panel === 'backup') &&
-        <Button variant="plain" onClick={() => void copyInfo()}>复制页面信息</Button>}
+        )}
       </div>
-    </div>
-  </>;
+    </>
+  );
 }

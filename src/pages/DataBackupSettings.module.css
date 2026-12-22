@@ -1,0 +1,306 @@
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.sectionTitle {
+  padding: 0 4px;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.cardBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.summaryBox {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.summaryTime {
+  margin: 0;
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.statusBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.badgeNeutral {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.badgeOk {
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+
+.badgeWarning {
+  background: var(--warning-tint);
+  color: var(--warning);
+}
+
+.expiredBox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--danger-tint);
+  border: 1px solid var(--danger);
+}
+
+.unavailableBox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--warning-tint);
+  border: 1px solid var(--warning);
+}
+
+.divider {
+  height: 1px;
+  background: var(--separator);
+}
+
+.areaBlock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.areaHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.areaTitle {
+  margin: 0;
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.subtext {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.actionRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.flowPanel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.flowLead {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--text);
+  line-height: 1.55;
+}
+
+.protectionBox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  border: 1px solid var(--primary);
+}
+
+.steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stepItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  color: var(--text-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.stepIndex {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--separator);
+  color: var(--text-2);
+}
+
+.stepActive {
+  color: var(--primary);
+  background: var(--primary-tint);
+  border-color: var(--primary);
+  font-weight: 600;
+}
+
+.stepActive .stepIndex {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.stepDone {
+  color: var(--text-2);
+  border-color: var(--border-subtle);
+}
+
+.stepDone .stepIndex {
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+
+.previewHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fileName {
+  font-size: var(--text-caption);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.infoList {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px 14px;
+}
+
+.infoItem {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.infoLabel {
+  font-size: var(--text-caption);
+  color: var(--text-3);
+}
+
+.backupValue {
+  margin: 0;
+  font-size: var(--text-subhead);
+  color: var(--text);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.tableCountsDetails {
+  border-top: 1px solid var(--separator);
+  padding-top: 8px;
+}
+
+.tableCountsSummary {
+  cursor: pointer;
+  min-height: var(--touch);
+  display: flex;
+  align-items: center;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.tableCountsGrid {
+  margin: 6px 0 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px;
+}
+
+.tableCountItem {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.tableCountLabel {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.tableCountValue {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.reminderRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.numberInput {
+  min-height: var(--touch);
+  width: 120px;
+  max-width: 100%;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text);
+  font-size: var(--text-body);
+  scroll-margin-bottom: 120px;
+}

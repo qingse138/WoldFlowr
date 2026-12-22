@@ -1,11 +1,11 @@
 import { useEffect } from 'react';
-import { Outlet, useLocation } from 'react-router';
+import { Link, Outlet, useLocation } from 'react-router';
 import { useAppUpdates } from '../hooks/useAppUpdates';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { TabBar } from './TabBar';
 import styles from './AppLayout.module.css';
 
-const TOP_LEVEL_PATHS = new Set(['/', '/books', '/spelling', '/statistics', '/settings']);
+const TOP_LEVEL_PATHS = new Set(['/', '/books', '/spelling', '/statistics']);
 
 export function AppLayout() {
   const location = useLocation();
@@ -13,11 +13,8 @@ export function AppLayout() {
   const focused = /^\/(study(?:\/[^/]+)?|(?:spelling|consolidation)\/[^/]+)\/?$/.test(location.pathname);
   const updates = useAppUpdates();
   const { view: dictionary } = useDictionaryStatus();
-  const notice = !updates.online && !dictionary.checking && !dictionary.localReady
-    ? '请联网完成首次初始化，下载离线词典后即可离线查词。'
-    : updates.pending && !updates.deferred && location.pathname !== '/settings'
-      ? '有新版本。完成手头操作后，可在设置中更新。'
-      : null;
+  const offlineInitNotice = !updates.online && !dictionary.checking && !dictionary.localReady;
+  const updateNotice = !offlineInitNotice && updates.pending && !updates.deferred && location.pathname !== '/settings';
 
   useEffect(() => {
     if (typeof window.scrollTo === 'function') {
@@ -29,7 +26,21 @@ export function AppLayout() {
     <div className={styles.shell}>
       {!focused && <TabBar visibleOnMobile={isTopLevel} />}
       <main data-focus-mode={focused || undefined} className={[focused ? styles.focus : styles.main, isTopLevel ? styles.withTabBar : ''].filter(Boolean).join(' ')}>
-        {notice && <p className={styles.notice} role="status">{notice}</p>}
+        {offlineInitNotice && (
+          <p className={styles.notice} role="status">
+            请联网完成首次初始化，下载离线词典后即可离线查词。
+          </p>
+        )}
+        {updateNotice && (
+          <p className={styles.notice} role="status">
+            <span>有新版本。完成手头操作后，可在设置中更新。</span>
+            {!focused && (
+              <Link to="/settings?panel=about" className={styles.noticeLink}>
+                前往更新设置
+              </Link>
+            )}
+          </p>
+        )}
         <Outlet />
       </main>
     </div>
