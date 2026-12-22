@@ -36,6 +36,17 @@
   overflow-wrap: anywhere;
 }
 
+.notice {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--warning-tint);
+  color: var(--warning);
+  font-size: var(--text-footnote);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

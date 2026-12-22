@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { BackupFile } from '../types/backup';
 import { Button } from './Button';
 import { formatDateTime } from './format';
@@ -33,25 +33,55 @@ export function BackupFileActions({
   const [offerDownload, setOfferDownload] = useState(false);
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
+  const aliveRef = useRef(true);
+  const backupRef = useRef(backup);
+  const saveSeqRef = useRef(0);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      saveSeqRef.current++;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (backupRef.current !== backup) {
+      backupRef.current = backup;
+      saveSeqRef.current++;
+      running.current = false;
+      setBusy(false);
+      setDelivered(false);
+      setMessage(null);
+      setOfferDownload(false);
+    }
+  }, [backup]);
 
   async function save(forceDownload = false) {
     if (disabled || running.current) return;
+    const seq = ++saveSeqRef.current;
+    const targetBackup = backup;
     running.current = true;
     setBusy(true);
     setMessage(null);
     setDelivered(false);
+    const isCurrent = () =>
+      aliveRef.current && seq === saveSeqRef.current && backupRef.current === targetBackup;
     try {
-      const file = new File([backup.text], backup.filename, { type: 'application/json' });
+      const file = new File([targetBackup.text], targetBackup.filename, { type: 'application/json' });
       if (!forceDownload && navigator.share && navigator.canShare?.({ files: [file] })) {
         // No asynchronous work before share() so the click's activation is still available.
         await navigator.share({ files: [file] });
+        if (!isCurrent()) return;
         setMessage('分享窗口已关闭。请确认文件已保存到安全位置，再点击下方确认按钮。');
       } else {
         downloadFile(file);
+        if (!isCurrent()) return;
         setMessage('已发起下载。请确认文件已保存到安全位置，再点击下方确认按钮。');
       }
       setDelivered(true);
     } catch (error) {
+      if (!isCurrent()) return;
       setOfferDownload(true);
       setMessage(
         error instanceof DOMException && error.name === 'AbortError'
@@ -59,8 +89,10 @@ export function BackupFileActions({
           : '未能传送备份文件，请重试或改用下载。',
       );
     } finally {
-      running.current = false;
-      setBusy(false);
+      if (isCurrent()) {
+        running.current = false;
+        setBusy(false);
+      }
     }
   }
 

@@ -67,6 +67,16 @@
   border: 1px solid var(--danger);
 }
 
+.unavailableBox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--warning-tint);
+  border: 1px solid var(--warning);
+}
+
 .divider {
   height: 1px;
   background: var(--separator);

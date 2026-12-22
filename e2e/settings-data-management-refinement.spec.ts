@@ -385,3 +385,114 @@ test('软件更新横幅纯导航、专注学习隐藏跳转、在途写保护�
     }
   }
 });
+
+test('PR #23 审查回归：CE-1 提醒恢复原值零覆盖他页修改、CE-6b 代次不可确认无矛盾提示与 CE-7 在途写保护', async ({
+  page,
+  context,
+  pages,
+}) => {
+  await setupBase(page, pages);
+
+  // 1. CE-1a 真实跨页复验：7 -> 14 -> 7 退出脏草稿，他页改为 30，本页自动跟随 30 且零写入
+  await go(page, pages, '/settings?panel=backup');
+  const reminderInput = backupPanel(page).getByRole('spinbutton', { name: '备份提醒间隔（天）' });
+  const saveReminderBtn = backupPanel(page).getByRole('button', { name: '保存提醒间隔' });
+  await expect(reminderInput).toHaveValue('7');
+  await expect(saveReminderBtn).toBeDisabled();
+
+  await reminderInput.fill('14');
+  await expect(saveReminderBtn).toBeEnabled();
+  await reminderInput.fill('7');
+  await expect(saveReminderBtn).toBeDisabled();
+
+  const peer = await context.newPage();
+  await peer.setViewportSize(PHONE);
+  await peer.clock.setFixedTime(AT);
+  await go(peer, pages, '/settings?panel=backup');
+  await backupPanel(peer).getByRole('spinbutton', { name: '备份提醒间隔（天）' }).fill('30');
+  await backupPanel(peer).getByRole('button', { name: '保存提醒间隔' }).click();
+  await expect(backupPanel(peer).getByText('备份提醒已设为每 30 天。')).toBeVisible();
+  const afterPeer30 = await readLearningData(peer);
+
+  await page.bringToFront();
+  await expect(reminderInput).toHaveValue('30');
+  await expect(saveReminderBtn).toBeDisabled();
+  await assertUnchanged(page, afterPeer30);
+
+  // CE-1b 真实跨页复验：本页真实草稿 30 -> 14，他页改为 45 -> 本页保留草稿 14 并显示冲突提示
+  await reminderInput.fill('14');
+  await expect(saveReminderBtn).toBeEnabled();
+  await peer.bringToFront();
+  await backupPanel(peer).getByRole('spinbutton', { name: '备份提醒间隔（天）' }).fill('45');
+  await backupPanel(peer).getByRole('button', { name: '保存提醒间隔' }).click();
+  await expect(backupPanel(peer).getByText('备份提醒已设为每 45 天。')).toBeVisible();
+  const afterPeer45 = await readLearningData(peer);
+
+  await page.bringToFront();
+  await expect(reminderInput).toHaveValue('14');
+  await expect(backupPanel(page).getByText(/其他页面已将提醒间隔更新为每 45 天/)).toBeVisible();
+  await backupPanel(page).getByRole('button', { name: '取消' }).click();
+  await expect(reminderInput).toHaveValue('45');
+  await expect(saveReminderBtn).toBeDisabled();
+  await assertUnchanged(page, afterPeer45);
+  await peer.close();
+
+  // 2. CE-7 真实 PWA 复验：打开更新确认框可安全取消，在途写锁期间禁用更新、解锁后恢复
+  await go(page, pages, '/settings?panel=about');
+  pages.release = 'pwa-new';
+  await checkUpdate(page).click();
+  await expect(applyUpdate(page)).toBeEnabled();
+  await applyUpdate(page).click();
+  const updateDialog = page.getByRole('dialog', { name: '确认更新 WordFlow' });
+  await expect(updateDialog.getByRole('button', { name: '已保存，更新' })).toBeEnabled();
+  await updateDialog.getByRole('button', { name: '返回' }).click();
+  await expect(updateDialog).toHaveCount(0);
+
+  const locker = await context.newPage();
+  await locker.goto(new URL('/outside', pages.url).href);
+  await go(page, pages, '/word/word%3Av1%3Aabandon');
+  await button(page, '添加笔记').click();
+  await page.getByLabel('笔记', { exact: true }).fill('CE-7 在途写锁验证');
+  await lockStore(locker, 'wordNotes');
+  try {
+    await button(page, '保存笔记').click();
+    await go(page, pages, '/settings?panel=about');
+    await expect(applyUpdate(page)).toBeDisabled();
+  } finally {
+    await releaseStore(locker);
+  }
+  await expect(applyUpdate(page)).toBeEnabled();
+  await locker.close();
+
+  // 3. CE-6b 真实 IndexedDB 复验：缺失 runtimeState3 代次记录触发 generation-unavailable，绝不显示「旧数据代次已失效」且零写入
+  await go(page, pages, '/settings?panel=backup');
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open('WordFlow');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('runtimeState3', 'readwrite');
+          tx.objectStore('runtimeState3').delete('generation');
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onabort = () => {
+            db.close();
+            reject(tx.error);
+          };
+        };
+      }),
+  );
+  const beforeUnavailable = await readLearningData(page);
+  expect(beforeUnavailable.generation).toBeNull();
+  await backupPanel(page).getByRole('spinbutton', { name: '备份提醒间隔（天）' }).fill('9');
+  await backupPanel(page).getByRole('button', { name: '保存提醒间隔' }).click();
+  await expect(backupPanel(page).getByRole('alert')).toContainText('无法确认本地数据代次');
+  await expect(backupPanel(page).getByText(/当前无法确认本地数据代次/)).toBeVisible();
+  await expect(backupPanel(page).getByText(/旧数据代次已失效/)).toHaveCount(0);
+  await expect(backupPanel(page).getByRole('button', { name: '完整备份', exact: true })).toBeDisabled();
+  await assertUnchanged(page, beforeUnavailable);
+});

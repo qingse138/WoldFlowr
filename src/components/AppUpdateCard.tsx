@@ -19,6 +19,8 @@ export function AppUpdateCard() {
   const [confirming, setConfirming] = useState(false);
   const [shaCopyFailed, setShaCopyFailed] = useState(false);
   const shaInputRef = useRef<HTMLInputElement>(null);
+  const applyingRef = useRef(false);
+  const confirmBlocked = writesPending || updates.applying;
 
   let offlineStatus = '正在准备应用资源。首次初始化需要联网。';
   if (!updates.supported) offlineStatus = '当前环境不支持应用离线启动。';
@@ -121,11 +123,20 @@ export function AppUpdateCard() {
         open={confirming}
         title="确认更新 WordFlow"
         description="确认本页操作已保存。更新会重新加载当前页面，其他标签页可继续使用。"
+        notice={writesPending ? '正在执行保存、导入或恢复操作，请等待完成后再确认更新。' : null}
         confirmLabel="已保存，更新"
         cancelLabel="返回"
+        busy={updates.applying}
+        confirmDisabled={confirmBlocked}
         onConfirm={() => {
+          if (hasAppWrites() || updates.applying || applyingRef.current) {
+            return;
+          }
+          applyingRef.current = true;
           setConfirming(false);
-          void applyAppUpdate();
+          void applyAppUpdate().finally(() => {
+            applyingRef.current = false;
+          });
         }}
         onCancel={() => setConfirming(false)}
       />

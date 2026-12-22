@@ -427,3 +427,23 @@
   - `e2e/statistics.spec.ts`（Chromium 确认 CI 基线）：**12/12 通过**（0 失败、0 跳过）。
 - **13 张用户逻辑表与持久代次核验**：纯设置浏览、复制诊断、错误文件校验、合法文件预览、完整备份生成与保护备份生成均逐表核实零写入；设置保存仅改 `settings`；确认备份保存仅记录 `settings.lastBackupAt`；`confirmation-expired` 拒绝沿用旧确认并要求新保护备份；合法恢复全量替换 13 表并推进代次；无广播恢复后旧页写操作被 `generation-changed` 拒绝且零越代次写入。
 - **第八批只读接口缺口与第十二批真机边界**：离线冷启动未拉取 manifest 时的本地词典词条总数登记为第八批只读接口缺口；系统分享保存到「文件 App」、主屏幕 PWA 离线冷启动、卸载重装完整恢复及 iOS 存储持久化实际表现保留至第十二批真机验收，桌面 WebKit 自动化不替代真机验证。
+
+
+### PR #23 首次独立审查定向修复验收（审查基线 `cf89195c18f22661080ecabea99298d9499b5de6`）
+
+针对 PR #23 首次独立审查指出的 3 项已复现实证缺陷（P2-1、P3-1、P3-2）与 1 项防御性加固（P3-3）完成小范围定向修复，全程未改动核心服务、公共业务接口、Dexie v3、FSRS-6、备份格式 v4、13 张用户逻辑表、Service Worker 或无关已验收模块：
+
+1. **P2-1（CE-1，实证缺陷，`DataBackupSettings.tsx`）**：新增 `parsePositiveReminderDays` 按数值语义判定合法正整数，输入恢复为当前持久化原值（含前导零等形式，且无未解决跨页冲突）或匹配最新跨页持久化值时立即退出脏草稿，后续他页更新自动跟随且零写入；保留真实草稿、空值与非法输入不被后台静默覆写，保留跨页冲突提示与持久代次保护。
+2. **P3-1（CE-7，实证缺陷，`ConfirmDialog.tsx`、`AppUpdateCard.tsx`）**：向后兼容扩展 `ConfirmDialog` 可选 `confirmDisabled` 与 `notice` 属性（不改变 `busy` 与其他调用方默认行为）；更新确认框实时响应 `writesPending` 与 `updates.applying`，在途写操作期间禁用「已保存，更新」并显示等待提示，同时允许安全取消/Escape/遮罩关闭，`onConfirm` 增加同步 `hasAppWrites()` 与 `applyingRef` 守卫防止同事件循环竞态与重复安装。
+3. **P3-2（CE-6b，实证缺陷，`DataBackupSettings.tsx`）**：按 `DataGenerationError.code` 精确区分 `generation-changed`（终态锁定，提示旧代次已失效需重新加载核对）与 `generation-unavailable`（锁定写入，提示无法确认本地数据代次、关闭旧页更新后重试，绝不出现「旧数据代次已失效」等矛盾文案），普通存储故障不误报代次变化；两类代次异常均不放宽写保护，保留 `restored + syncWarning` 语义。
+4. **P3-3（CE-2，防御性加固，`DataBackupSettings.tsx`、`BackupFileActions.tsx`）**：为每次普通备份导出与保护备份生成赋予独立单调递增序号（不依赖文件名或时间戳唯一性），并在 `BackupFileActions` 中以 `aliveRef` + `saveSeqRef` + `backupRef` 拦截迟到分享成功/取消/失败回调，确保新备份绝不继承旧交付或确认资格、普通父组件重渲染保留有效交付状态，且不中断已明确确认发起的 `confirmBackupSaved` 写事务。
+
+**定向修复验证结果**：
+- **Vitest 单元与集成测试**：新增 `src/pages/__tests__/settings-data-management-review-fixes.test.tsx`（11 项，覆盖 CE-1a–e、CE-7a–e、CE-6a–e、CE-2a–g），连续三次全量 `npm test` 全部通过（均 **56 文件 456/456 通过**，耗时 10.55s / 10.24s / 10.47s）。
+- **TypeScript 检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + SW precache 13 项）通过。
+- **双端生产 PWA 回归（Chromium + WebKit，串行执行，合计 70 通过 / 0 失败 / 12 历史归档跳过）**：
+  - `e2e/settings-data-management-refinement.spec.ts`：**10/10 通过**（Chromium 5/5、WebKit 5/5，新增 CE-1 / CE-6b / CE-7 真实 IndexedDB 复验）。
+  - `e2e/phase5-ui.spec.ts` `UI-P1-1`：**8/8 通过**（Chromium 4/4、WebKit 4/4，复核 `ConfirmDialog` 扩展零副作用）。
+  - `e2e/backup.spec.ts`：**22 通过 / 0 失败 / 12 跳过**（Chromium 11 通过 / 6 历史归档跳过，WebKit 11 通过 / 6 历史归档跳过）。
+  - `e2e/pwa.spec.ts`：**12/12 通过**（Chromium 6/6、WebKit 6/6）。
+  - `e2e/pwa-audit.spec.ts`：**18/18 通过**（Chromium 9/9、WebKit 9/9）。

@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { BackupFileActions } from '../components/BackupFileActions';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
@@ -48,12 +48,27 @@ const RESTORE_STEPS = [
 ] as const;
 
 type Draft =
-  | { kind: 'backup'; file: BackupFile }
-  | { kind: 'restore'; fileName: string; backup: ValidatedBackup; preparation?: RestorePreparation };
+  | { kind: 'backup'; attemptId: number; file: BackupFile }
+  | {
+      kind: 'restore';
+      fileName: string;
+      backup: ValidatedBackup;
+      preparation?: RestorePreparation;
+      protectionAttemptId?: number;
+    };
 
 type RestoreOutcome = {
   syncWarning: boolean;
 };
+
+type GenerationLockState = null | 'generation-changed' | 'generation-unavailable';
+
+function parsePositiveReminderDays(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const days = Number(trimmed);
+  return Number.isSafeInteger(days) && days >= 1 ? days : null;
+}
 
 export function DataBackupSettings() {
   const { settings, error: settingsError, update } = useSettings();
@@ -62,19 +77,30 @@ export function DataBackupSettings() {
   const updates = useAppUpdates();
   const fileInput = useRef<HTMLInputElement>(null);
   const running = useRef(false);
+  const aliveRef = useRef(true);
+  const backupAttemptSeqRef = useRef(0);
+  const protectionAttemptSeqRef = useRef(0);
+  const generationLockRef = useRef<GenerationLockState>(null);
+
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [protectionAttempt, setProtectionAttempt] = useState(0);
   const [message, setMessage] = useState<{ tone: 'error' | 'info' | 'warning'; text: string } | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const [generationExpired, setGenerationExpired] = useState(false);
+  const [generationLock, setGenerationLock] = useState<GenerationLockState>(null);
   const [restoreOutcome, setRestoreOutcome] = useState<RestoreOutcome | null>(null);
   const [reminderInput, setReminderInput] = useState<string | null>(null);
   const [reminderBaseDays, setReminderBaseDays] = useState<number | null>(null);
 
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
   const protection = draft?.kind === 'restore' ? draft.preparation : undefined;
   const preview = draft?.kind === 'restore' ? draft.backup.preview : null;
-  const disabled = busy || updates.applying || generationExpired;
+  const disabled = busy || updates.applying || generationLock !== null;
 
   let backupTime = '正在读取上次备份时间…';
   if (settingsError) backupTime = '无法读取上次备份时间。';
@@ -108,15 +134,19 @@ export function DataBackupSettings() {
   else if (draft?.kind === 'restore') activeRestoreStep = 1;
 
   async function run(action: () => Promise<void>, failure: string) {
-    if (disabled || running.current) return;
+    if (disabled || running.current || generationLockRef.current !== null) return;
     running.current = true;
     setBusy(true);
     setMessage(null);
     try {
       await action();
     } catch (error) {
+      if (!aliveRef.current) return;
       if (error instanceof DataGenerationError) {
-        setGenerationExpired(true);
+        const nextLock: GenerationLockState =
+          generationLockRef.current === 'generation-changed' ? 'generation-changed' : error.code;
+        generationLockRef.current = nextLock;
+        setGenerationLock(nextLock);
         setDraft(null);
         setConfirming(false);
         setMessage({ tone: 'error', text: error.message });
@@ -128,7 +158,9 @@ export function DataBackupSettings() {
       }
     } finally {
       running.current = false;
-      setBusy(false);
+      if (aliveRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -139,20 +171,39 @@ export function DataBackupSettings() {
       setDraft(null);
       const text = await selectedFile.text();
       const validated = await validateBackup(text);
+      if (!aliveRef.current) return;
       setDraft({ kind: 'restore', fileName: selectedFile.name, backup: validated });
     }, '无法读取备份文件，请重新选择文件。');
   }
 
-  function saveReminder(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!settings || disabled) return;
-    const raw = (reminderInput ?? '').trim();
-    if (!/^\d+$/.test(raw)) {
-      setMessage({ tone: 'error', text: '请输入大于 0 的整数天数。' });
+  function handleReminderInputChange(nextRaw: string) {
+    if (!settings) {
+      setReminderInput(nextRaw);
       return;
     }
-    const days = Number(raw);
-    if (!Number.isSafeInteger(days) || days < 1) {
+    const baseDays = reminderBaseDays ?? settings.backupReminderDays;
+    const hasCrossTabConflict = settings.backupReminderDays !== baseDays;
+    const parsed = parsePositiveReminderDays(nextRaw);
+
+    // Exit dirty draft immediately when reverting to the current persisted value
+    // (or when resolving a cross-tab conflict by matching the latest persisted value).
+    if (parsed !== null && parsed === settings.backupReminderDays && (!hasCrossTabConflict || reminderInput !== null)) {
+      setReminderInput(null);
+      setReminderBaseDays(null);
+      return;
+    }
+
+    if (reminderInput === null) {
+      setReminderBaseDays(settings.backupReminderDays);
+    }
+    setReminderInput(nextRaw);
+  }
+
+  function saveReminder(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!settings || disabled || reminderInput === null || generationLockRef.current !== null) return;
+    const days = parsePositiveReminderDays(reminderInput);
+    if (days === null) {
       setMessage({ tone: 'error', text: '请输入大于 0 的整数天数。' });
       return;
     }
@@ -164,6 +215,7 @@ export function DataBackupSettings() {
     }
     void run(async () => {
       await update({ backupReminderDays: days });
+      if (!aliveRef.current) return;
       setReminderInput(null);
       setReminderBaseDays(null);
       setMessage({ tone: 'info', text: `备份提醒已设为每 ${days} 天。` });
@@ -176,9 +228,16 @@ export function DataBackupSettings() {
     void run(async () => {
       try {
         const result = await restoreBackup(preparation, true);
+        if (!aliveRef.current) return;
         if (result.status === 'confirmation-expired') {
-          setProtectionAttempt((n) => n + 1);
-          setDraft({ kind: 'restore', fileName, backup, preparation: result.preparation });
+          const nextAttemptId = ++protectionAttemptSeqRef.current;
+          setDraft({
+            kind: 'restore',
+            fileName,
+            backup,
+            preparation: result.preparation,
+            protectionAttemptId: nextAttemptId,
+          });
           setMessage({
             tone: 'warning',
             text: '当前数据在确认期间已变化。原确认已失效，请保存新生成的保护备份并重新确认。',
@@ -191,12 +250,14 @@ export function DataBackupSettings() {
           }
         }
       } catch (error) {
-        if (!(error instanceof DataGenerationError)) {
+        if (aliveRef.current && !(error instanceof DataGenerationError)) {
           setDraft({ kind: 'restore', fileName, backup });
         }
         throw error;
       } finally {
-        setConfirming(false);
+        if (aliveRef.current) {
+          setConfirming(false);
+        }
       }
     }, '恢复失败，恢复前的数据已保留。可重新生成保护备份后重试。');
   }
@@ -230,10 +291,23 @@ export function DataBackupSettings() {
           </span>
         </div>
 
-        {generationExpired && (
+        {generationLock === 'generation-changed' && (
           <div className={styles.expiredBox}>
             <p className={styles.subtext}>
-              当前页面持有的旧数据代次已失效，不能继续提交备份确认、恢复或设置修改。请重新加载页面后再操作。
+              当前页面持有的旧数据代次已失效，不能继续提交备份确认、恢复或设置修改。请重新加载页面并核对当前数据后再操作。
+            </p>
+            <div>
+              <Button variant="secondary" onClick={() => window.location.reload()}>
+                重新加载页面
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {generationLock === 'generation-unavailable' && (
+          <div className={styles.unavailableBox}>
+            <p className={styles.subtext}>
+              当前无法确认本地数据代次，暂不允许执行备份确认、恢复或设置写入。请关闭旧版 WordFlow 页面，更新或重新加载页面后重试。
             </p>
             <div>
               <Button variant="secondary" onClick={() => window.location.reload()}>
@@ -260,7 +334,10 @@ export function DataBackupSettings() {
                   setRestoreOutcome(null);
                   setConfirming(false);
                   setDraft(null);
-                  setDraft({ kind: 'backup', file: await exportBackup() });
+                  const exported = await exportBackup();
+                  if (!aliveRef.current) return;
+                  const attemptId = ++backupAttemptSeqRef.current;
+                  setDraft({ kind: 'backup', attemptId, file: exported });
                 }, '无法生成完整备份，请重试。')
               }
             >
@@ -274,17 +351,19 @@ export function DataBackupSettings() {
                 完整备份快照已生成。请先将文件保存到安全位置（如系统「文件」App 或云盘），确认保存无误后再点击确认按钮。
               </p>
               <BackupFileActions
-                key={draft.file.filename}
+                key={`backup:${draft.attemptId}`}
                 backup={draft.file}
                 disabled={disabled}
                 savedLabel="我已保存完整备份"
-                onSaved={() =>
+                onSaved={() => {
+                  const targetFile = draft.file;
                   void run(async () => {
-                    await confirmBackupSaved(draft.file, true);
+                    await confirmBackupSaved(targetFile, true);
+                    if (!aliveRef.current) return;
                     setDraft(null);
                     setMessage({ tone: 'info', text: '已记录你确认保存的备份时间。' });
-                  }, '无法记录备份时间，请重试。')
-                }
+                  }, '无法记录备份时间，请重试。');
+                }}
               />
               <div>
                 <Button
@@ -434,8 +513,13 @@ export function DataBackupSettings() {
                     onClick={() =>
                       void run(async () => {
                         const nextPrep = await prepareRestore(draft.backup, generation);
-                        setProtectionAttempt((n) => n + 1);
-                        setDraft({ ...draft, preparation: nextPrep });
+                        if (!aliveRef.current) return;
+                        const nextAttemptId = ++protectionAttemptSeqRef.current;
+                        setDraft({
+                          ...draft,
+                          preparation: nextPrep,
+                          protectionAttemptId: nextAttemptId,
+                        });
                       }, '无法生成当前数据的保护备份，请重试。')
                     }
                   >
@@ -448,7 +532,7 @@ export function DataBackupSettings() {
                     请先保存当前数据的保护备份。保护备份仅用于防止恢复中断或误操作，与普通完整备份分开管理。
                   </p>
                   <BackupFileActions
-                    key={`${protectionAttempt}:${protection.protectionBackup.filename}`}
+                    key={`protection:${draft.protectionAttemptId ?? 0}`}
                     backup={protection.protectionBackup}
                     disabled={disabled}
                     savedLabel="我已保存保护备份"
@@ -505,12 +589,7 @@ export function DataBackupSettings() {
               value={reminderInput ?? (settings ? String(settings.backupReminderDays) : '')}
               placeholder={settings ? undefined : '读取中…'}
               disabled={!settings || disabled}
-              onChange={(event) => {
-                if (reminderInput === null && settings) {
-                  setReminderBaseDays(settings.backupReminderDays);
-                }
-                setReminderInput(event.target.value);
-              }}
+              onChange={(event) => handleReminderInputChange(event.target.value)}
             />
             <div className={styles.actionRow}>
               <Button

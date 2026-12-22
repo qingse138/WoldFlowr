@@ -7,20 +7,24 @@ export function ConfirmDialog({
   open,
   title,
   description,
+  notice,
   confirmLabel = '确认',
   cancelLabel = '取消',
   danger = false,
   busy = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }: {
   open: boolean;
   title: string;
   description: string;
+  notice?: string | null;
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
   busy?: boolean;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -55,6 +59,11 @@ export function ConfirmDialog({
           {title}
         </h2>
         <p className={styles.description}>{description}</p>
+        {notice && (
+          <p role="status" className={styles.notice}>
+            {notice}
+          </p>
+        )}
         <div className={styles.actions}>
           <button
             ref={cancelRef}
@@ -68,6 +77,7 @@ export function ConfirmDialog({
           <Button
             variant={danger ? 'danger' : 'primary'}
             busy={busy}
+            disabled={confirmDisabled}
             onClick={onConfirm}
           >
             {confirmLabel}
