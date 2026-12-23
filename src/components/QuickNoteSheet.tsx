@@ -5,7 +5,7 @@ import {
   getDataGeneration,
   type DataGeneration,
 } from '../services/data-generation';
-import { deleteWordNote, getWordDetails, saveWordNote } from '../services/dictionary';
+import { deleteWordNote, DictionaryError, getWordDetails, saveWordNote } from '../services/dictionary';
 import type { WordId, WordNote } from '../types';
 import { Button } from './Button';
 import { describeError, splitLines } from './format';
@@ -13,6 +13,10 @@ import { InlineMessage } from './InlineMessage';
 import { Sheet } from './Sheet';
 import { TextArea } from './TextField';
 import styles from './StudyPractice.module.css';
+
+function cloneNote(note: WordNote | null): WordNote | null {
+  return note ? { ...note, examples: [...note.examples] } : null;
+}
 
 function sameNoteSnapshot(left: WordNote | null, right: WordNote | null): boolean {
   if (left === right) return true;
@@ -36,7 +40,8 @@ function sameExamples(left: readonly string[], right: readonly string[]): boolea
 type VerifiedNoteRead =
   | { kind: 'ok'; note: WordNote | null }
   | { kind: 'generation-changed' }
-  | { kind: 'error'; message: string };
+  | { kind: 'generation-unavailable'; message: string }
+  | { kind: 'read-error'; message: string };
 
 type ConflictState =
   | { kind: 'read-failed'; message: string }
@@ -46,27 +51,35 @@ async function readVerifiedLatestNote(
   targetWordId: WordId,
   targetGeneration: DataGeneration,
 ): Promise<VerifiedNoteRead> {
+  let latestDetails: Awaited<ReturnType<typeof getWordDetails>>;
   try {
     // Always verify persisted generation AFTER the business read completes,
     // never concurrently via Promise.all, so a no-broadcast restore during
     // or before the read is always caught with higher priority than note conflict.
-    const latestDetails = await getWordDetails(targetWordId);
+    latestDetails = await getWordDetails(targetWordId);
+  } catch (err: unknown) {
+    return { kind: 'read-error', message: describeError(err) };
+  }
+  try {
     const liveGeneration = await getDataGeneration();
     if (liveGeneration !== targetGeneration) {
       return { kind: 'generation-changed' };
     }
-    return { kind: 'ok', note: latestDetails?.note ?? null };
   } catch (err: unknown) {
     if (err instanceof DataGenerationError && err.code === 'generation-changed') {
       return { kind: 'generation-changed' };
     }
-    return { kind: 'error', message: describeError(err) };
+    return { kind: 'generation-unavailable', message: describeError(err) };
   }
+  return { kind: 'ok', note: cloneNote(latestDetails?.note ?? null) };
 }
 
-function conflictLoadedMessage(note: WordNote | null): string {
+function conflictLoadedMessage(note: WordNote | null, expectedNote: WordNote | null): string {
   if (note === null) {
     return '该词条的笔记已在其他页面被删除，已保留当前草稿。可点击「加载最新笔记」确认最新空状态后继续编辑。';
+  }
+  if (expectedNote === null) {
+    return '该词条已在其他页面新建笔记，已保留当前草稿且未覆盖他页内容。请先加载最新笔记后再重新编辑。';
   }
   return '该词条的笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请先加载最新笔记后再重新编辑。';
 }
@@ -104,8 +117,10 @@ export function QuickNoteSheet({
   const boundRef = useRef<{ wordId: WordId; generation: DataGeneration; initialNote: WordNote | null }>({
     wordId,
     generation,
-    initialNote,
+    initialNote: cloneNote(initialNote),
   });
+  const mountedWordIdRef = useRef<WordId>(wordId);
+  const sessionSeqRef = useRef(0);
   const savingRef = useRef(false);
   const aliveRef = useRef(true);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
@@ -114,8 +129,27 @@ export function QuickNoteSheet({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      sessionSeqRef.current += 1;
     };
   }, []);
+
+  useEffect(() => {
+    if (mountedWordIdRef.current === wordId) return;
+    mountedWordIdRef.current = wordId;
+    sessionSeqRef.current += 1;
+    savingRef.current = false;
+    boundRef.current = {
+      wordId,
+      generation,
+      initialNote: cloneNote(initialNote),
+    };
+    setNoteText(initialNote?.text ?? '');
+    setExamplesText((initialNote?.examples ?? []).join('\n'));
+    setSaving(false);
+    setError(null);
+    setConflictState(null);
+    setGenerationExpired(false);
+  }, [wordId, generation, initialNote]);
 
   const enterGenerationExpired = () => {
     setConflictState(null);
@@ -124,9 +158,55 @@ export function QuickNoteSheet({
     onGenerationExpired?.();
   };
 
+  const resolveWriteConflict = async (
+    targetWordId: WordId,
+    targetGeneration: DataGeneration,
+    expectedNote: WordNote | null,
+    action: 'save' | 'delete',
+    isStaleSession: () => boolean,
+  ) => {
+    const verified = await readVerifiedLatestNote(targetWordId, targetGeneration);
+    if (isStaleSession()) return;
+    if (verified.kind === 'generation-changed') {
+      enterGenerationExpired();
+      return;
+    }
+    if (verified.kind === 'generation-unavailable') {
+      setConflictState({ kind: 'read-failed', message: verified.message });
+      setError(
+        action === 'delete'
+          ? `该词条的笔记已在其他页面修改，本次删除未生效，且无法核实当前数据代次：${verified.message}。已保留草稿与原笔记展示，请重试只读核对。`
+          : `该词条的笔记已在其他页面变更，本次保存未生效，且无法核实当前数据代次：${verified.message}。已保留草稿与原笔记展示，请重试只读核对。`,
+      );
+      return;
+    }
+    if (verified.kind === 'read-error') {
+      setConflictState({ kind: 'read-failed', message: verified.message });
+      setError(
+        action === 'delete'
+          ? `该词条的笔记已在其他页面修改，本次删除未生效，且重新读取最新笔记失败：${verified.message}。已保留草稿与原笔记展示，请重试读取。`
+          : `该词条的笔记已在其他页面变更，本次保存未生效，且重新读取最新笔记失败：${verified.message}。已保留草稿与原笔记展示，请重试读取。`,
+      );
+      return;
+    }
+    if (sameNoteSnapshot(verified.note, expectedNote)) {
+      setConflictState(null);
+      setError('该词条的笔记刚才在其他页面发生过变更，当前已重新核对最新状态，已保留草稿，请确认后再次保存。');
+      return;
+    }
+    setConflictState({ kind: 'loaded', note: verified.note });
+    setError(conflictLoadedMessage(verified.note, expectedNote));
+    onConflictRefresh?.(targetWordId, verified.note);
+  };
+
   const handleRetryConflictRead = async () => {
     if (savingRef.current || generationExpired || conflictState?.kind !== 'read-failed') return;
-    const { wordId: targetWordId, generation: targetGeneration } = boundRef.current;
+    const { wordId: targetWordId, generation: targetGeneration, initialNote: expectedNote } = boundRef.current;
+    const sessionSeq = sessionSeqRef.current;
+    const isStaleSession = () =>
+      !aliveRef.current ||
+      sessionSeq !== sessionSeqRef.current ||
+      mountedWordIdRef.current !== targetWordId;
 
     savingRef.current = true;
     setSaving(true);
@@ -134,25 +214,39 @@ export function QuickNoteSheet({
 
     try {
       const verified = await readVerifiedLatestNote(targetWordId, targetGeneration);
-      if (!aliveRef.current) return;
+      if (isStaleSession()) return;
       if (verified.kind === 'generation-changed') {
         enterGenerationExpired();
         return;
       }
-      if (verified.kind === 'error') {
+      if (verified.kind === 'generation-unavailable') {
         setConflictState({ kind: 'read-failed', message: verified.message });
         setError(
-          `重新读取最新笔记失败：${verified.message}。已保留原草稿与原笔记展示，请稍后重试读取。`,
+          `无法核实当前数据代次：${verified.message}。已保留原草稿与原笔记展示，未执行写入，请稍后重试读取。`,
         );
         return;
       }
+      if (verified.kind === 'read-error') {
+        setConflictState({ kind: 'read-failed', message: verified.message });
+        setError(
+          `重新读取最新笔记失败：${verified.message}。已保留原草稿与原笔记展示，未执行写入，请稍后重试读取。`,
+        );
+        return;
+      }
+      if (sameNoteSnapshot(verified.note, expectedNote)) {
+        setConflictState(null);
+        setError(null);
+        return;
+      }
       setConflictState({ kind: 'loaded', note: verified.note });
-      setError(conflictLoadedMessage(verified.note));
+      setError(conflictLoadedMessage(verified.note, expectedNote));
       onConflictRefresh?.(targetWordId, verified.note);
     } finally {
-      savingRef.current = false;
-      if (aliveRef.current) {
-        setSaving(false);
+      if (sessionSeq === sessionSeqRef.current) {
+        savingRef.current = false;
+        if (aliveRef.current) {
+          setSaving(false);
+        }
       }
     }
   };
@@ -181,6 +275,12 @@ export function QuickNoteSheet({
       return;
     }
 
+    const sessionSeq = sessionSeqRef.current;
+    const isStaleSession = () =>
+      !aliveRef.current ||
+      sessionSeq !== sessionSeqRef.current ||
+      mountedWordIdRef.current !== targetWordId;
+
     savingRef.current = true;
     setSaving(true);
     setError(null);
@@ -189,24 +289,9 @@ export function QuickNoteSheet({
     try {
       if (isBlank && expectedNote) {
         const deleted = await deleteWordNote(targetWordId, expectedNote, targetGeneration);
-        if (!aliveRef.current) return;
+        if (isStaleSession()) return;
         if (!deleted) {
-          const verified = await readVerifiedLatestNote(targetWordId, targetGeneration);
-          if (!aliveRef.current) return;
-          if (verified.kind === 'generation-changed') {
-            enterGenerationExpired();
-            return;
-          }
-          if (verified.kind === 'error') {
-            setConflictState({ kind: 'read-failed', message: verified.message });
-            setError(
-              `该词条的笔记已在其他页面修改，本次删除未生效，且重新读取最新笔记失败：${verified.message}。已保留草稿与原笔记展示，请重试读取。`,
-            );
-            return;
-          }
-          setConflictState({ kind: 'loaded', note: verified.note });
-          setError(conflictLoadedMessage(verified.note));
-          onConflictRefresh?.(targetWordId, verified.note);
+          await resolveWriteConflict(targetWordId, targetGeneration, expectedNote, 'delete', isStaleSession);
           return;
         }
         onSaved(targetWordId, null);
@@ -215,20 +300,31 @@ export function QuickNoteSheet({
       }
 
       // Pre-write freshness + generation check before calling saveWordNote.
+      // Once verified unchanged, proceed with the user-confirmed transactional save
+      // even if the sheet unmounts mid-flight, while suppressing all stale UI updates/toasts.
       const verified = await readVerifiedLatestNote(targetWordId, targetGeneration);
-      if (!aliveRef.current) return;
       if (verified.kind === 'generation-changed') {
-        enterGenerationExpired();
+        if (!isStaleSession()) enterGenerationExpired();
         return;
       }
-      if (verified.kind === 'error') {
-        setError(`无法核对最新笔记：${verified.message}。草稿已保留，未覆盖原笔记，可重试保存。`);
+      if (verified.kind === 'generation-unavailable') {
+        if (!isStaleSession()) {
+          setError(`无法核对最新笔记与当前数据代次：${verified.message}。草稿已保留，未覆盖原笔记，请稍后重试。`);
+        }
+        return;
+      }
+      if (verified.kind === 'read-error') {
+        if (!isStaleSession()) {
+          setError(`无法核对最新笔记（当前无法读取最新笔记：${verified.message}）。草稿已保留，未覆盖原笔记，可重试保存。`);
+        }
         return;
       }
       if (!sameNoteSnapshot(verified.note, expectedNote)) {
-        setConflictState({ kind: 'loaded', note: verified.note });
-        setError(conflictLoadedMessage(verified.note));
-        onConflictRefresh?.(targetWordId, verified.note);
+        if (!isStaleSession()) {
+          setConflictState({ kind: 'loaded', note: verified.note });
+          setError(conflictLoadedMessage(verified.note, expectedNote));
+          onConflictRefresh?.(targetWordId, verified.note);
+        }
         return;
       }
 
@@ -236,34 +332,42 @@ export function QuickNoteSheet({
         targetWordId,
         { text: trimmedText, examples: cleanExamples },
         targetGeneration,
+        expectedNote,
       );
-      if (!aliveRef.current) return;
+      if (isStaleSession()) return;
       onSaved(targetWordId, saved);
       onClose();
     } catch (err: unknown) {
-      if (!aliveRef.current) return;
-      if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+      if (isStaleSession()) return;
+      if (err instanceof DictionaryError && err.code === 'NOTE_CHANGED') {
+        await resolveWriteConflict(targetWordId, targetGeneration, expectedNote, 'save', isStaleSession);
+      } else if (err instanceof DataGenerationError && err.code === 'generation-changed') {
         enterGenerationExpired();
+      } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+        setError(`无法核实当前数据代次：${describeError(err)}。草稿已保留，未执行写入，请稍后重试。`);
       } else {
         setError(`笔记保存失败：${describeError(err)}。草稿已保留，可重试保存。`);
       }
     } finally {
-      savingRef.current = false;
-      if (aliveRef.current) {
-        setSaving(false);
+      if (sessionSeq === sessionSeqRef.current) {
+        savingRef.current = false;
+        if (aliveRef.current) {
+          setSaving(false);
+        }
       }
     }
   });
 
   const handleLoadLatest = () => {
     if (conflictState?.kind !== 'loaded' || saving || generationExpired) return;
+    const latest = cloneNote(conflictState.note);
     boundRef.current = {
       wordId: boundRef.current.wordId,
       generation: boundRef.current.generation,
-      initialNote: conflictState.note,
+      initialNote: latest,
     };
-    setNoteText(conflictState.note?.text ?? '');
-    setExamplesText((conflictState.note?.examples ?? []).join('\n'));
+    setNoteText(latest?.text ?? '');
+    setExamplesText((latest?.examples ?? []).join('\n'));
     setConflictState(null);
     setError(null);
   };
@@ -301,6 +405,7 @@ export function QuickNoteSheet({
         <div className={styles.quickNoteActions}>
           {conflictState?.kind === 'read-failed' ? (
             <Button
+              key="quick-note-retry-read"
               type="button"
               fullWidth
               busy={saving}
@@ -311,6 +416,7 @@ export function QuickNoteSheet({
             </Button>
           ) : conflictState?.kind === 'loaded' ? (
             <Button
+              key="quick-note-load-latest"
               type="button"
               fullWidth
               disabled={saving || generationExpired}
@@ -320,6 +426,7 @@ export function QuickNoteSheet({
             </Button>
           ) : (
             <Button
+              key="quick-note-submit"
               type="submit"
               fullWidth
               busy={saving}

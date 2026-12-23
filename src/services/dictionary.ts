@@ -16,7 +16,10 @@ import type { WordDetails } from './dictionary-data';
 export type { WordDetails } from './dictionary-data';
 
 export class DictionaryError extends Error {
-  constructor(readonly code: 'INVALID_INPUT' | 'VERSION_CHANGED' | 'WORD_IN_USE' | 'CUSTOM_WORD_CHANGED', message: string) {
+  constructor(
+    readonly code: 'INVALID_INPUT' | 'VERSION_CHANGED' | 'WORD_IN_USE' | 'CUSTOM_WORD_CHANGED' | 'NOTE_CHANGED',
+    message: string,
+  ) {
     super(message);
     this.name = 'DictionaryError';
   }
@@ -69,6 +72,39 @@ function readLimit({ limit = defaultResults }: WordSearchOptions): number {
     throw new DictionaryError('INVALID_INPUT', 'The search result limit must be between 1 and 50.');
   }
   return limit;
+}
+
+function cloneExpectedNote(wordId: WordId, expected: WordNote): WordNote {
+  if (
+    typeof expected !== 'object' ||
+    expected === null ||
+    expected.wordId !== wordId ||
+    typeof expected.text !== 'string' ||
+    !Array.isArray(expected.examples) ||
+    expected.examples.some((example) => typeof example !== 'string') ||
+    typeof expected.updatedAt !== 'number' ||
+    !Number.isFinite(expected.updatedAt)
+  ) {
+    throw new DictionaryError('INVALID_INPUT', 'The note does not match the word identity.');
+  }
+  return {
+    wordId: expected.wordId,
+    text: expected.text,
+    examples: [...expected.examples],
+    updatedAt: expected.updatedAt,
+  };
+}
+
+function matchesNoteSnapshot(current: WordNote | undefined, expected: WordNote | null): boolean {
+  if (expected === null) return current === undefined;
+  if (!current) return false;
+  return (
+    current.wordId === expected.wordId &&
+    current.text === expected.text &&
+    current.updatedAt === expected.updatedAt &&
+    current.examples.length === expected.examples.length &&
+    current.examples.every((example, index) => example === expected.examples[index])
+  );
 }
 
 function compareText(left: string, right: string): number {
@@ -319,44 +355,60 @@ export function createDictionaryService(database: WordFlowDatabase) {
     });
   }
 
-  async function saveWordNote(wordId: WordId, input: WordNoteInput, generation: DataGeneration = 0): Promise<WordNote> {
+  async function saveWordNote(
+    wordId: WordId,
+    input: WordNoteInput,
+    generation: DataGeneration = 0,
+    expected?: WordNote | null,
+  ): Promise<WordNote> {
     validateWordId(wordId);
     if (typeof input.text !== 'string' || !Array.isArray(input.examples) ||
       input.examples.some((example) => typeof example !== 'string')) {
       throw new DictionaryError('INVALID_INPUT', 'A note needs text and an array of example sentences.');
     }
-    const note: WordNote = {
-      wordId,
-      text: input.text.trim(),
-      examples: input.examples.map((text) => text.trim()).filter(Boolean),
-      updatedAt: now().getTime(),
-    };
-    if (!note.text && note.examples.length === 0) {
+    const text = input.text.trim();
+    const examples = input.examples.map((example) => example.trim()).filter(Boolean);
+    if (!text && examples.length === 0) {
       throw new DictionaryError('INVALID_INPUT', 'A note needs text or at least one example sentence.');
     }
-    await runDataWrite(database, generation, [database.wordNotes], () => database.wordNotes.put(note));
-    return note;
+    const expectedSnapshot = expected === undefined || expected === null
+      ? expected
+      : cloneExpectedNote(wordId, expected);
+
+    const saved = await runDataWrite(database, generation, [database.wordNotes], async () => {
+      if (expectedSnapshot !== undefined) {
+        const current = await database.wordNotes.get(wordId);
+        if (!matchesNoteSnapshot(current, expectedSnapshot)) {
+          throw new DictionaryError('NOTE_CHANGED', 'The note changed after it was opened for editing.');
+        }
+      }
+      const note: WordNote = {
+        wordId,
+        text,
+        examples: [...examples],
+        updatedAt: now().getTime(),
+      };
+      await database.wordNotes.put(note);
+      return note;
+    });
+    return { ...saved, examples: [...saved.examples] };
   }
 
   function deleteWordNote(wordId: WordId, expected?: undefined, generation?: DataGeneration): Promise<void>;
   function deleteWordNote(wordId: WordId, expected: WordNote, generation?: DataGeneration): Promise<boolean>;
   async function deleteWordNote(wordId: WordId, expected?: WordNote, generation: DataGeneration = 0): Promise<void | boolean> {
     validateWordId(wordId);
-    if (!expected) {
+    if (expected === undefined) {
       await runDataWrite(database, generation, [database.wordNotes], () => database.wordNotes.delete(wordId));
       return;
     }
 
-    if (expected.wordId !== wordId) {
-      throw new DictionaryError('INVALID_INPUT', 'The note does not match the word identity.');
-    }
+    const expectedSnapshot = cloneExpectedNote(wordId, expected);
 
     return runDataWrite(database, generation, [database.wordNotes], async () => {
       const current = await database.wordNotes.get(wordId);
       if (!current) return true;
-      if (current.updatedAt !== expected.updatedAt || current.text !== expected.text ||
-        current.examples.length !== expected.examples.length ||
-        current.examples.some((example, index) => example !== expected.examples[index])) {
+      if (!matchesNoteSnapshot(current, expectedSnapshot)) {
         return false;
       }
       await database.wordNotes.delete(wordId);
