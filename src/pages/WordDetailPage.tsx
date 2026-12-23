@@ -84,11 +84,16 @@ interface HistoryRow {
 type VerifiedNoteRead =
   | { kind: 'ok'; note: WordNote | null }
   | { kind: 'generation-changed' }
-  | { kind: 'error'; message: string };
+  | { kind: 'generation-unavailable'; message: string }
+  | { kind: 'read-error'; message: string };
 
 type NoteConflictState =
   | { kind: 'read-failed'; message: string }
   | { kind: 'loaded'; note: WordNote | null };
+
+function cloneNote(note: WordNote | null): WordNote | null {
+  return note ? { ...note, examples: [...note.examples] } : null;
+}
 
 function isValidTimestamp(value: Timestamp | null | undefined): value is Timestamp {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -117,20 +122,35 @@ async function readVerifiedLatestNote(
   targetWordId: WordId,
   targetGeneration: DataGeneration,
 ): Promise<VerifiedNoteRead> {
+  let latestDetails: Awaited<ReturnType<typeof getWordDetails>>;
   try {
     // Always verify persisted generation sequentially after business read.
-    const latestDetails = await getWordDetails(targetWordId);
+    latestDetails = await getWordDetails(targetWordId);
+  } catch (err: unknown) {
+    return { kind: 'read-error', message: describeError(err) };
+  }
+  try {
     const liveGeneration = await getDataGeneration();
     if (liveGeneration !== targetGeneration) {
       return { kind: 'generation-changed' };
     }
-    return { kind: 'ok', note: latestDetails?.note ?? null };
   } catch (err: unknown) {
     if (err instanceof DataGenerationError && err.code === 'generation-changed') {
       return { kind: 'generation-changed' };
     }
-    return { kind: 'error', message: describeError(err) };
+    return { kind: 'generation-unavailable', message: describeError(err) };
   }
+  return { kind: 'ok', note: cloneNote(latestDetails?.note ?? null) };
+}
+
+function wordDetailConflictMessage(latest: WordNote | null, expected: WordNote | null): string {
+  if (latest === null) {
+    return '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认后再继续编辑。';
+  }
+  if (expected === null) {
+    return '该词条已在其他页面新建笔记，已保留当前草稿且未覆盖他页内容。请先加载最新笔记后再重新编辑。';
+  }
+  return '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请先加载最新笔记后再重新编辑。';
 }
 
 function extendHistory<T>(
@@ -664,7 +684,7 @@ export function WordDetail({
   const startEditNote = () => {
     if (!details || noteActionRef.current || deletingCustomRef.current) return;
     noteSessionSeqRef.current += 1;
-    noteAtEditRef.current = details.note;
+    noteAtEditRef.current = cloneNote(details.note);
     setNoteText(details.note?.text ?? '');
     setExamplesText((details.note?.examples ?? []).join('\n'));
     setNoteError(null);
@@ -684,7 +704,7 @@ export function WordDetail({
 
   const handleLoadLatestNote = () => {
     if (noteConflict?.kind !== 'loaded' || savingNote || noteGenerationExpired) return;
-    const latest = noteConflict.note;
+    const latest = cloneNote(noteConflict.note);
     noteAtEditRef.current = latest;
     setNoteText(latest?.text ?? '');
     setExamplesText((latest?.examples ?? []).join('\n'));
@@ -693,11 +713,56 @@ export function WordDetail({
     setNoteError(null);
   };
 
+  const resolveEditNoteConflict = async (
+    targetWordId: WordId,
+    expectedNote: WordNote | null,
+    action: 'save' | 'delete',
+    isStaleSession: () => boolean,
+  ) => {
+    const verified = await readVerifiedLatestNote(targetWordId, generation);
+    if (isStaleSession()) return;
+    if (verified.kind === 'generation-changed') {
+      setNoteConflict(null);
+      setNoteGenerationExpired(true);
+      setNoteError(new DataGenerationError('generation-changed').message);
+      return;
+    }
+    if (verified.kind === 'generation-unavailable') {
+      setNoteConflict({ kind: 'read-failed', message: verified.message });
+      setNoteError(
+        action === 'delete'
+          ? `笔记已在其他页面修改，本次删除未生效，且无法核实当前数据代次：${verified.message}。已保留原笔记与当前草稿，未执行写入，请重试只读核对。`
+          : `笔记已在其他页面变更，本次保存未生效，且无法核实当前数据代次：${verified.message}。已保留原笔记与当前草稿，未执行写入，请重试只读核对。`,
+      );
+      return;
+    }
+    if (verified.kind === 'read-error') {
+      setNoteConflict({ kind: 'read-failed', message: verified.message });
+      setNoteError(
+        action === 'delete'
+          ? `笔记已在其他页面修改，本次删除未生效，且重新读取失败：${verified.message}。已保留原笔记与当前草稿，未执行写入，请重试只读核对。`
+          : `笔记已在其他页面变更，本次保存未生效，且重新读取最新笔记失败：${verified.message}。已保留原笔记与当前草稿，未执行写入，请重试只读核对。`,
+      );
+      return;
+    }
+    if (sameNoteSnapshot(verified.note, expectedNote)) {
+      setNoteConflict(null);
+      setNoteError('笔记刚才在其他页面发生过变更，当前已重新核对最新状态，已保留草稿，请确认后再次保存。');
+      return;
+    }
+    setNoteConflict({ kind: 'loaded', note: verified.note });
+    setDetails((prev) =>
+      prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
+    );
+    setNoteError(wordDetailConflictMessage(verified.note, expectedNote));
+  };
+
   const handleRetryNoteConflictRead = async () => {
     if (!details || noteActionRef.current || noteGenerationExpired || noteConflict?.kind !== 'read-failed') {
       return;
     }
     const targetWordId = details.wordId;
+    const expectedNote = noteAtEditRef.current;
     const sessionSeq = noteSessionSeqRef.current;
     const isStaleSession = () =>
       !aliveRef.current ||
@@ -716,14 +781,21 @@ export function WordDetail({
         setNoteError(new DataGenerationError('generation-changed').message);
         return;
       }
-      if (verified.kind === 'error') {
+      if (verified.kind === 'generation-unavailable') {
+        setNoteConflict({ kind: 'read-failed', message: verified.message });
+        setNoteError(
+          `无法核实当前数据代次：${verified.message}。已保留原笔记与当前草稿，未执行写入，请稍后重试。`,
+        );
+        return;
+      }
+      if (verified.kind === 'read-error') {
         setNoteConflict({ kind: 'read-failed', message: verified.message });
         setNoteError(
           `重新读取最新笔记失败：${verified.message}。已保留原笔记与当前草稿，未执行写入，请稍后重试。`,
         );
         return;
       }
-      if (sameNoteSnapshot(verified.note, noteAtEditRef.current)) {
+      if (sameNoteSnapshot(verified.note, expectedNote)) {
         setNoteConflict(null);
         setNoteError(null);
         showToast('已核对最新笔记，可继续保存');
@@ -731,11 +803,7 @@ export function WordDetail({
       }
       setNoteConflict({ kind: 'loaded', note: verified.note });
       setDetails((prev) => (prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev));
-      setNoteError(
-        verified.note === null
-          ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认后再继续编辑。'
-          : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。点击「加载最新笔记」后再重新编辑。',
-      );
+      setNoteError(wordDetailConflictMessage(verified.note, expectedNote));
     } finally {
       if (sessionSeq === noteSessionSeqRef.current) {
         noteActionRef.current = false;
@@ -791,30 +859,7 @@ export function WordDetail({
         const deleted = await deleteWordNote(targetWordId, expectedNote, generation);
         if (isStaleSession()) return;
         if (!deleted) {
-          const verified = await readVerifiedLatestNote(targetWordId, generation);
-          if (isStaleSession()) return;
-          if (verified.kind === 'generation-changed') {
-            setNoteConflict(null);
-            setNoteGenerationExpired(true);
-            setNoteError(new DataGenerationError('generation-changed').message);
-            return;
-          }
-          if (verified.kind === 'error') {
-            setNoteConflict({ kind: 'read-failed', message: verified.message });
-            setNoteError(
-              `笔记已在其他页面修改，本次删除未生效，且重新读取失败：${verified.message}。已保留原笔记与当前草稿，未执行写入，请重试只读核对。`,
-            );
-            return;
-          }
-          setNoteConflict({ kind: 'loaded', note: verified.note });
-          setDetails((prev) =>
-            prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
-          );
-          setNoteError(
-            verified.note === null
-              ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认。'
-              : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请加载最新笔记后再编辑。',
-          );
+          await resolveEditNoteConflict(targetWordId, expectedNote, 'delete', isStaleSession);
           return;
         }
         setDetails((prev) =>
@@ -827,8 +872,8 @@ export function WordDetail({
 
       // Pre-write freshness & generation verification (business read first, then persisted generation).
       // Any verification read failure keeps the original note & user draft intact and blocks writes.
-      // When verified unchanged, proceed with the confirmed save even if the page unmounted mid-flight,
-      // while suppressing all UI state updates/toasts if the note session is no longer active.
+      // When verified unchanged, proceed with the confirmed transactional save even if the page unmounted
+      // mid-flight, while suppressing all UI state updates/toasts if the note session is no longer active.
       const verified = await readVerifiedLatestNote(targetWordId, generation);
       if (verified.kind === 'generation-changed') {
         if (!isStaleSession()) {
@@ -838,11 +883,20 @@ export function WordDetail({
         }
         return;
       }
-      if (verified.kind === 'error') {
+      if (verified.kind === 'generation-unavailable') {
         if (!isStaleSession()) {
           setNoteConflict({ kind: 'read-failed', message: verified.message });
           setNoteError(
-            `无法核对最新笔记与数据状态：${verified.message}。已保留原笔记与当前草稿，未执行写入，请点击「重新读取最新笔记」进行只读核对。`,
+            `无法核实当前数据代次：${verified.message}。已保留原笔记与当前草稿，未执行写入，请点击「重新读取最新笔记」进行只读核对。`,
+          );
+        }
+        return;
+      }
+      if (verified.kind === 'read-error') {
+        if (!isStaleSession()) {
+          setNoteConflict({ kind: 'read-failed', message: verified.message });
+          setNoteError(
+            `当前无法读取最新笔记：${verified.message}。已保留原笔记与当前草稿，未执行写入，请点击「重新读取最新笔记」进行只读核对。`,
           );
         }
         return;
@@ -853,11 +907,7 @@ export function WordDetail({
           setDetails((prev) =>
             prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
           );
-          setNoteError(
-            verified.note === null
-              ? '笔记已在其他页面被删除，已保留当前草稿。点击「加载最新笔记」确认后再继续编辑。'
-              : '笔记已在其他页面修改，已保留当前草稿且未覆盖他页更改。请先加载最新笔记后再重新编辑。',
-          );
+          setNoteError(wordDetailConflictMessage(verified.note, expectedNote));
         }
         return;
       }
@@ -869,6 +919,7 @@ export function WordDetail({
           examples: cleanExamples,
         },
         generation,
+        expectedNote,
       );
       if (isStaleSession()) return;
       setDetails((prev) =>
@@ -878,11 +929,18 @@ export function WordDetail({
       showToast('笔记已保存');
     } catch (err: unknown) {
       if (!isStaleSession()) {
-        if (err instanceof DataGenerationError) {
+        if (err instanceof DictionaryError && err.code === 'NOTE_CHANGED') {
+          await resolveEditNoteConflict(targetWordId, expectedNote, 'save', isStaleSession);
+        } else if (err instanceof DataGenerationError && err.code === 'generation-changed') {
           setNoteConflict(null);
           setNoteGenerationExpired(true);
+          setNoteError(err.message);
+        } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+          setNoteConflict(null);
+          setNoteError(`无法核实当前数据代次：${err.message}。已保留原笔记与当前草稿，未执行写入。`);
+        } else {
+          setNoteError(`笔记保存失败：${describeError(err)}。草稿已保留，可重试保存。`);
         }
-        setNoteError(describeError(err));
       }
     } finally {
       if (sessionSeq === noteSessionSeqRef.current) {
@@ -920,14 +978,24 @@ export function WordDetail({
           setNoteError(new DataGenerationError('generation-changed').message);
           return;
         }
-        if (verified.kind === 'error') {
+        if (verified.kind === 'generation-unavailable') {
+          setNoteError(
+            `笔记已在其他页面修改，本次删除未生效，且无法核实当前数据代次：${verified.message}。已保留原笔记展示，请刷新后重试。`,
+          );
+          return;
+        }
+        if (verified.kind === 'read-error') {
           setNoteError(`笔记已在其他页面修改，且重新读取失败：${verified.message}`);
           return;
         }
         setDetails((prev) =>
           prev && prev.wordId === targetWordId ? { ...prev, note: verified.note } : prev,
         );
-        setNoteError('笔记已在其他页面修改。请查看最新内容后重新操作。');
+        setNoteError(
+          verified.note === null
+            ? '笔记已在其他页面被删除。'
+            : '笔记已在其他页面修改。请查看最新内容后重新操作。',
+        );
         return;
       }
       setDetails((prev) =>
@@ -938,7 +1006,14 @@ export function WordDetail({
       showToast('已删除笔记');
     } catch (err: unknown) {
       if (!isStaleSession()) {
-        setNoteError(describeError(err));
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setNoteGenerationExpired(true);
+          setNoteError(err.message);
+        } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+          setNoteError(`无法核实当前数据代次：${err.message}。`);
+        } else {
+          setNoteError(describeError(err));
+        }
         setNoteToDelete(null);
       }
     } finally {
@@ -1301,6 +1376,7 @@ export function WordDetail({
               <div className={styles.inlineActions}>
                 {noteConflict?.kind === 'read-failed' ? (
                   <Button
+                    key="note-retry-read"
                     type="button"
                     busy={savingNote}
                     disabled={noteGenerationExpired}
@@ -1310,6 +1386,7 @@ export function WordDetail({
                   </Button>
                 ) : noteConflict?.kind === 'loaded' ? (
                   <Button
+                    key="note-load-latest"
                     type="button"
                     disabled={savingNote || noteGenerationExpired}
                     onClick={handleLoadLatestNote}
@@ -1317,7 +1394,12 @@ export function WordDetail({
                     加载最新笔记
                   </Button>
                 ) : (
-                  <Button type="submit" busy={savingNote} disabled={noteGenerationExpired}>
+                  <Button
+                    key="note-submit"
+                    type="submit"
+                    busy={savingNote}
+                    disabled={noteGenerationExpired}
+                  >
                     保存笔记
                   </Button>
                 )}
@@ -1361,7 +1443,7 @@ export function WordDetail({
                   variant="dangerTint"
                   compact
                   disabled={savingNote || deletingNote}
-                  onClick={openDialog(() => setNoteToDelete(note))}
+                  onClick={openDialog(() => setNoteToDelete(cloneNote(note)))}
                 >
                   删除笔记
                 </Button>
@@ -1377,7 +1459,7 @@ export function WordDetail({
                   variant="dangerTint"
                   compact
                   disabled={savingNote || deletingNote}
-                  onClick={openDialog(() => setNoteToDelete(note))}
+                  onClick={openDialog(() => setNoteToDelete(cloneNote(note)))}
                 >
                   清理空白笔记
                 </Button>

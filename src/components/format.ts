@@ -225,6 +225,8 @@ export function describeError(error: unknown): string {
         return '无法删除：该词仍被单词本、笔记或学习记录使用。请先从相关单词本移出并删除笔记。';
       case 'CUSTOM_WORD_CHANGED':
         return '释义已在其他页面变更。请复制当前输入，再重新打开编辑。';
+      case 'NOTE_CHANGED':
+        return '笔记已在其他页面变更，未覆盖他页内容。请先加载最新笔记后再编辑。';
     }
   }
 

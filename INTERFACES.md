@@ -71,7 +71,7 @@ searchWordsByPrefix(prefix: string, options?: WordSearchOptions): Promise<WordSe
 searchWordsFuzzy(word: string, options?: WordSearchOptions): Promise<FuzzyWordSearchHit[]>
 saveCustomWord(input: CustomWordInput, expected?: CustomWord | null, generation?: DataGeneration): Promise<CustomWord>
 deleteCustomWord(wordId: WordId, generation?: DataGeneration): Promise<boolean>
-saveWordNote(wordId: WordId, input: WordNoteInput, generation?: DataGeneration): Promise<WordNote>
+saveWordNote(wordId: WordId, input: WordNoteInput, generation?: DataGeneration, expected?: WordNote | null): Promise<WordNote>
 deleteWordNote(wordId: WordId, expected?: undefined, generation?: DataGeneration): Promise<void>
 deleteWordNote(wordId: WordId, expected: WordNote, generation?: DataGeneration): Promise<boolean>
 ```
@@ -82,8 +82,13 @@ deleteWordNote(wordId: WordId, expected: WordNote, generation?: DataGeneration):
 - `saveCustomWord` 按精确拼写创建或整条替换同标识的个人内容，缺省的可选文本字段保存为空字符串。大小写或拼写改变会产生不同的标识。搜索摘要优先采用非空的个人释义和音标。未匹配词会生成空白占位。同标识的内置词可用后，占位在详情中显示为 `custom: null`，摘要中显示为 `isCustom: false`。用户保存过的个人内容仍独立呈现。
 - 编辑既有词条时可将打开表单时的 `WordDetails.custom` 作为 `expected`。服务在同一事务内比较并保存。`null` 表示当前只允许没有个人记录或仅有导入空白占位。已变更则拒绝写入并返回 `CUSTOM_WORD_CHANGED`，应保留草稿并提示用户重新核对词条。省略 `expected` 时沿用原有的整条写入行为。
 - `deleteCustomWord` 显式删除该标识的个人词条，成功返回 `true`，原先不存在返回 `false`。有同标识的有效内置词可供回退时，只移除个人词条。若只存在个人词条，且成员、笔记、背诵或拼写卡片和流水、任意会话队列仍引用它，则返回 `WORD_IN_USE`。导入结果页的占位清理使用 `removeUnmatchedImportWord`。
-- `saveWordNote` 整条更新笔记和例句，以 `updatedAt` 记录更新时间。正文和例句会去掉首尾空白，空例句会过滤，两者均为空时返回 `INVALID_INPUT`。清空已有笔记时用 `deleteWordNote(wordId, expected)`，在同一事务内核对打开编辑或确认窗时的笔记快照。已删除或原记录已不存在返回 `true`，内容已变更返回 `false`，保留现有记录。省略快照时沿用直接删除行为。
-- `DictionaryError.code` 为 `INVALID_INPUT` 时应修正输入，为 `VERSION_CHANGED` 时可重试，为 `WORD_IN_USE` 时应向用户说明仍存在引用。读写数据库异常通过 Promise 拒绝传递。
+- `saveWordNote` 整条更新笔记和例句，以 `updatedAt` 记录更新时间。正文和例句会去掉首尾空白，空例句会过滤，两者均为空时返回 `INVALID_INPUT`。第三参数继续固定为 `generation?: DataGeneration`，第四参数新增可选 `expected?: WordNote | null` 用于同一 `runDataWrite` 写事务内的条件写入：
+  - 省略 `expected`（`undefined`）：保持既有兼容写入行为；正式界面保存笔记必须显式传入有效 `expected`，不得因初始无笔记而传入 `undefined`。
+  - `expected === null`：明确表示打开编辑时无笔记，仅当写事务内仍不存在笔记时创建，否则拒绝写入并抛出 `DictionaryError('NOTE_CHANGED')`。
+  - `expected` 为 `WordNote`：同步校验 `expected.wordId === wordId`（不一致返回 `INVALID_INPUT`）并克隆快照防调用方在异步期间修改；在同一 `runDataWrite` 写事务内先校验持久代次，再读取当前记录并比较 `wordId`、`text`、`examples` 长度与逐项内容及顺序、`updatedAt`，一致才写入，不一致（含他页修改、同毫秒变更或已删除）抛出 `DictionaryError('NOTE_CHANGED')`，错误消息不携带私人笔记正文或例句。代次变化与笔记冲突同时存在时，对合法请求优先遵守 `runDataWrite` 的 `DataGenerationError('generation-changed')`。因不新增持久 `revision` 字段，若同代次下他页修改后又恢复为完全相同的文本、例句顺序及毫秒时间戳，该不可区分的 ABA 场景属于现有快照契约边界。
+  - 正式界面（`QuickNoteSheet`、`WordDetailPage`）收到 `NOTE_CHANGED` 后须停止写入、只读重读最新笔记并顺序复核持久代次，保留用户草稿并由用户明确决定是否加载最新笔记，严禁自动读取最新快照后用新 `expected` 重试覆盖。
+  - 清空已有笔记时用 `deleteWordNote(wordId, expected, generation)`，在同一事务内核对打开编辑或确认窗时的笔记快照（同样同步克隆防可变数组篡改）。已删除或原记录已不存在返回 `true`，内容已变更返回 `false`，保留现有记录。省略快照时沿用直接删除行为。
+- `DictionaryError.code` 为 `INVALID_INPUT` 时应修正输入，为 `VERSION_CHANGED` 时可重试，为 `WORD_IN_USE` 时应向用户说明仍存在引用，为 `CUSTOM_WORD_CHANGED` 或 `NOTE_CHANGED` 时应保留草稿并引导用户核对最新内容。读写数据库异常通过 Promise 拒绝传递。
 
 ```ts
 const lookup = await lookupWord('Us')
@@ -95,7 +100,7 @@ if (lookup.kind === 'ambiguous') {
   showCustomWordEditor('Us')
 }
 
-await saveWordNote(selectedWordId, { text: '复习用法', examples: userExamples }, generation)
+await saveWordNote(selectedWordId, { text: '复习用法', examples: userExamples }, generation, initialNote)
 ```
 
 ```ts

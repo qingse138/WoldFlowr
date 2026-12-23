@@ -539,3 +539,43 @@
 - **构建**：`npm run build`（4 套 `tsconfig` + Vite + SW precache 13 项）通过。
 - **双端生产 PWA（Chromium + WebKit 串行，合计 36 通过 / 0 失败 / 0 跳过）**：`e2e/independent-data-export.spec.ts` **10/10**、`e2e/settings-data-management-refinement.spec.ts` **10/10**、`e2e/wordbook-refinement.spec.ts` **16/16**；13 表与持久代次零写入。
 
+---
+
+## 阶段五第八批 A：个人笔记事务内并发保护验收（NOTE-P1-1）
+
+- **分支与基线**：`ag/note-transaction-conflict-protection`，基于已核实 `main` `87e472a5a45a2355a602778ee45d72dcbd201229`（PR #24 已合并，CI `51113380659` 与 Pages `51113380434` 均成功）。
+- **范围遵守**：仅定向解决 `NOTE-P1-1`（本批标记为「已修复，待独立审查验收」），未提前进入 8B/8C/8D，未修改 Dexie v3（原生版本 30）、13 张用户逻辑表与索引、`WordNote` 持久化结构、完整备份格式 v4 与恢复事务、`runDataWrite` 与持久代次机制、FSRS-6、背诵/拼写/巩固调度、自定义词并发保存语义、独立导出服务或第三方依赖；前端零 Dexie 直接导入。
+
+### 公共契约与事务内保障
+
+- **`saveWordNote(wordId, input, generation?, expected?)`（`src/services/dictionary.ts`）**：保留第三参数 `generation?: DataGeneration` 的位置与默认语义，新增向后兼容第四参数 `expected?: WordNote | null`：
+  - `undefined`：兼容既有调用与明确底层写入；所有正式 UI 笔记保存必须显式传入有效快照或 `null`，禁止因无笔记而传入 `undefined`。
+  - `null`：仅允许写事务内当前不存在笔记时新建，已存在则拒绝并抛出 `DictionaryError('NOTE_CHANGED')`。
+  - `WordNote`：入口同步校验 `expected.wordId === wordId`（不一致返回 `INVALID_INPUT`）并克隆快照防调用方在异步等待期间篡改；在同一 `runDataWrite` 写事务内先校验持久代次，再读取 `database.wordNotes.get(wordId)` 并比对 `wordId`、`text`、`examples` 长度及逐项内容与顺序、`updatedAt`，匹配才执行 `put` 并返回真实已提交的 `WordNote`，否则抛出 `DictionaryError('NOTE_CHANGED')`（错误消息不携带私人笔记内容或用户例句）。
+- **共享比较与删除兼容**：抽取无副作用内部辅助函数 `cloneExpectedNote` 与 `matchesNoteSnapshot` 供 `saveWordNote` 与 `deleteWordNote` 复用，保留 `deleteWordNote` 原有返回值与幂等语义。
+- **已知契约边界（无新增持久 `revision` 字段）**：因不修改数据库结构与 `WordNote` 持久化字段，若同代次下他页修改后又恢复为完全相同的 `text`、`examples`（内容与顺序）及同一毫秒 `updatedAt`，该不可区分的 ABA 场景无法通过现存字段区分，已明确记录于 `INTERFACES.md` 与交付报告。
+
+### 正式 UI 接入与冲突交互
+
+- 全面核实仓库全部个人笔记写入入口，均收敛于 `src/components/QuickNoteSheet.tsx`（背诵翻面快捷笔记）与 `src/pages/WordDetailPage.tsx`（查词详情、词本窄屏/宽屏详情、背诵翻面完整词条弹层与已答词条入口）。
+- 两入口均在进入编辑时克隆并锁定真实笔记快照（无笔记为 `null`），保存时显式作为第四参数传入 `saveWordNote`，保留前置核验并在捕获事务内 `NOTE_CHANGED` 后停止写入（绝不自动重读后用新快照重试覆盖），只读重读最新笔记并顺序复核持久代次，明确区分六类状态：他页修改/新建、他页删除、读取最新笔记失败、完整恢复代次失效、无法核实数据代次与普通存储错误。
+- **真实浏览器交互修复**：为两入口编辑表单的操作按钮（`重新读取最新笔记` / `加载最新笔记` / `保存笔记`）分配独立 React `key`，避免在真实 Chromium / WebKit 中点击 `加载最新笔记`（`type="button"`）触发重渲染时就地复用为 `type="submit"` 按钮导致表单立即隐式提交退出编辑态。
+- 保留并统一 `trackAppWrite` 离页合法保存完成保护（卸载后已确认合法写事务仍可安全提交且禁止在新页弹出过期 Toast）与切词迟到锁隔离。
+
+### 自动化验证结果
+
+- **Vitest 单元与界面回归**：保留既有 488 项并新增 16 项（`src/services/word-note-conflict.test.ts` 11 项覆盖 CE-1 至 CE-10、`src/pages/__tests__/word-note-conflict.test.tsx` 5 项覆盖两入口竞争窗口、六类状态、重读重试、离页与切词隔离），**默认并行配置下连续三次全量 `npm test` 全部通过（均 63 文件 504/504 通过）**。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + Service Worker precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量词典）**6/6 通过**。
+- **双端生产 PWA 回归（Chromium + WebKit 串行执行）**：
+  - `e2e/word-note-conflict.spec.ts`（已注册至 `playwright.pwa.config.ts`）：**6/6 通过**（Chromium 3/3、WebKit 3/3，通过测试侧可控 `IDBDatabase.prototype.transaction` 拦截复现前置只读核验后、写事务前竞争窗口，验证事务内 `putCalls === 0` 且 `aborted`，涵盖双页已有笔记修改、空笔记并发新建、一页删除防复活、加载最新再编辑、QuickNoteSheet 跨入口与无广播完整恢复）。
+  - `e2e/search-word-detail-refinement.spec.ts`：**10/10 通过**（Chromium 5/5、WebKit 5/5）。
+  - `e2e/study-experience-refinement.spec.ts`：**8/8 通过**（Chromium 4/4、WebKit 4/4）。
+  - `e2e/independent-data-export.spec.ts`：**10/10 通过**（Chromium 5/5、WebKit 5/5）。
+  - `e2e/phase5-ui.spec.ts`（`UI-P1-1` 模态与草稿）：**8/8 通过**（Chromium 4/4、WebKit 4/4）。
+  - `e2e/phase4-integration.spec.ts`：**4 通过 / 2 跳过**（Chromium 2/1、WebKit 2/1；跳过项为缺历史构建归档环境变量的跨版本归档用例）。
+  - `e2e/pwa.spec.ts`：**12/12 通过**（Chromium 6/6、WebKit 6/6）。
+  - `e2e/pwa-audit.spec.ts`（写保护与更新 4 项）：首跑 3 通过 / WebKit 1 失败（既有已知偶发 `openShell` 15s 离线初始化超时，与本批改动无关），双端复跑 **4/4 通过**（Chromium 2/2、WebKit 2/2）。
+- **真实数据安全核验**：上述服务层、界面层及真实浏览器场景均逐表逐值核对 13 张用户逻辑表与 `runtimeState3.generation`，确认合法笔记写/删仅变更 `wordNotes`，冲突拒绝、无修改、取消、失败与只读重试严格零额外写入。
+
+
