@@ -8,14 +8,14 @@
 | --- | --- |
 | 标识与时间 | `WordId`、`WordbookId`、`Timestamp`、`StudyDate` |
 | 词典与个人内容 | `DictionaryEntry`、`CustomWord`、`WordNote` |
-| 单词本与成员 | `Wordbook`、`WordbookMember` |
+| 单词本与成员 | `Wordbook`、`WordbookMember`、`WordWordbookMembership`、`WordWordbookList` |
 | FSRS 状态 | `FsrsMemoryState`、`FsrsCardState` |
 | 背诵 | `RecallRating`、`RecallCard`、`RecallTask`、`RecallReview` |
-| 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview`、`SpellingTrainingOptions`、`SpellingCheckpoint`、`SpellingSubmission` |
+| 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview`、`SpellingTrainingOptions`、`SpellingCheckpoint`、`SpellingSubmission`、`SpellingRoundReview`、`SpellingRoundAnsweredItem`、`SpellingRoundMistakeItem` |
 | 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`、`LearningScope`、`SpellingMode` |
 | 设置 | `AppSettings` |
 | 完整备份与恢复 | `BackupTables`、`BackupPreview`、`BackupFile`、`ValidatedBackup`、`RestorePreparation`、`RestoreResult`（`src/types/backup.ts`） |
-| 今日巩固 | `ConsolidationSelection`、`ConsolidationOrder`、`ConsolidationQueueItem`、`ConsolidationSession`、`ConsolidationRating`（`src/types/consolidation.ts`） |
+| 今日巩固 | `ConsolidationSelection`、`ConsolidationOrder`、`ConsolidationQueueItem`、`ConsolidationSession`、`ConsolidationRating`、`ConsolidationRoundReview`、`ConsolidationRoundWordItem`、`ConsolidationRoundRatingItem`（`src/types/consolidation.ts` / `src/services/consolidation-sessions.ts`） |
 | 独立数据导出 | `WordbookExportFormat`、`WordbookExportField`、`WordbookExportOptions`、`WordbookExportPreview`、`WordbookExportResult`、`LearningRecordModule`、`LearningRecordsExportFormat`、`LearningRecordDatePreset`、`LearningRecordsExportOptions`、`LearningRecordsExportPreview`、`LearningRecordsExportResult`、`LearningRecordsJsonDocument`（`src/types/export.ts`） |
 
 ## 数据约定
@@ -127,6 +127,10 @@ type DictionaryLocalAvailability =
   | { status: 'unavailable'; activeVersion: null }
   | { status: 'unknown'; activeVersion: null; error: DictionaryImportError }
 type DictionaryAvailability = { status: 'checking'; activeVersion: null } | DictionaryLocalAvailability
+type LocalDictionaryStats =
+  | { status: 'available'; activeVersion: string; entryCount: number }
+  | { status: 'unavailable'; activeVersion: null; entryCount: null }
+  | { status: 'unknown'; activeVersion: null; entryCount: null; error: DictionaryImportError }
 type DictionaryImportResult =
   | { status: 'ready'; activeVersion: string; updateError?: DictionaryImportError; cleanupError?: DictionaryImportError }
   | { status: 'superseded'; activeVersion: string | null }
@@ -150,7 +154,10 @@ subscribeDictionaryImport(listener: (value: Readonly<DictionaryImportProgress>) 
 getActiveDictionaryVersion(): Promise<string | null>
 getDictionaryAvailability(): Promise<DictionaryLocalAvailability>
 subscribeDictionaryAvailability(listener: (value: Readonly<DictionaryAvailability>) => void): () => void
+getLocalDictionaryStats(): Promise<LocalDictionaryStats> // 亦可从 src/services/dictionary-local-stats.ts 导入
 ```
+
+- `getLocalDictionaryStats` 在单一只读事务（`dictionaryImports`、`dictionary`）中读取当前已激活版本 `activeVersion`，并使用 `[version+id]` 复合主键范围 `.count()` 精确返回该版本的本地词条总数（不加载词条对象、绝不使用全版本 `dictionary.count()`、绝不硬编码 38,243、绝不使用远端新版本 manifest 数量冒充本地版本、绝不触发下载/导入/修复写入）。未激活返回 `unavailable`，存储读取失败返回 `unknown` 并附带 `error`，真实零条返回 `available` 且 `entryCount: 0`。多版本并存（旧版残留、新版导入中或失败残留）均只计当前 `activeVersion`。界面按需读取并按 `activeVersion` 缓存，避免普通重渲染重复计数或拖慢学习模块首屏可用时间。
 
 - 服务根据 Vite 的 `BASE_URL` 请求 `dict/manifest.json`。`initializeDictionary` 复用同一页面内正在执行的初始化；已激活的同版本直接复用现有词典。已有词典时可先展示查询界面，再检查更新。
 - `getDictionaryAvailability` 仅读取本地有效版本。可用性订阅先发出 `checking`，再报告 `available`、`unavailable` 或 `unknown`。存储读取失败为 `unknown`；另一个标签页激活版本时会更新。用本地可用性决定是否展示内置查词，网络更新可独立运行。
@@ -192,6 +199,7 @@ interface WordbookTransferResult { added: number; alreadyInDestination: number; 
 createWordbook(name: string, generation?: DataGeneration): Promise<Wordbook>
 getWordbook(id: WordbookId): Promise<Wordbook | null>
 listWordbooks(): Promise<Wordbook[]>
+listWordbooksForWord(wordId: WordId, expectedGeneration?: DataGeneration): Promise<WordWordbookList>
 renameWordbook(id: WordbookId, name: string, generation?: DataGeneration): Promise<Wordbook>
 copyWordbook(id: WordbookId, name?: string, generation?: DataGeneration): Promise<Wordbook>
 deleteWordbook(id: WordbookId, generation?: DataGeneration): Promise<{ removed: number; activeWordbookId: WordbookId | null }>
@@ -205,6 +213,7 @@ copyWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: read
 moveWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[], generation?: DataGeneration): Promise<WordbookTransferResult>
 ```
 
+- `listWordbooksForWord(wordId, expectedGeneration?)` 在单一只读事务（`runtimeState3`、`settings`、`wordbooks`、`wordbookMembers`）中直接使用 `wordbookMembers.wordId` 索引精确查询该 `WordId` 所属的全部真实单词本（不遍历词本、不依赖背诵卡/拼写卡/历史记录反推、不合并仅大小写不同的独立 `WordId`、不自动创建词本或成员）。返回 `{ wordId, generation, wordbooks: WordWordbookMembership[] }`（每项含 `wordbookId`、`name`、`createdAt`、`position`、`isActive`），按当前学习词本优先、其余按 `createdAt` 升序及 `wordbookId` 稳定排序。非法 `WordId` 抛出 `WordbookError('invalid-input')`；传入 `expectedGeneration` 且持久代次不匹配时抛出 `DataGenerationError('generation-changed')`，代次不可读抛出 `generation-unavailable`。纯只读零写入。
 - 名称去除首尾空白后保存，非空即可，可重名。复制默认追加「（副本）」并保持词序。单词本列表按创建时间排序。首次创建时自动选中，删除当前本时选中最早创建的剩余本，最后一本删除后返回 `null`。
 - 列表按成员加入顺序分页，默认从 0 取 100 条，`limit` 为 1–500。即使词典更新移除了某个词条，成员仍可显示准确的原始拼写。无背诵或拼写卡时，相应字段为 `null`。本阶段用 `firstLearnedAt !== null` 统计已学习，已有拼写卡且状态非 `unpracticed` 时计入已拼写。
 - 增加成员接受已经存在的 `WordId`，同一本重复加入计为 `duplicate`。词条尚未保存时可使用文字导入。继续使用同一标识可跨本共享全局学习记录和个人内容。
@@ -386,6 +395,7 @@ if (view?.state === 'ready') {
 | `resumeConsolidationSession(id, generation, continueOperationId?)` | 保存清理后的断点。`awaiting-continuation` 需要用户明确继续并传入视图的 `continuationOperationId`，原操作 ID 只适用于本次暂停。 |
 | `rateConsolidation({ sessionId, operationId, rating, activeDurationMs? }, generation)` | 原子写入独立评分和断点，返回对应流水。重复使用同操作 ID 和同评分返回原流水，不同评分或失效展示返回 `stale-operation`。时长按本次实际前台毫秒计，默认 0，每次最多 60,000 毫秒。 |
 | `getConsolidationSummary(id)` | 返回会话、评分次数、四档分布、去重词数和合计时长。 |
+| `getConsolidationRoundReview(id, expectedGeneration?)` | 纯只读返回本轮真实已评分词表与明细（`ConsolidationRoundReview`）：基于 `consolidationRatings` 的 `[sessionId+position]` 复合索引，独立返回 `scoredCount`（评分总次数）、`uniqueWordCount`（不同词数）、按词聚合的 `words`（含每词 `ratingCount`、`latestRating`、`ratings`、`inPending`、`isRepeating`、`isCurrent` 及不猜测缺失词条的 `word`/`phonetic`/`translation`/`resolved`）与按位置顺序排列的 `ratings` 明细。保留同词多次合法重复评分，绝不写入任何背诵/拼写/巩固表；传入 `expectedGeneration` 时校验持久代次。 |
 | `startNewConsolidationRound(id, generation, requestId?)` | 同日从已完成会话开始新一轮，在原词本按原范围与顺序重取候选。跨日从当天的候选上下文调用 `startConsolidationSession`。 |
 | `getConsolidationDailyStats(from, through)` | 按实际评分日返回有巩固记录的日期，范围含首尾，汇总评分次数、四档分布、去重词数、用时和涉及的轮次数。供 4A 使用。 |
 
@@ -413,6 +423,7 @@ leaveSpellingSession(id: string, generation: DataGeneration): Promise<SpellingSe
 resumeSpellingSession(id: string, generation: DataGeneration): Promise<SpellingSessionView>
 listResumableSpellingSessions(): Promise<{ generation: DataGeneration; sessions: SpellingSession[] }>
 getSpellingSummary(id: string): Promise<SpellingSummary>
+getSpellingRoundReview(id: string, expectedGeneration?: DataGeneration): Promise<SpellingRoundReview>
 getSpellingStatistics(options?: SpellingStatisticsOptions): Promise<SpellingStatistics>
 ```
 
@@ -424,6 +435,7 @@ getSpellingStatistics(options?: SpellingStatisticsOptions): Promise<SpellingStat
 - 题目带不透明的 `operationId`，提交与提示都传该 ID、`sessionId` 和原代次。提示 `first-letter`、`length`、`partial-letters` 在返回前持久化，同类提示重复请求无额外写入。答案比较仅忽略首尾空白和大小写，错误对比使用规范化后字符串的 Unicode 码点下标。显式提交空答案会得到全遗漏和 Again。提示后答对映射 Hard，未提示答对映射 Good。Again 和 Hard 将连续次数归零，第三次连续 Good 后状态为 `mastered`。
 - 同一队列项仅接受一次答案。重复提交相同规范化答案返回最初的结果，改答返回 `stale-operation`，时长采用首次成功提交值。核心校验代次、提示和游标并写入卡片、流水和断点。FSRS 在事务外初始化，事务内确认记忆保持率后计算调度。初始化期间保持率变动返回 `settings-changed`，可用同一代次重新发起同一提交。
 - `getSpellingRoundSnapshot` 在同一个只读事务内验证指定代次，读取实际断点、结束状态下的总结和可选的指定反馈，返回 `{ view, summary, feedback }`。反馈复用提交结果的 `{ review, expected, comparison }` 形状。只有指定流水与会话、操作 ID、已通过的队列位置和单词匹配，而且没有更后位置评分时才返回反馈。跳过未评分项可以推进游标。流水缺失或不匹配、已有更后评分、词本已切换或删除时，反馈为 `null`。旧代次仍返回 `generation-changed`，旧会话和流水沿用原读取兼容性。
+- `getSpellingRoundReview(id, expectedGeneration?)` 在单一只读事务（`runtimeState3`、`settings`、`wordbooks`、`wordbookMembers`、`learningSessions`、`spellingReviews` 及词条内容表）中通过 `[sessionId+reviewedAt]` 复合索引读取该拼写轮次的真实持久化 `spellingReviews` 记录（严禁使用 `queue.slice(0, position)`、当前 `spellingCards` 最新状态或全局错词集合代替）。返回 `SpellingRoundReview`：包含会话与词本状态（`wordbookExists`、`isActiveWordbook`、`studyDate`、`currentStudyDate`、`generation`、`prompt`）、`totalReviewCount`、`uniqueAnsweredCount`、`totalMistakeReviewCount`、`uniqueMistakeWordCount`、按 `(position, reviewedAt, id)` 排序的 `answered` 列表（不含用户错误输入 `submission.answer`，缺失词典或无法解析词条返回 `resolved: false, word: null` 而不猜测拼写，保留合法评分历史与 `inWordbook` 标记），以及按首次 `Again` 顺序去重的 `mistakes` 列表（仅 `Again` 纳入，含显式空答案；`Hard` 提示后拼对与 `Good` 无提示拼对不纳入；同词多次 `Again` 或先 `Again` 后答对均保留在本轮错词中，并区分 `againCount` 与 `latestRating`，附带 `canPracticeWithTranslation` / `canPracticeWithDictation`）。传入 `expectedGeneration` 时校验持久代次。纯只读零写入；用户主动点击「重练本轮错词」时复用既有 `startSpellingSession`（`selection: 'manual'`、不传 `limit`、绑定 `requestId`/`wordbookId`/`currentStudyDate`/`generation`），绝不自动切本或修改历史轮次。
 - 调用方提交单题累计有效前台毫秒数，按每题最多 60,000 ms 记入已评分流水与会话，未评分停留不入账。会话总结提供评分分布、次数、去重词数、正确率和累计有效用时。独立统计支持 `from`、`through` 两端包含及可选 `wordbookId`，返回当前卡片状态计数、区间评分汇总和逐日汇总。按本统计取当前成员的全局拼写状态及历史，全局统计保留已删除成员或词本的卡片和历史。
 - 保留 `SpellingMode` 六个旧值。新会话在旧字段写入与题型相同的 `translation` 或 `dictation`，选词范围另存在 `spelling.request`。旧会话没有提示信息，继续时起始提示为空、旧听写方式保留，其他旧模式使用释义或听写回退。既有流水保留评分，缺少来源时不计入每日额度，缺少逐题用时的历史只在原会话中保留累计时长。
 - 非空 `spelling.request` 使用正式入口生成的 `spelling:<requestId>` 会话标识，手动队列必须是规范化请求词表的有序子序列。孤立流水占用的会话 ID 返回 `request-conflict`，缺少已推进断点的重放返回 `stale-operation`。统计与备份共用日历日期校验，单日区间有效。

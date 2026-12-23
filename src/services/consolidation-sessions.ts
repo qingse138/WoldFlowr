@@ -7,13 +7,14 @@ import { consolidationOperationId } from '../lib/consolidation-policy';
 import { consolidationGap, maxRecallPresentationMs } from '../lib/recall-policy';
 import { studyDateAt } from '../lib/study-day';
 import { getWordSpelling } from '../lib/word-identity';
-import type { AppSettings, RecallRating, StudyDate, WordbookId, WordId } from '../types';
+import type { AppSettings, RecallRating, StudyDate, Timestamp, WordbookId, WordId } from '../types';
 import type { ConsolidationQueueItem, ConsolidationRating, ConsolidationSession } from '../types/consolidation';
 import {
   consolidationCandidateTables, ConsolidationError, consolidationOptions, createConsolidationCandidateService,
   readConsolidationCandidates, type ConsolidationOptions,
 } from './consolidation-candidates';
-import { readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
+import { DataGenerationError, readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
+import { readWordSummaries, wordContentTables } from './dictionary-data';
 import { readAppSettings } from './settings';
 import { scanStatisticsRows, statisticsBatchSize } from './statistics-batches';
 
@@ -40,6 +41,43 @@ export type ConsolidationView = {
   | { state: 'awaiting-continuation'; current: null; continuationOperationId: string }
   | { state: 'completed' | 'no-pending-words' | 'book-changed' | 'book-deleted'; current: null }
 );
+
+export interface ConsolidationRoundWordItem {
+  wordId: WordId;
+  word: string | null;
+  phonetic: string;
+  translation: string;
+  resolved: boolean;
+  ratingCount: number;
+  latestRating: RecallRating;
+  ratings: RecallRating[];
+  lastRatedAt: Timestamp;
+  inPending: boolean;
+  isRepeating: boolean;
+  isCurrent: boolean;
+}
+
+export interface ConsolidationRoundRatingItem {
+  id: string;
+  wordId: WordId;
+  word: string | null;
+  position: number;
+  rating: RecallRating;
+  studyDate: StudyDate;
+  ratedAt: Timestamp;
+  activeDurationMs: number;
+}
+
+export interface ConsolidationRoundReview {
+  sessionId: string;
+  wordbookId: WordbookId;
+  studyDate: StudyDate;
+  generation: DataGeneration;
+  scoredCount: number;
+  uniqueWordCount: number;
+  words: ConsolidationRoundWordItem[];
+  ratings: ConsolidationRoundRatingItem[];
+}
 
 function requestPrefix(requestId: string) {
   if (typeof requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(requestId)) {
@@ -257,6 +295,100 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
       return { session, ...totals(history) };
     });
 
+  const getConsolidationRoundReview = (
+    id: string,
+    expectedGeneration?: DataGeneration,
+  ): Promise<ConsolidationRoundReview> =>
+    database.transaction(
+      'r',
+      [
+        database.runtimeState,
+        database.consolidationSessions,
+        database.consolidationRatings,
+        ...wordContentTables(database),
+      ],
+      async () => {
+        const generation = await readDataGeneration(database);
+        if (expectedGeneration !== undefined && generation !== expectedGeneration) {
+          throw new DataGenerationError('generation-changed');
+        }
+        const session = await requireSession(id);
+        const history = await sessionRatings(id).toArray();
+        const uniqueWordIds = [...new Set(history.map(row => row.wordId))];
+        const summaries = await readWordSummaries(database, uniqueWordIds);
+        const pendingSet = new Set(session.pending);
+        const repeatingSet = new Set(session.repeating);
+        const currentWordId = session.completedAt === null ? (session.pending[0] ?? null) : null;
+
+        const ratings: ConsolidationRoundRatingItem[] = history.map(row => ({
+          id: row.id,
+          wordId: row.wordId,
+          word: summaries.get(row.wordId)?.word ?? null,
+          position: row.position,
+          rating: row.rating,
+          studyDate: row.studyDate,
+          ratedAt: row.ratedAt,
+          activeDurationMs: row.activeDurationMs,
+        }));
+
+        const order: WordId[] = [];
+        const byWord = new Map<WordId, {
+          ratingCount: number;
+          latestRating: RecallRating;
+          ratings: RecallRating[];
+          lastRatedAt: Timestamp;
+        }>();
+
+        for (const row of history) {
+          let agg = byWord.get(row.wordId);
+          if (!agg) {
+            agg = {
+              ratingCount: 0,
+              latestRating: row.rating,
+              ratings: [],
+              lastRatedAt: row.ratedAt,
+            };
+            byWord.set(row.wordId, agg);
+            order.push(row.wordId);
+          }
+          agg.ratingCount += 1;
+          agg.latestRating = row.rating;
+          agg.ratings.push(row.rating);
+          agg.lastRatedAt = Math.max(agg.lastRatedAt, row.ratedAt);
+        }
+
+        const words: ConsolidationRoundWordItem[] = order.map(wordId => {
+          const agg = byWord.get(wordId)!;
+          const info = summaries.get(wordId);
+          return {
+            wordId,
+            word: info?.word ?? null,
+            phonetic: info?.phonetic ?? '',
+            translation: info?.translation ?? '',
+            resolved: info?.resolved ?? false,
+            ratingCount: agg.ratingCount,
+            latestRating: agg.latestRating,
+            ratings: agg.ratings,
+            lastRatedAt: agg.lastRatedAt,
+            inPending: session.completedAt === null && pendingSet.has(wordId),
+            isRepeating: session.completedAt === null && repeatingSet.has(wordId),
+            isCurrent: currentWordId === wordId,
+          };
+        });
+
+        return {
+          sessionId: session.id,
+          wordbookId: session.wordbookId,
+          studyDate: session.studyDate,
+          generation,
+          scoredCount: history.length,
+          uniqueWordCount: order.length,
+          words,
+          ratings,
+        };
+      },
+    );
+
   const startNewConsolidationRound = trackAppWrite(async (id: string, generation: DataGeneration, requestId?: string) => {
     const key = requestId === undefined ? undefined : await repeatRequestKey(requestId, id);
     return runDataWrite(database, generation, startTables, async () => {
@@ -297,9 +429,11 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
   }
 
   return { ...candidateService, startConsolidationSession, getConsolidationSession, listResumableConsolidationSessions,
-    resumeConsolidationSession, rateConsolidation, getConsolidationSummary, startNewConsolidationRound, getConsolidationDailyStats };
+    resumeConsolidationSession, rateConsolidation, getConsolidationSummary, getConsolidationRoundReview,
+    startNewConsolidationRound, getConsolidationDailyStats };
 }
 
 export const { startConsolidationSession, getConsolidationSession, listResumableConsolidationSessions,
-  resumeConsolidationSession, rateConsolidation, getConsolidationSummary, startNewConsolidationRound, getConsolidationDailyStats } =
+  resumeConsolidationSession, rateConsolidation, getConsolidationSummary, getConsolidationRoundReview,
+  startNewConsolidationRound, getConsolidationDailyStats } =
   createConsolidationService(db);

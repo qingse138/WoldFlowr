@@ -1,10 +1,10 @@
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
-import { runDataWrite, type DataGeneration } from './data-generation';
+import { DataGenerationError, readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
 import { now } from '../lib/clock';
 import { createWordId, getWordSpelling } from '../lib/word-identity';
 import type {
-  RecallCard, SpellingCard, Wordbook, WordbookId, WordbookMember, WordId,
+  RecallCard, SpellingCard, Timestamp, Wordbook, WordbookId, WordbookMember, WordId,
 } from '../types';
 import {
   readExactContentIds, readSavedWordIds, readWordDetails, wordContentTables, wordDetailTables, wordIdentityTables,
@@ -42,6 +42,20 @@ export interface WordbookTransferResult {
   alreadyInDestination: number;
   missing: number;
   removed: number;
+}
+
+export interface WordWordbookMembership {
+  wordbookId: WordbookId;
+  name: string;
+  createdAt: Timestamp;
+  position: number;
+  isActive: boolean;
+}
+
+export interface WordWordbookList {
+  wordId: WordId;
+  generation: DataGeneration;
+  wordbooks: WordWordbookMembership[];
 }
 
 function cleanName(value: string): string {
@@ -266,15 +280,57 @@ export function createWordbookService(database: WordFlowDatabase) {
     return transferWordbookWords(sourceId, destinationId, wordIds, true, generation);
   }
 
+  async function listWordbooksForWord(
+    wordId: WordId,
+    expectedGeneration?: DataGeneration,
+  ): Promise<WordWordbookList> {
+    const spelling = typeof wordId === 'string' ? getWordSpelling(wordId) : '';
+    if (!spelling.trim() || createWordId(spelling) !== wordId) {
+      throw new WordbookError('invalid-input', 'Each word must have a valid WordId.');
+    }
+    return database.transaction('r', [database.runtimeState, settings, wordbooks, wordbookMembers], async () => {
+      const generation = await readDataGeneration(database);
+      if (expectedGeneration !== undefined && generation !== expectedGeneration) {
+        throw new DataGenerationError('generation-changed');
+      }
+      const [savedSettings, members] = await Promise.all([
+        readAppSettings(database),
+        wordbookMembers.where('wordId').equals(wordId).toArray(),
+      ]);
+      if (members.length === 0) {
+        return { wordId, generation, wordbooks: [] };
+      }
+      const bookIds = members.map((member) => member.wordbookId);
+      const books = await wordbooks.bulkGet(bookIds);
+      const list: WordWordbookMembership[] = [];
+      members.forEach((member, index) => {
+        const book = books[index];
+        if (!book) return;
+        list.push({
+          wordbookId: book.id,
+          name: book.name,
+          createdAt: book.createdAt,
+          position: member.position,
+          isActive: savedSettings.activeWordbookId === book.id,
+        });
+      });
+      list.sort((left, right) => {
+        if (left.isActive !== right.isActive) return left.isActive ? -1 : 1;
+        return left.createdAt - right.createdAt || left.wordbookId.localeCompare(right.wordbookId);
+      });
+      return { wordId, generation, wordbooks: list };
+    });
+  }
+
   return {
-    createWordbook, getWordbook, listWordbooks, renameWordbook, copyWordbook, deleteWordbook, getActiveWordbook,
+    createWordbook, getWordbook, listWordbooks, listWordbooksForWord, renameWordbook, copyWordbook, deleteWordbook, getActiveWordbook,
     setActiveWordbook, listWordbookWords, getWordbookStats, addWordbookWords, removeWordbookWords,
     copyWordbookWords, moveWordbookWords,
   };
 }
 
 export const {
-  createWordbook, getWordbook, listWordbooks, renameWordbook, copyWordbook, deleteWordbook, getActiveWordbook,
+  createWordbook, getWordbook, listWordbooks, listWordbooksForWord, renameWordbook, copyWordbook, deleteWordbook, getActiveWordbook,
   setActiveWordbook, listWordbookWords, getWordbookStats, addWordbookWords, removeWordbookWords,
   copyWordbookWords, moveWordbookWords,
 } = createWordbookService(db);

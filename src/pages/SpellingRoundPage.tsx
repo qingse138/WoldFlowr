@@ -2,11 +2,22 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
-import { formatDuration } from '../components/format';
+import { formatCount, formatDuration } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
 import { ProgressBar } from '../components/ProgressBar';
+import { ResponsivePanel } from '../components/ResponsivePanel';
+import { Sheet } from '../components/Sheet';
+import { Tag } from '../components/Tag';
 import {
-  describeSpellingError, formatSpellingAccuracy, reopenSpellingHome, spellingPath, spellingRatingLabels, type SpellingSetupLocation,
+  describeSpellingError,
+  formatSpellingAccuracy,
+  hintLabels,
+  promptLabels,
+  reopenSpellingHome,
+  spellingPath,
+  spellingRatingLabels,
+  spellingRoundPath,
+  type SpellingSetupLocation,
 } from '../components/spelling-ui';
 import practice from '../components/StudyPractice.module.css';
 import { useDataGeneration } from '../hooks/useDataGeneration';
@@ -15,10 +26,23 @@ import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefres
 import { DataGenerationError, type DataGeneration } from '../services/data-generation';
 import { getActiveDictionaryVersion } from '../services/dictionary-init';
 import {
-  getSpellingHint, getSpellingRoundSnapshot, leaveSpellingSession, resumeSpellingSession,
-  SpellingError, submitSpellingAnswer, type SpellingRoundSnapshot, type SpellingSessionView,
+  createSpellingRequestId,
+  getSpellingHint,
+  getSpellingRoundReview,
+  getSpellingRoundSnapshot,
+  leaveSpellingSession,
+  resumeSpellingSession,
+  SpellingError,
+  startSpellingSession,
+  submitSpellingAnswer,
+  type SpellingRoundReview,
+  type SpellingRoundSnapshot,
+  type SpellingSessionView,
 } from '../services/spelling-sessions';
+import type { StudyDate, WordbookId, WordId } from '../types';
+import type { SpellingPrompt } from '../types/spelling';
 import { SpellingAnswerFeedback, SpellingQuestionCard } from './SpellingPresentation';
+import { WordDetail } from './WordDetailPage';
 import styles from './SpellingPage.module.css';
 
 type FeedbackReference = {
@@ -68,6 +92,63 @@ function checkpoint(view: SpellingSessionView | undefined): string {
   return view?.current?.operationId ?? `${view?.state}:${view?.session.position}`;
 }
 
+type MistakeRetryIntent = {
+  requestId: string;
+  sessionId: string;
+  wordbookId: WordbookId;
+  studyDate: StudyDate;
+  generation: DataGeneration;
+  prompt: SpellingPrompt;
+  wordIds: WordId[];
+};
+
+function sameWordIds(left: readonly WordId[], right: readonly WordId[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
+}
+
+function getPracticeableIds(review: SpellingRoundReview, prompt: SpellingPrompt): WordId[] {
+  return review.mistakes
+    .filter(item => (prompt === 'dictation' ? item.canPracticeWithDictation : item.canPracticeWithTranslation))
+    .map(item => item.wordId);
+}
+
+function isMistakeIntentValidForReview(
+  intent: MistakeRetryIntent,
+  sessionId: string,
+  review: SpellingRoundReview,
+): boolean {
+  if (
+    intent.sessionId !== sessionId ||
+    intent.wordbookId !== review.wordbookId ||
+    intent.studyDate !== review.currentStudyDate ||
+    intent.generation !== review.generation ||
+    !review.wordbookExists ||
+    !review.isActiveWordbook
+  ) {
+    return false;
+  }
+  const currentIds = getPracticeableIds(review, intent.prompt);
+  return currentIds.length > 0 && sameWordIds(intent.wordIds, currentIds);
+}
+
+function sameMistakeIntent(
+  intent: MistakeRetryIntent | null,
+  sessionId: string,
+  review: SpellingRoundReview,
+  prompt: SpellingPrompt,
+  wordIds: readonly WordId[],
+): boolean {
+  if (!intent) return false;
+  return (
+    intent.sessionId === sessionId &&
+    intent.wordbookId === review.wordbookId &&
+    intent.studyDate === review.currentStudyDate &&
+    intent.generation === review.generation &&
+    intent.prompt === prompt &&
+    sameWordIds(intent.wordIds, wordIds)
+  );
+}
+
 export function SpellingRoundPage() {
   const { sessionId = '' } = useParams();
   return <SpellingRound key={sessionId} id={sessionId} />;
@@ -84,10 +165,33 @@ function SpellingRound({ id }: { id: string }) {
   const [readError, setReadError] = useState<string | null>(null);
   const [reading, setReading] = useState(true);
   const [writing, setWriting] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
+  const [mistakesSheetOpen, setMistakesSheetOpen] = useState(false);
+  const [detailWordId, setDetailWordId] = useState<WordId | null>(null);
+  const [roundReview, setRoundReview] = useState<SpellingRoundReview | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [mistakeRetryBusy, setMistakeRetryBusy] = useState(false);
+  const [mistakeRetryError, setMistakeRetryError] = useState<string | null>(null);
+  const [mistakeRetryPending, setMistakeRetryPending] = useState<MistakeRetryIntent | null>(null);
+  const listTrigger = useRef<HTMLButtonElement>(null);
   const active = useRef(true);
   const locked = useRef(false);
   const pendingRefresh = useRef(false);
   const readSequence = useRef(0);
+  const reviewSequence = useRef(0);
+  const readingRef = useRef(true);
+  const readErrorRef = useRef<string | null>(null);
+  const reviewLoadingRef = useRef(false);
+  const reviewErrorRef = useRef<string | null>(null);
+  const roundReviewRef = useRef<SpellingRoundReview | null>(null);
+  roundReviewRef.current = roundReview;
+  const listOpenRef = useRef(false);
+  listOpenRef.current = listOpen;
+  const inFlightMistakeRetryRef = useRef<{ intent: MistakeRetryIntent; epoch: number; runSeq: number } | null>(null);
+  const mistakeRetryPendingRef = useRef<MistakeRetryIntent | null>(null);
+  const mistakeRetryEpoch = useRef(0);
+  const mistakeRetryRunSeq = useRef(0);
   const [loadedDictVersion, setLoadedDictVersion] = useState<string | null | undefined>(undefined);
   const handledDictVersionRef = useRef<string | null | undefined>(undefined);
   const feedbackReference = useRef<FeedbackReference | null | undefined>(undefined);
@@ -103,15 +207,84 @@ function SpellingRound({ id }: { id: string }) {
   const shownFeedback = readError ? null : snapshot?.feedback;
   const savedAwaitingRead = notice?.kind === 'saved';
 
+  const invalidateMistakeRetry = useCallback(() => {
+    mistakeRetryEpoch.current++;
+    inFlightMistakeRetryRef.current = null;
+    mistakeRetryPendingRef.current = null;
+    setMistakeRetryPending(null);
+    setMistakeRetryError(null);
+    setMistakeRetryBusy(false);
+  }, []);
+
   useEffect(() => {
     active.current = true;
-    return () => { active.current = false; readSequence.current++; };
+    return () => {
+      active.current = false;
+      readSequence.current++;
+      reviewSequence.current++;
+      mistakeRetryEpoch.current++;
+      inFlightMistakeRetryRef.current = null;
+      mistakeRetryPendingRef.current = null;
+    };
   }, []);
+
+  const loadRoundReview = useCallback(async (preAllocatedSeq?: number) => {
+    if (expiredRef.current) return;
+    const seq = preAllocatedSeq ?? ++reviewSequence.current;
+    reviewLoadingRef.current = true;
+    reviewErrorRef.current = null;
+    setReviewLoading(true);
+    setReviewError(null);
+    try {
+      const next = await getSpellingRoundReview(id, generation);
+      if (!active.current || seq !== reviewSequence.current) return;
+      roundReviewRef.current = next;
+      setRoundReview(next);
+      reviewErrorRef.current = null;
+      setReviewError(null);
+
+      // Validate both in-flight launch intent and retryable pending intent outside React state updaters.
+      const inFlight = inFlightMistakeRetryRef.current;
+      const pending = mistakeRetryPendingRef.current;
+      const inFlightInvalid = inFlight !== null && !isMistakeIntentValidForReview(inFlight.intent, id, next);
+      const pendingInvalid = pending !== null && !isMistakeIntentValidForReview(pending, id, next);
+      if (inFlightInvalid || pendingInvalid) {
+        invalidateMistakeRetry();
+      }
+    } catch (error) {
+      if (!active.current || seq !== reviewSequence.current) return;
+      if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        expiredRef.current = true;
+        pendingRefresh.current = false;
+        invalidateMistakeRetry();
+        setNotice({ kind: 'expired', message: error.message });
+        setSnapshot(null);
+        roundReviewRef.current = null;
+        setRoundReview(null);
+        feedbackReference.current = null;
+        storeFeedbackReference(id, null);
+        readErrorRef.current = null;
+        setReadError(null);
+      } else {
+        const message = describeSpellingError(error);
+        reviewErrorRef.current = message;
+        setReviewError(message);
+      }
+    } finally {
+      if (seq === reviewSequence.current) {
+        reviewLoadingRef.current = false;
+        if (active.current) {
+          setReviewLoading(false);
+        }
+      }
+    }
+  }, [id, generation, invalidateMistakeRetry]);
 
   const read = useCallback(async () => {
     const request = ++readSequence.current;
     const reference = feedbackReference.current;
     pendingRefresh.current = false;
+    readingRef.current = true;
     setReading(true);
     setNotice(current => current?.kind === 'conflict' && current.synced ? { ...current, synced: false } : current);
     let dictVersionAtStart: string | null = null;
@@ -120,6 +293,7 @@ function SpellingRound({ id }: { id: string }) {
       const next = await getSpellingRoundSnapshot(id, generation, reference?.operationId);
       if (request !== readSequence.current) return;
       setLoadedDictVersion(dictVersionAtStart);
+      const nextFeedback = reference === feedbackReference.current ? next.feedback : null;
       if (reference === feedbackReference.current) {
         setSnapshot(next);
         if (reference && !next.feedback) {
@@ -129,6 +303,7 @@ function SpellingRound({ id }: { id: string }) {
       } else {
         setSnapshot({ ...next, feedback: null });
       }
+      readErrorRef.current = null;
       setReadError(null);
       setNotice(current => {
         if (current?.kind === 'saved') return null;
@@ -138,24 +313,47 @@ function SpellingRound({ id }: { id: string }) {
         }
         return current;
       });
+
+      // Seamlessly chain review refresh before releasing readingRef so there is zero gap
+      // between snapshot completion and review eligibility verification (P1-2).
+      const nextPendingReconciliation =
+        next.view.state === 'completed' && next.summary?.session.status === 'active';
+      const nextSummaryVisible = Boolean(!nextFeedback && next.summary && !nextPendingReconciliation);
+      if (nextSummaryVisible || listOpenRef.current) {
+        const reviewSeq = ++reviewSequence.current;
+        reviewLoadingRef.current = true;
+        reviewErrorRef.current = null;
+        setReviewLoading(true);
+        setReviewError(null);
+        void loadRoundReview(reviewSeq);
+      }
     } catch (error) {
       if (request !== readSequence.current) return;
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         expiredRef.current = true;
         pendingRefresh.current = false;
+        invalidateMistakeRetry();
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
+        roundReviewRef.current = null;
+        setRoundReview(null);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
+        readErrorRef.current = null;
         setReadError(null);
       } else {
         setLoadedDictVersion(prev => (prev === undefined ? dictVersionAtStart : prev));
-        setReadError(describeSpellingError(error));
+        const message = describeSpellingError(error);
+        readErrorRef.current = message;
+        setReadError(message);
       }
     } finally {
-      if (request === readSequence.current) setReading(false);
+      if (request === readSequence.current) {
+        readingRef.current = false;
+        if (active.current) setReading(false);
+      }
     }
-  }, [id, generation]);
+  }, [id, generation, invalidateMistakeRetry, loadRoundReview]);
 
   const refresh = useCallback(() => {
     if (expiredRef.current || expired) return;
@@ -167,9 +365,9 @@ function SpellingRound({ id }: { id: string }) {
   }, [read, expired]);
 
   const refreshState: StudyRefreshState = view
-    ? view.state === 'ready' || view.state === 'quota-reached'
+    ? view.state === 'ready' || view.state === 'quota-reached' || view.state === 'completed'
       ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
-      : view.state === 'completed' || view.state === 'book-deleted'
+      : view.state === 'book-deleted'
         ? { status: 'ready', studyDate: view.currentStudyDate }
         : { status: 'unmatched' }
     : readError
@@ -198,6 +396,15 @@ function SpellingRound({ id }: { id: string }) {
 
   function continueAfterFeedback() {
     saveFeedbackReference(null);
+    const willShowSummary = Boolean(snapshot?.summary && !pendingReconciliation);
+    if (willShowSummary) {
+      const reviewSeq = ++reviewSequence.current;
+      reviewLoadingRef.current = true;
+      reviewErrorRef.current = null;
+      setReviewLoading(true);
+      setReviewError(null);
+      void loadRoundReview(reviewSeq);
+    }
     setSnapshot(current => current && { ...current, feedback: null });
   }
 
@@ -223,10 +430,14 @@ function SpellingRound({ id }: { id: string }) {
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         expiredRef.current = true;
         pendingRefresh.current = false;
+        invalidateMistakeRetry();
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
+        roundReviewRef.current = null;
+        setRoundReview(null);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
+        readErrorRef.current = null;
         setReadError(null);
       } else if (error instanceof SpellingError &&
         (error.code === 'stale-operation' || error.code === 'quota-reached' || error.code === 'session-not-found')) {
@@ -269,21 +480,169 @@ function SpellingRound({ id }: { id: string }) {
 
   const summary = snapshot?.summary;
   const pendingReconciliation = view?.state === 'completed' && summary?.session.status === 'active';
+  const isSummaryVisible = Boolean(!shownFeedback && summary && !pendingReconciliation);
   const completionLabel = view?.state === 'completed' ? '查看总结' : '继续下一题';
   const staleNotice = notice?.kind === 'conflict';
 
+  const closeList = () => setListOpen(false);
+  const openList = () => {
+    setListOpen(true);
+    if (!expiredRef.current && view) {
+      const reviewSeq = ++reviewSequence.current;
+      reviewLoadingRef.current = true;
+      reviewErrorRef.current = null;
+      setReviewLoading(true);
+      setReviewError(null);
+      void loadRoundReview(reviewSeq);
+    }
+  };
+
+  async function startMistakeRetry(targetPrompt: SpellingPrompt, targetWordIds: WordId[]) {
+    const currentReview = roundReviewRef.current;
+    if (
+      !currentReview ||
+      inFlightMistakeRetryRef.current !== null ||
+      locked.current ||
+      expiredRef.current ||
+      expired ||
+      readingRef.current ||
+      readErrorRef.current !== null ||
+      reviewLoadingRef.current ||
+      reviewErrorRef.current !== null ||
+      !currentReview.wordbookExists ||
+      !currentReview.isActiveWordbook ||
+      targetWordIds.length === 0
+    ) {
+      return;
+    }
+
+    const latestPracticeableIds = getPracticeableIds(currentReview, targetPrompt);
+    if (!sameWordIds(latestPracticeableIds, targetWordIds)) {
+      return;
+    }
+
+    const existingPending = mistakeRetryPendingRef.current;
+    const intent: MistakeRetryIntent = sameMistakeIntent(
+      existingPending,
+      id,
+      currentReview,
+      targetPrompt,
+      targetWordIds,
+    )
+      ? existingPending!
+      : {
+          requestId: createSpellingRequestId(),
+          sessionId: id,
+          wordbookId: currentReview.wordbookId,
+          studyDate: currentReview.currentStudyDate,
+          generation: currentReview.generation,
+          prompt: targetPrompt,
+          wordIds: [...targetWordIds],
+        };
+
+    const myEpoch = mistakeRetryEpoch.current;
+    const myRunSeq = ++mistakeRetryRunSeq.current;
+    inFlightMistakeRetryRef.current = { intent, epoch: myEpoch, runSeq: myRunSeq };
+    setMistakeRetryBusy(true);
+    setMistakeRetryError(null);
+    try {
+      const nextView = await startSpellingSession(
+        {
+          prompt: intent.prompt,
+          selection: 'manual',
+          wordIds: intent.wordIds,
+          requestId: intent.requestId,
+          wordbookId: intent.wordbookId,
+          studyDate: intent.studyDate,
+        },
+        intent.generation,
+      );
+      if (!active.current || myEpoch !== mistakeRetryEpoch.current) return;
+      if (nextView) {
+        mistakeRetryPendingRef.current = null;
+        setMistakeRetryPending(null);
+        setMistakesSheetOpen(false);
+        feedbackReference.current = null;
+        storeFeedbackReference(id, null);
+        void navigate(spellingRoundPath(nextView.session.id), { replace: true, state: { entry: location?.entry } });
+      } else {
+        mistakeRetryPendingRef.current = null;
+        setMistakeRetryPending(null);
+        setMistakeRetryError('当前没有可重练的错词，请重新核对本轮错词状态。');
+        void loadRoundReview();
+      }
+    } catch (error) {
+      if (!active.current || myEpoch !== mistakeRetryEpoch.current) return;
+      if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        expiredRef.current = true;
+        pendingRefresh.current = false;
+        invalidateMistakeRetry();
+        setNotice({ kind: 'expired', message: error.message });
+        setSnapshot(null);
+        roundReviewRef.current = null;
+        setRoundReview(null);
+        feedbackReference.current = null;
+        storeFeedbackReference(id, null);
+        readErrorRef.current = null;
+        setReadError(null);
+      } else if (error instanceof SpellingError && error.code !== 'settings-changed') {
+        mistakeRetryPendingRef.current = null;
+        setMistakeRetryPending(null);
+        setMistakeRetryError(describeSpellingError(error));
+        void read();
+      } else {
+        mistakeRetryPendingRef.current = intent;
+        setMistakeRetryPending(intent);
+        setMistakeRetryError(`启动错词重练失败，可重试。 ${describeSpellingError(error)}`);
+      }
+    } finally {
+      if (inFlightMistakeRetryRef.current?.runSeq === myRunSeq) {
+        inFlightMistakeRetryRef.current = null;
+        if (active.current) setMistakeRetryBusy(false);
+      }
+    }
+  }
+
   const progressText = view
-    ? !shownFeedback && summary && !pendingReconciliation
+    ? isSummaryVisible
       ? '拼写总结'
       : `${Math.min(view.session.position + Number(view.state === 'ready' && !shownFeedback), view.session.queue.length)} / ${view.session.queue.length} 题`
     : '拼写练习';
+
+  const mistakes = roundReview?.mistakes ?? [];
+  const defaultRetryPrompt: SpellingPrompt = roundReview?.prompt ?? 'translation';
+  const defaultPracticeableIds = mistakes
+    .filter(item => defaultRetryPrompt === 'dictation' ? item.canPracticeWithDictation : item.canPracticeWithTranslation)
+    .map(item => item.wordId);
+  const dictationPracticeableIds = mistakes
+    .filter(item => item.canPracticeWithDictation)
+    .map(item => item.wordId);
+  const removedMistakeCount = mistakes.filter(item => roundReview?.wordbookExists && !item.inWordbook).length;
+  const unresolvedMistakeCount = mistakes.filter(item => item.inWordbook && !item.resolved).length;
+  const missingTranslationMistakeCount =
+    defaultRetryPrompt === 'translation'
+      ? mistakes.filter(item => item.inWordbook && item.resolved && !item.canPracticeWithTranslation).length
+      : 0;
+  const currentUnansweredWordId = view?.state === 'ready' && !shownFeedback ? view.current.wordId : null;
 
   return <div className={practice.workspace}>
     <div className={practice.lesson}>
       <header className={practice.lessonHeader}>
         <Button compact variant="plain" aria-label="退出练习" disabled={busy || savedAwaitingRead || notice?.kind === 'retry'} onClick={exit}>‹ 退出</Button>
         <span className={practice.lessonHeaderProgress}>{progressText}</span>
-        <span className={practice.lessonHeaderSpacer} aria-hidden="true" />
+        {view && !isSummaryVisible ? (
+          <button
+            ref={listTrigger}
+            type="button"
+            className={practice.toggle}
+            onClick={() => (listOpen ? closeList() : openList())}
+            aria-expanded={listOpen}
+          >
+            {listOpen ? '收起词表' : '已答'}
+          </button>
+        ) : (
+          <span className={practice.lessonHeaderSpacer} aria-hidden="true" />
+        )}
       </header>
       <div className={`${practice.page} ${styles.round}`}>
       {notice && notice.kind !== 'saved' && <InlineMessage tone="error">
@@ -339,7 +698,7 @@ function SpellingRound({ id }: { id: string }) {
           key: checkpoint(view), run: async () => { await resumeSpellingSession(id, view.generation); },
         })}>结束本轮并查看总结</Button>
       </Card>}
-      {!shownFeedback && summary && !pendingReconciliation && <Card className={styles.stack}>
+      {isSummaryVisible && summary && <Card className={styles.stack}>
         <h2 className={styles.heading}>拼写总结</h2>
         {view?.state === 'book-deleted' && <InlineMessage tone="warning">原单词本已删除，已提交的评分仍保留。</InlineMessage>}
         <p>已评分 {summary.scoredCount} 题 · {summary.uniqueWordCount} 个不同单词</p>
@@ -350,12 +709,268 @@ function SpellingRound({ id }: { id: string }) {
             {spellingRatingLabels[rating as keyof typeof spellingRatingLabels]}：{count}
           </li>)}
         </ul>
+
+        <section className={styles.reviewSection} aria-label="本轮错词">
+          <h3 className={styles.subHeading}>本轮错词</h3>
+          {reviewError ? (
+            <div className={styles.stack}>
+              <InlineMessage tone="error">本轮错词读取失败：{reviewError}</InlineMessage>
+              <Button variant="secondary" compact disabled={reviewLoading} onClick={() => void loadRoundReview()}>
+                重新读取本轮错词
+              </Button>
+            </div>
+          ) : reviewLoading && !roundReview ? (
+            <p role="status" className={styles.reviewHint}>正在读取本轮错词记录…</p>
+          ) : roundReview && roundReview.uniqueMistakeWordCount === 0 ? (
+            <p className={styles.reviewHint}>本轮零拼错，全部答对！</p>
+          ) : roundReview ? (
+            <div className={styles.stack}>
+              <p className={styles.reviewSummaryText}>
+                本轮拼错 {formatCount(roundReview.uniqueMistakeWordCount)} 个单词
+                {roundReview.totalMistakeReviewCount > roundReview.uniqueMistakeWordCount
+                  ? `（共 ${formatCount(roundReview.totalMistakeReviewCount)} 次拼错）`
+                  : ''}
+              </p>
+
+              {!roundReview.wordbookExists ? (
+                <InlineMessage tone="warning">
+                  原单词本已删除，可继续查看本轮错词历史，无法直接重练。
+                </InlineMessage>
+              ) : !roundReview.isActiveWordbook ? (
+                <InlineMessage tone="warning">
+                  当前学习词本已切换（原词本：{roundReview.wordbookName ?? '原词本'}）。如需重练本轮错词，请先切回原词本。
+                </InlineMessage>
+              ) : defaultPracticeableIds.length < roundReview.uniqueMistakeWordCount ? (
+                <InlineMessage tone="info">
+                  本轮错词共 {formatCount(roundReview.uniqueMistakeWordCount)} 个，当前可按
+                  {promptLabels[defaultRetryPrompt]}重练 {formatCount(defaultPracticeableIds.length)} 个
+                  （{[
+                    removedMistakeCount > 0 ? `${formatCount(removedMistakeCount)} 个已移出原词本` : '',
+                    unresolvedMistakeCount > 0 ? `${formatCount(unresolvedMistakeCount)} 个词条无法解析` : '',
+                    missingTranslationMistakeCount > 0 ? `${formatCount(missingTranslationMistakeCount)} 个缺少中文释义` : '',
+                  ].filter(Boolean).join('、')}，已排除）。
+                </InlineMessage>
+              ) : null}
+
+              {mistakeRetryError && (
+                <InlineMessage tone="error">{mistakeRetryError}</InlineMessage>
+              )}
+
+              <div className={styles.actions}>
+                <Button
+                  variant="secondary"
+                  disabled={blocked || mistakeRetryBusy}
+                  onClick={() => setMistakesSheetOpen(true)}
+                >
+                  查看本轮错词（{formatCount(roundReview.uniqueMistakeWordCount)}）
+                </Button>
+
+                {roundReview.wordbookExists && roundReview.isActiveWordbook && defaultPracticeableIds.length > 0 && (
+                  <Button
+                    busy={mistakeRetryBusy}
+                    disabled={blocked || reading || reviewLoading || Boolean(reviewError) || mistakeRetryBusy}
+                    onClick={() => void startMistakeRetry(defaultRetryPrompt, defaultPracticeableIds)}
+                  >
+                    {sameMistakeIntent(mistakeRetryPending, id, roundReview, defaultRetryPrompt, defaultPracticeableIds)
+                      ? `重试重练本轮错词（${formatCount(defaultPracticeableIds.length)} 词）`
+                      : `重练本轮错词（${formatCount(defaultPracticeableIds.length)} 词）`}
+                  </Button>
+                )}
+
+                {roundReview.wordbookExists &&
+                  roundReview.isActiveWordbook &&
+                  defaultRetryPrompt === 'translation' &&
+                  dictationPracticeableIds.length > defaultPracticeableIds.length && (
+                    <Button
+                      variant="secondary"
+                      busy={mistakeRetryBusy}
+                      disabled={blocked || reading || reviewLoading || Boolean(reviewError) || mistakeRetryBusy}
+                      onClick={() => void startMistakeRetry('dictation', dictationPracticeableIds)}
+                    >
+                      改用英文听写重练（{formatCount(dictationPracticeableIds.length)} 词）
+                    </Button>
+                  )}
+
+                {mistakeRetryPending && (
+                  <Button
+                    variant="plain"
+                    disabled={mistakeRetryBusy}
+                    onClick={() => {
+                      invalidateMistakeRetry();
+                      void loadRoundReview();
+                    }}
+                  >
+                    取消重试
+                  </Button>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </section>
+
         <div className={styles.actions}>
-          <Button disabled={blocked} onClick={() => backToSetup(true)}>开始新一轮</Button>
-          <Button variant="secondary" disabled={blocked} onClick={() => backToSetup()}>返回拼写</Button>
+          <Button disabled={blocked || mistakeRetryBusy} onClick={() => backToSetup(true)}>开始新一轮</Button>
+          <Button variant="secondary" disabled={blocked || mistakeRetryBusy} onClick={() => backToSetup()}>返回拼写</Button>
         </div>
       </Card>}
       </div>
     </div>
+
+    {view && !isSummaryVisible && listOpen && (
+      <>
+        <div data-panel-scrim="" className={practice.scrim} onClick={closeList} />
+        <ResponsivePanel
+          className={practice.roundList}
+          label="本轮已答词表"
+          trigger={listTrigger}
+          onClose={closeList}
+        >
+          <div className={practice.progressTop}>
+            <h2>本轮已答词表</h2>
+            <Button variant="plain" compact onClick={closeList}>
+              关闭
+            </Button>
+          </div>
+
+          {reviewError ? (
+            <div className={styles.stack}>
+              <InlineMessage tone="error">已答词表读取失败：{reviewError}</InlineMessage>
+              <Button variant="secondary" compact disabled={reviewLoading} onClick={() => void loadRoundReview()}>
+                重新读取
+              </Button>
+            </div>
+          ) : reviewLoading && !roundReview ? (
+            <p role="status" className={practice.roundListHint}>正在读取本轮已答词表…</p>
+          ) : !roundReview || roundReview.answered.length === 0 ? (
+            <p className={practice.roundListHint}>
+              本轮还没有已提交的答题记录。提交答案后会显示在这里。
+            </p>
+          ) : (
+            <>
+              <p className={practice.roundListHint}>
+                已真实提交 {formatCount(roundReview.totalReviewCount)} 次 ·{' '}
+                {formatCount(roundReview.uniqueAnsweredCount)} 个不同单词
+              </p>
+              <ul className={practice.answeredList} aria-label="本轮已答记录">
+                {[...roundReview.answered].reverse().map(item => {
+                  const maskedAsCurrent = currentUnansweredWordId === item.wordId;
+                  return (
+                    <li key={item.reviewId} className={practice.answeredItem}>
+                      <div className={practice.answeredItemHead}>
+                        <span className={practice.answeredWord}>
+                          {maskedAsCurrent
+                            ? '当前待答词（提交后可查看）'
+                            : item.word ?? '词条内容暂不可用'}
+                        </span>
+                        <div className={practice.badges}>
+                          <Tag tone={item.rating === 'Again' ? 'warning' : 'primary'}>
+                            {item.rating === 'Again' ? '拼错' : item.rating === 'Hard' ? '提示后对' : '无提示对'}
+                          </Tag>
+                          {!maskedAsCurrent && (
+                            <Button
+                              variant="plain"
+                              compact
+                              onClick={() => setDetailWordId(item.wordId)}
+                            >
+                              查看词条
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                      {!maskedAsCurrent && (
+                        <>
+                          <p className={practice.roundListHint}>
+                            {[
+                              item.prompt ? promptLabels[item.prompt] : '',
+                              item.hintsUsed.length > 0
+                                ? `使用提示：${item.hintsUsed.map(h => hintLabels[h]).join('、')}`
+                                : '未使用提示',
+                              !item.inWordbook ? '已移出原词本（保留历史）' : '',
+                              !item.resolved ? '词条缺失（保留评分历史）' : '',
+                            ].filter(Boolean).join(' · ')}
+                          </p>
+                          {item.translation && (
+                            <p className={practice.briefMeaning}>{item.translation}</p>
+                          )}
+                        </>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+          <p className={practice.roundListHint}>未作答题目不会在此提前展示。</p>
+        </ResponsivePanel>
+      </>
+    )}
+
+    <Sheet
+      open={mistakesSheetOpen}
+      title="本轮错词"
+      onClose={() => setMistakesSheetOpen(false)}
+    >
+      {roundReview && roundReview.mistakes.length > 0 ? (
+        <div className={styles.stack}>
+          <p className={styles.reviewHint}>
+            共 {formatCount(roundReview.uniqueMistakeWordCount)} 个错词（共{' '}
+            {formatCount(roundReview.totalMistakeReviewCount)} 次拼错）。不默认展示错误拼写输入。
+          </p>
+          <ul className={practice.answeredList} aria-label="本轮错词列表">
+            {roundReview.mistakes.map(item => (
+              <li key={item.wordId} className={practice.answeredItem}>
+                <div className={practice.answeredItemHead}>
+                  <span className={practice.answeredWord}>
+                    {item.word ?? '词条内容暂不可用'}
+                  </span>
+                  <div className={practice.badges}>
+                    <Tag tone="warning">拼错 {formatCount(item.againCount)} 次</Tag>
+                    {item.latestRating !== 'Again' && (
+                      <Tag tone="primary">后续答对</Tag>
+                    )}
+                    {!item.inWordbook && (
+                      <Tag>已移出原词本</Tag>
+                    )}
+                    <Button
+                      variant="plain"
+                      compact
+                      onClick={() => setDetailWordId(item.wordId)}
+                    >
+                      查看词条
+                    </Button>
+                  </div>
+                </div>
+                {item.phonetic && (
+                  <p className={practice.roundListHint}>/{item.phonetic}/</p>
+                )}
+                {item.translation ? (
+                  <p className={practice.briefMeaning}>{item.translation}</p>
+                ) : !item.resolved ? (
+                  <p className={practice.roundListHint}>词条内容暂不可用（保留评分历史）。</p>
+                ) : (
+                  <p className={practice.roundListHint}>暂无中文释义。</p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p className={styles.reviewHint}>本轮没有拼错单词。</p>
+      )}
+    </Sheet>
+
+    <Sheet
+      open={detailWordId !== null}
+      title="词条详情"
+      onClose={() => setDetailWordId(null)}
+    >
+      {detailWordId && (
+        <WordDetail
+          validWordId={detailWordId}
+          hideNavBar
+          onClose={() => setDetailWordId(null)}
+        />
+      )}
+    </Sheet>
   </div>;
 }

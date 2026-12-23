@@ -11,13 +11,13 @@ import {
 } from '../lib/spelling';
 import { studyDateAt } from '../lib/study-day';
 import { getWordSpelling } from '../lib/word-identity';
-import type { AppSettings, SpellingReview, StudyDate, WordbookId, WordId } from '../types';
+import type { AppSettings, SpellingRating, SpellingReview, StudyDate, Timestamp, WordbookId, WordId } from '../types';
 import {
-  spellingHintKinds, type SpellingHintKind, type SpellingRequest, type SpellingSession, type SpellingTrainingOptions,
+  spellingHintKinds, type SpellingHintKind, type SpellingPrompt, type SpellingRequest, type SpellingSession, type SpellingTrainingOptions,
   type WordPronunciation,
 } from '../types/spelling';
 import { DataGenerationError, readDataGeneration, runDataWrite, type DataGeneration } from './data-generation';
-import { readBriefWordTranslations, wordContentTables } from './dictionary-data';
+import { readBriefWordTranslations, readWordSummaries, wordContentTables } from './dictionary-data';
 import { readAppSettings } from './settings';
 import {
   createSpellingQueueService, isDailySpellingCandidate, readSpellingDay, selectSpellingWords, spellingDayTables,
@@ -71,6 +71,59 @@ export interface SpellingRoundSnapshot {
   view: SpellingSessionView;
   summary: SpellingSummary | null;
   feedback: Awaited<ReturnType<typeof submitSpellingAnswer>> | null;
+}
+
+export interface SpellingRoundAnsweredItem {
+  reviewId: string;
+  wordId: WordId;
+  word: string | null;
+  phonetic: string;
+  translation: string;
+  resolved: boolean;
+  rating: SpellingRating;
+  reviewedAt: Timestamp;
+  studyDate: StudyDate;
+  position: number | null;
+  prompt: SpellingPrompt | null;
+  hintsUsed: SpellingHintKind[];
+  source: 'daily' | 'selected' | null;
+  inWordbook: boolean;
+}
+
+export interface SpellingRoundMistakeItem {
+  wordId: WordId;
+  word: string | null;
+  phonetic: string;
+  translation: string;
+  resolved: boolean;
+  againCount: number;
+  reviewCount: number;
+  latestRating: SpellingRating;
+  ratings: SpellingRating[];
+  firstAgainAt: Timestamp;
+  lastReviewedAt: Timestamp;
+  inWordbook: boolean;
+  canPracticeWithTranslation: boolean;
+  canPracticeWithDictation: boolean;
+}
+
+export interface SpellingRoundReview {
+  sessionId: string;
+  wordbookId: WordbookId;
+  wordbookName: string | null;
+  wordbookExists: boolean;
+  isActiveWordbook: boolean;
+  studyDate: StudyDate;
+  currentStudyDate: StudyDate;
+  generation: DataGeneration;
+  sessionStatus: SpellingSession['status'];
+  prompt: SpellingPrompt;
+  totalReviewCount: number;
+  uniqueAnsweredCount: number;
+  totalMistakeReviewCount: number;
+  uniqueMistakeWordCount: number;
+  answered: SpellingRoundAnsweredItem[];
+  mistakes: SpellingRoundMistakeItem[];
 }
 
 export function createSpellingRequestId() {
@@ -313,11 +366,170 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
       return summarizeSession(session, await reviewsInSession(id).toArray());
     });
 
+  const getSpellingRoundReview = (
+    id: string,
+    expectedGeneration?: DataGeneration,
+  ): Promise<SpellingRoundReview> =>
+    database.transaction(
+      'r',
+      [
+        database.runtimeState,
+        database.settings,
+        database.wordbooks,
+        database.wordbookMembers,
+        database.learningSessions,
+        database.spellingReviews,
+        ...wordContentTables(database),
+      ],
+      async () => {
+        const generation = await readDataGeneration(database);
+        if (expectedGeneration !== undefined && generation !== expectedGeneration) {
+          throw new DataGenerationError('generation-changed');
+        }
+        const session = await requireSession(id);
+        const { settings, studyDate: currentStudyDate } = await context();
+        const [wordbook, rawReviews] = await Promise.all([
+          database.wordbooks.get(session.wordbookId),
+          reviewsInSession(id).toArray(),
+        ]);
+        const wordbookExists = Boolean(wordbook);
+        const isActiveWordbook = wordbookExists && settings.activeWordbookId === session.wordbookId;
+        const prompt: SpellingPrompt =
+          session.spelling?.request?.prompt ??
+          (session.spellingMode === 'dictation' ? 'dictation' : 'translation');
+
+        const sortedReviews = [...rawReviews].sort((left, right) => {
+          const leftPos = left.submission?.position;
+          const rightPos = right.submission?.position;
+          if (leftPos !== undefined && rightPos !== undefined && leftPos !== rightPos) {
+            return leftPos - rightPos;
+          }
+          if (left.reviewedAt !== right.reviewedAt) return left.reviewedAt - right.reviewedAt;
+          return left.id < right.id ? -1 : Number(left.id > right.id);
+        });
+
+        const uniqueWordIds = [...new Set(sortedReviews.map(row => row.wordId))];
+        const [summaries, memberRows] = await Promise.all([
+          readWordSummaries(database, uniqueWordIds),
+          wordbookExists && uniqueWordIds.length > 0
+            ? database.wordbookMembers.bulkGet(uniqueWordIds.map(wordId => [session.wordbookId, wordId]))
+            : Promise.resolve([]),
+        ]);
+        const memberSet = new Set<WordId>();
+        memberRows.forEach((member, index) => {
+          if (member) memberSet.add(uniqueWordIds[index]);
+        });
+
+        const answered: SpellingRoundAnsweredItem[] = sortedReviews.map(row => {
+          const info = summaries.get(row.wordId);
+          return {
+            reviewId: row.id,
+            wordId: row.wordId,
+            word: info?.word ?? null,
+            phonetic: info?.phonetic ?? '',
+            translation: info?.translation ?? '',
+            resolved: info?.resolved ?? false,
+            rating: row.rating,
+            reviewedAt: row.reviewedAt,
+            studyDate: row.studyDate,
+            position: row.submission?.position ?? null,
+            prompt: session.spelling?.request?.prompt ??
+              (session.spellingMode === 'dictation' ? 'dictation' : session.spellingMode === 'translation' ? 'translation' : null),
+            hintsUsed: row.submission ? [...row.submission.hintsUsed] : [],
+            source: row.submission?.source ?? null,
+            inWordbook: memberSet.has(row.wordId),
+          };
+        });
+
+        let totalMistakeReviewCount = 0;
+        const mistakeOrder: WordId[] = [];
+        const wordAggregate = new Map<WordId, {
+          againCount: number;
+          reviewCount: number;
+          latestRating: SpellingRating;
+          ratings: SpellingRating[];
+          firstAgainAt: Timestamp | null;
+          lastReviewedAt: Timestamp;
+        }>();
+
+        for (const row of sortedReviews) {
+          let entry = wordAggregate.get(row.wordId);
+          if (!entry) {
+            entry = {
+              againCount: 0,
+              reviewCount: 0,
+              latestRating: row.rating,
+              ratings: [],
+              firstAgainAt: null,
+              lastReviewedAt: row.reviewedAt,
+            };
+            wordAggregate.set(row.wordId, entry);
+          }
+          entry.reviewCount += 1;
+          entry.latestRating = row.rating;
+          entry.ratings.push(row.rating);
+          entry.lastReviewedAt = Math.max(entry.lastReviewedAt, row.reviewedAt);
+          if (row.rating === 'Again') {
+            totalMistakeReviewCount += 1;
+            entry.againCount += 1;
+            if (entry.firstAgainAt === null) {
+              entry.firstAgainAt = row.reviewedAt;
+              mistakeOrder.push(row.wordId);
+            }
+          }
+        }
+
+        const mistakes: SpellingRoundMistakeItem[] = mistakeOrder.map(wordId => {
+          const agg = wordAggregate.get(wordId)!;
+          const info = summaries.get(wordId);
+          const resolved = info?.resolved ?? false;
+          const translation = info?.translation ?? '';
+          const inWordbook = memberSet.has(wordId);
+          return {
+            wordId,
+            word: info?.word ?? null,
+            phonetic: info?.phonetic ?? '',
+            translation,
+            resolved,
+            againCount: agg.againCount,
+            reviewCount: agg.reviewCount,
+            latestRating: agg.latestRating,
+            ratings: agg.ratings,
+            firstAgainAt: agg.firstAgainAt!,
+            lastReviewedAt: agg.lastReviewedAt,
+            inWordbook,
+            canPracticeWithTranslation: wordbookExists && inWordbook && resolved && translation.length > 0,
+            canPracticeWithDictation: wordbookExists && inWordbook && resolved,
+          };
+        });
+
+        return {
+          sessionId: session.id,
+          wordbookId: session.wordbookId,
+          wordbookName: wordbook?.name ?? null,
+          wordbookExists,
+          isActiveWordbook,
+          studyDate: session.studyDate,
+          currentStudyDate,
+          generation,
+          sessionStatus: session.status,
+          prompt,
+          totalReviewCount: sortedReviews.length,
+          uniqueAnsweredCount: uniqueWordIds.length,
+          totalMistakeReviewCount,
+          uniqueMistakeWordCount: mistakes.length,
+          answered,
+          mistakes,
+        };
+      },
+    );
+
   return { ...queue, startSpellingSession, getSpellingSession, getSpellingRoundSnapshot, getSpellingHint, submitSpellingAnswer,
-    resumeSpellingSession, leaveSpellingSession: resumeSpellingSession, listResumableSpellingSessions, getSpellingSummary };
+    resumeSpellingSession, leaveSpellingSession: resumeSpellingSession, listResumableSpellingSessions, getSpellingSummary,
+    getSpellingRoundReview };
 }
 
 export const { startSpellingSession, getSpellingSession, getSpellingRoundSnapshot, getSpellingHint, submitSpellingAnswer, resumeSpellingSession,
-  leaveSpellingSession, listResumableSpellingSessions, getSpellingSummary } = createSpellingSessionService(db);
+  leaveSpellingSession, listResumableSpellingSessions, getSpellingSummary, getSpellingRoundReview } = createSpellingSessionService(db);
 export { getDailySpellingPlan, getSpellingCandidates, updateDailySpellingPlan } from './spelling-queue';
 export { getSpellingStatistics } from './spelling-stats';

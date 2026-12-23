@@ -11,6 +11,9 @@ import {
   type ShardEntry,
 } from '../db/dictionary-import';
 import { db } from '../db/instance';
+import { createLocalDictionaryStatsService, type LocalDictionaryStats } from './dictionary-local-stats';
+
+export { createLocalDictionaryStatsService, getLocalDictionaryStats, type LocalDictionaryStats } from './dictionary-local-stats';
 
 interface ShardDescriptor {
   id: string;
@@ -249,6 +252,12 @@ export function createDictionaryInitializer(
     }
   }
 
+  const localStatsService = createLocalDictionaryStatsService(database);
+
+  function getLocalStats(): Promise<LocalDictionaryStats> {
+    return localStatsService.getLocalDictionaryStats();
+  }
+
   function subscribeAvailability(listener: (value: Readonly<DictionaryAvailability>) => void): () => void {
     let last: Readonly<DictionaryAvailability> = Object.freeze({ status: 'checking', activeVersion: null });
     notify(listener, last);
@@ -430,7 +439,7 @@ export function createDictionaryInitializer(
     return inFlight;
   }
 
-  return { initialize, subscribe, getActiveVersion, getAvailability, subscribeAvailability };
+  return { initialize, subscribe, getActiveVersion, getAvailability, subscribeAvailability, getLocalStats };
 }
 
 const dictionaryInitializer = createDictionaryInitializer(db);

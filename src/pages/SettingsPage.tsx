@@ -185,7 +185,7 @@ function SoundSettingsPanel({
 
 export function SettingsPage() {
   const { settings, error: settingsError, update } = useSettings();
-  const { progress, view, retry } = useDictionaryStatus();
+  const { progress, view, retry, ensureLocalEntryCount, retryLocalEntryCount } = useDictionaryStatus();
   const speech = useSpeech();
   const storagePersistence = useStoragePersistence();
   const { showToast } = useToast();
@@ -233,6 +233,12 @@ export function SettingsPage() {
   }, []);
 
   useStudyRefresh(refreshPlan);
+
+  useEffect(() => {
+    if (view.localReady) {
+      ensureLocalEntryCount();
+    }
+  }, [view.localReady, view.activeVersion, ensureLocalEntryCount]);
 
   const currentTheme = settings?.theme ?? 'system';
   const currentAccent: Accent = settings?.pronunciation ?? 'en-GB';
@@ -404,15 +410,23 @@ export function SettingsPage() {
     dictSummaryText = '首次初始化失败';
     dictSummaryTone = 'danger';
   } else if (view.localReady) {
+    const countSuffix =
+      view.knownTotalEntries !== null ? ` · ${formatCount(view.knownTotalEntries)} 词条` : '';
     if (view.updatingNewVersion) {
-      dictSummaryText = '本地可用 · 更新中';
+      dictSummaryText =
+        view.knownTotalEntries !== null
+          ? `本地可用（${formatCount(view.knownTotalEntries)} 词条）· 更新中`
+          : '本地可用 · 更新中';
     } else if (view.updateFailed) {
-      dictSummaryText = '本地可用 · 更新检查失败';
+      dictSummaryText = `本地可用${countSuffix} · 更新检查失败`;
       dictSummaryTone = 'warning';
     } else if (view.superseded) {
-      dictSummaryText = '本地可用 · 他页已更新';
+      dictSummaryText = `本地可用${countSuffix} · 他页已更新`;
     } else if (view.knownTotalEntries !== null) {
       dictSummaryText = `本地可用 · ${formatCount(view.knownTotalEntries)} 词条`;
+    } else if (view.localEntryCountStatus === 'error') {
+      dictSummaryText = '本地可用 · 词条数读取失败';
+      dictSummaryTone = 'warning';
     } else {
       dictSummaryText = '本地可用';
     }
@@ -847,11 +861,17 @@ export function SettingsPage() {
                       </div>
                     )}
 
-                    {view.knownTotalEntries !== null && (
+                    {view.localReady && (
                       <div className={styles.infoItem}>
                         <span className={styles.infoLabel}>词条数量</span>
                         <span className={styles.infoValue}>
-                          {formatCount(view.knownTotalEntries)} 条
+                          {view.knownTotalEntries !== null
+                            ? `${formatCount(view.knownTotalEntries)} 条`
+                            : view.localEntryCountStatus === 'loading'
+                              ? '正在统计…'
+                              : view.localEntryCountStatus === 'error'
+                                ? '数量读取失败'
+                                : '数量未知'}
                         </span>
                       </div>
                     )}
@@ -891,13 +911,23 @@ export function SettingsPage() {
                     </InlineMessage>
                   )}
 
+                  {view.localReady && view.localEntryCountStatus === 'error' && (
+                    <InlineMessage tone="warning">
+                      <span>
+                        无法读取当前本地词典词条数量
+                        {view.localEntryCountError ? `（${view.localEntryCountError.message}）` : ''}
+                        ，不影响正常查词。
+                      </span>
+                    </InlineMessage>
+                  )}
+
                   {view.cleanupError && (
                     <InlineMessage tone="info">
                       旧版词典清理未完成，不影响正常查词，下次更新时会自动重试。
                     </InlineMessage>
                   )}
 
-                  <div>
+                  <div className={styles.linkList}>
                     <Button
                       variant="secondary"
                       busy={view.running}
@@ -905,6 +935,14 @@ export function SettingsPage() {
                     >
                       {view.localReady ? '检查更新' : '重试导入'}
                     </Button>
+                    {view.localReady && view.localEntryCountStatus === 'error' && (
+                      <Button
+                        variant="plain"
+                        onClick={() => retryLocalEntryCount()}
+                      >
+                        重新读取数量
+                      </Button>
+                    )}
                   </div>
                 </Card>
               </section>
