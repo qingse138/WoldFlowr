@@ -267,6 +267,38 @@
   font-size: var(--text-footnote);
 }
 
+.membershipCount {
+  font-size: var(--text-footnote);
+  color: var(--text-2);
+}
+
+.membershipList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.membershipItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  max-width: 100%;
+}
+
+.membershipName {
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
 .statusCardsGrid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));

@@ -12,8 +12,14 @@ import practice from '../components/StudyPractice.module.css';
 import { useConsolidationLaunch } from '../hooks/useConsolidationLaunch';
 import { useSettings } from '../hooks/useSettings';
 import {
-  getConsolidationSummary, startConsolidationSession, startNewConsolidationRound, type ConsolidationView,
+  getConsolidationRoundReview,
+  getConsolidationSummary,
+  startConsolidationSession,
+  startNewConsolidationRound,
+  type ConsolidationRoundReview,
+  type ConsolidationView,
 } from '../services/consolidation-sessions';
+import { Tag } from '../components/Tag';
 import styles from './ConsolidationPage.module.css';
 
 export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
@@ -30,6 +36,11 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
   const [summary, setSummary] = useState<Awaited<ReturnType<typeof getConsolidationSummary>> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [review, setReview] = useState<ConsolidationRoundReview | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(true);
+  const [reviewAttempt, setReviewAttempt] = useState(0);
+  const [wordsExpanded, setWordsExpanded] = useState(false);
   const launch = useConsolidationLaunch(refresh);
 
   useEffect(() => {
@@ -42,6 +53,24 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
     });
     return () => { alive = false; };
   }, [id, updatedAt, attempt]);
+
+  useEffect(() => {
+    let alive = true;
+    setReviewLoading(true);
+    setReviewError(null);
+    void getConsolidationRoundReview(id, generation).then(data => {
+      if (alive) {
+        setReview(data);
+        setReviewLoading(false);
+      }
+    }, reason => {
+      if (alive) {
+        setReviewError(describeConsolidationError(reason));
+        setReviewLoading(false);
+      }
+    });
+    return () => { alive = false; };
+  }, [id, updatedAt, generation, reviewAttempt]);
 
   const canStart = settings?.activeWordbookId === wordbookId;
   return (
@@ -70,6 +99,55 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
           ))}
         </dl>
       </>}
+      <section className={styles.reviewSection} aria-label="本轮已练习词表">
+        <div className={styles.row}>
+          <h3 className={styles.subHeading}>
+            本轮已练习词表
+            {review
+              ? `（${formatCount(review.uniqueWordCount)} 词 · ${formatCount(review.scoredCount)} 次评分）`
+              : ''}
+          </h3>
+          {review && review.words.length > 0 && (
+            <Button
+              variant="plain"
+              compact
+              aria-expanded={wordsExpanded}
+              onClick={() => setWordsExpanded(open => !open)}
+            >
+              {wordsExpanded ? '收起列表' : '查看详情'}
+            </Button>
+          )}
+        </div>
+        {reviewError ? (
+          <div className={styles.stack}>
+            <InlineMessage tone="error">已练习词表读取失败：{reviewError}</InlineMessage>
+            <Button variant="secondary" compact onClick={() => setReviewAttempt(v => v + 1)}>
+              重新读取词表
+            </Button>
+          </div>
+        ) : reviewLoading && !review ? (
+          <p role="status" className={styles.reviewHint}>正在读取本轮已练习词表…</p>
+        ) : !review || review.words.length === 0 ? (
+          <p className={styles.reviewHint}>本轮没有已保存的评分记录。</p>
+        ) : wordsExpanded ? (
+          <ul className={styles.reviewList}>
+            {review.words.map(item => (
+              <li key={item.wordId} className={styles.reviewItem}>
+                <div className={styles.row}>
+                  <strong>{item.word ?? '词条内容暂不可用'}</strong>
+                  <Tag tone={item.latestRating === 'Again' ? 'warning' : 'default'}>
+                    最近：{recallRatingLabel(item.latestRating)}
+                  </Tag>
+                </div>
+                <p className={styles.reviewHint}>
+                  共评分 {formatCount(item.ratingCount)} 次
+                  {item.translation ? ` · ${item.translation}` : !item.resolved ? ' · 词条内容缺失（保留评分历史）' : ''}
+                </p>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
       {launch.error && <InlineMessage tone="error">{launch.error}</InlineMessage>}
       <div className={styles.summaryActions}>
         {view.state === 'completed' && (canStart || launch.retrying) && (

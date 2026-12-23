@@ -48,7 +48,13 @@ import {
   getWordLearningHistory,
   type WordLearningHistory,
 } from '../services/word-learning-history';
-import { addWordbookWords, getActiveWordbook, WordbookError } from '../services/wordbooks';
+import {
+  addWordbookWords,
+  getActiveWordbook,
+  listWordbooksForWord,
+  WordbookError,
+  type WordWordbookMembership,
+} from '../services/wordbooks';
 import type {
   FsrsCardState,
   FsrsMemoryState,
@@ -90,6 +96,12 @@ type VerifiedNoteRead =
 type NoteConflictState =
   | { kind: 'read-failed'; message: string }
   | { kind: 'loaded'; note: WordNote | null };
+
+type MembershipsState =
+  | { kind: 'loading' }
+  | { kind: 'ready'; items: WordWordbookMembership[] }
+  | { kind: 'error'; message: string }
+  | { kind: 'generation-changed'; message: string };
 
 function cloneNote(note: WordNote | null): WordNote | null {
   return note ? { ...note, examples: [...note.examples] } : null;
@@ -377,6 +389,10 @@ export function WordDetail({
   const [pickerOpen, setPickerOpen] = useState(false);
   const addingActiveRef = useRef(false);
 
+  const [memberships, setMemberships] = useState<MembershipsState>({ kind: 'loading' });
+  const membershipSeqRef = useRef(0);
+  const membershipInFlightWordRef = useRef<WordId | null>(null);
+
   const [deleteCustomOpen, setDeleteCustomOpen] = useState(false);
   const [deletingCustom, setDeletingCustom] = useState(false);
   const [customDeleteError, setCustomDeleteError] = useState<string | null>(null);
@@ -414,6 +430,8 @@ export function WordDetail({
     return () => {
       aliveRef.current = false;
       noteSessionSeqRef.current += 1;
+      membershipSeqRef.current += 1;
+      membershipInFlightWordRef.current = null;
     };
   }, []);
 
@@ -440,6 +458,40 @@ export function WordDetail({
       }
     }
   }, []);
+
+  const loadMemberships = useCallback(
+    async (id: WordId, options?: { silent?: boolean; deduplicate?: boolean }) => {
+      if (options?.deduplicate && membershipInFlightWordRef.current === id) {
+        return;
+      }
+      const seq = ++membershipSeqRef.current;
+      membershipInFlightWordRef.current = id;
+      if (!options?.silent) {
+        setMemberships({ kind: 'loading' });
+      }
+      try {
+        const result = await listWordbooksForWord(id, generation);
+        if (!aliveRef.current || seq !== membershipSeqRef.current || currentWordIdRef.current !== id) {
+          return;
+        }
+        setMemberships({ kind: 'ready', items: result.wordbooks });
+      } catch (err: unknown) {
+        if (!aliveRef.current || seq !== membershipSeqRef.current || currentWordIdRef.current !== id) {
+          return;
+        }
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setMemberships({ kind: 'generation-changed', message: err.message });
+        } else {
+          setMemberships({ kind: 'error', message: describeError(err) });
+        }
+      } finally {
+        if (seq === membershipSeqRef.current) {
+          membershipInFlightWordRef.current = null;
+        }
+      }
+    },
+    [generation],
+  );
 
   const loadHistory = useCallback(async (id: WordId) => {
     const seq = ++historySeqRef.current;
@@ -541,11 +593,52 @@ export function WordDetail({
     if (validWordId) {
       void loadDetails(validWordId);
       void loadHistory(validWordId);
+      void loadMemberships(validWordId);
     } else {
+      membershipSeqRef.current += 1;
+      membershipInFlightWordRef.current = null;
+      setMemberships({ kind: 'ready', items: [] });
       setLoading(false);
       setHistoryLoading(false);
     }
-  }, [validWordId, loadDetails, loadHistory]);
+  }, [validWordId, loadDetails, loadHistory, loadMemberships]);
+
+  // Refresh wordbook memberships when active wordbook changes in this page
+  // or when returning to foreground from another tab/page, without touching note drafts.
+  const prevActiveIdRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const nextActiveId = active?.id ?? null;
+    if (prevActiveIdRef.current === undefined) {
+      prevActiveIdRef.current = nextActiveId;
+      return;
+    }
+    if (prevActiveIdRef.current !== nextActiveId) {
+      prevActiveIdRef.current = nextActiveId;
+      if (validWordId) {
+        void loadMemberships(validWordId, { silent: true });
+      }
+    }
+  }, [active?.id, validWordId, loadMemberships]);
+
+  useEffect(() => {
+    if (!validWordId) return;
+    let lastForegroundAt = 0;
+    const onForeground = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const nowMs = +now();
+      if (nowMs - lastForegroundAt < 150) return;
+      lastForegroundAt = nowMs;
+      void loadMemberships(validWordId, { silent: true, deduplicate: true });
+    };
+    window.addEventListener('focus', onForeground);
+    window.addEventListener('pageshow', onForeground);
+    document.addEventListener('visibilitychange', onForeground);
+    return () => {
+      window.removeEventListener('focus', onForeground);
+      window.removeEventListener('pageshow', onForeground);
+      document.removeEventListener('visibilitychange', onForeground);
+    };
+  }, [validWordId, loadMemberships]);
 
   // Silently refresh builtin dictionary fields when active dictionary version changes,
   // without resetting or overwriting in-progress note editing.
@@ -584,6 +677,7 @@ export function WordDetail({
     if (!targetDetails) return;
     const result = await addWordbookWords(book.id, [targetDetails.wordId], generation);
     if (!aliveRef.current || currentWordIdRef.current !== targetDetails.wordId) return;
+    void loadMemberships(targetDetails.wordId, { silent: true });
     if (result.added > 0) {
       showToast(`已加入「${book.name}」`);
     } else {
@@ -623,7 +717,8 @@ export function WordDetail({
         return;
       }
       const result = await addWordbookWords(targetBook.id, [targetDetails.wordId], generation);
-      if (aliveRef.current) {
+      if (aliveRef.current && currentWordIdRef.current === targetDetails.wordId) {
+        void loadMemberships(targetDetails.wordId, { silent: true });
         showToast(result.added > 0 ? `已加入「${targetBook.name}」` : `已在「${targetBook.name}」中`);
       }
     } catch (err: unknown) {
@@ -1728,6 +1823,53 @@ export function WordDetail({
                 </div>
               </>
             )
+          )}
+        </Card>
+
+        {/* Wordbook Memberships */}
+        <Card className={styles.sectionCard} role="region" aria-label="所属单词本">
+          <div className={styles.sectionHead}>
+            <h2 className={styles.sectionTitle}>所属单词本</h2>
+            {memberships.kind === 'ready' && memberships.items.length > 0 && (
+              <span className={styles.membershipCount}>
+                共 {formatCount(memberships.items.length)} 本
+              </span>
+            )}
+          </div>
+
+          {memberships.kind === 'loading' ? (
+            <div className={styles.loadingInline}>
+              <Spinner size={16} />
+              <span>正在读取所属单词本…</span>
+            </div>
+          ) : memberships.kind === 'generation-changed' ? (
+            <InlineMessage tone="error">{memberships.message}</InlineMessage>
+          ) : memberships.kind === 'error' ? (
+            <InlineMessage tone="error">
+              <div className={styles.inlineRetryRow}>
+                <span>读取所属单词本失败：{memberships.message}</span>
+                {validWordId && (
+                  <Button
+                    variant="secondary"
+                    compact
+                    onClick={() => void loadMemberships(validWordId)}
+                  >
+                    重新读取
+                  </Button>
+                )}
+              </div>
+            </InlineMessage>
+          ) : memberships.items.length === 0 ? (
+            <p className={styles.emptyHint}>尚未加入任何单词本。</p>
+          ) : (
+            <ul className={styles.membershipList}>
+              {memberships.items.map((item) => (
+                <li key={item.wordbookId} className={styles.membershipItem}>
+                  <span className={styles.membershipName}>{item.name}</span>
+                  {item.isActive && <Tag tone="primary">当前学习本</Tag>}
+                </li>
+              ))}
+            </ul>
           )}
         </Card>
 

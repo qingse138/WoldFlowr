@@ -54,6 +54,46 @@ function firstTranslationLine(text: string | undefined): string {
   return text?.match(/\S[^\r\n]*/u)?.[0].trim() ?? '';
 }
 
+export interface WordSummaryInfo {
+  wordId: WordId;
+  word: string | null;
+  phonetic: string;
+  translation: string;
+  resolved: boolean;
+}
+
+const summaryChunkSize = 500;
+
+/** Read display summary (word, phonetic, brief translation, resolved flag) without guessing missing words. */
+export async function readWordSummaries(
+  db: WordFlowDatabase,
+  ids: readonly WordId[],
+): Promise<Map<WordId, WordSummaryInfo>> {
+  const uniqueIds = [...new Set(ids)];
+  const map = new Map<WordId, WordSummaryInfo>();
+  if (!uniqueIds.length) return map;
+  const version = (await db.dictionaryImports.get('builtin'))?.activeVersion;
+  for (let start = 0; start < uniqueIds.length; start += summaryChunkSize) {
+    const chunk = uniqueIds.slice(start, start + summaryChunkSize);
+    const [dictionaryRows, customRows] = await Promise.all([
+      version ? db.dictionary.bulkGet(chunk.map((id) => [version, id])) : [],
+      db.customWords.bulkGet(chunk),
+    ]);
+    chunk.forEach((wordId, index) => {
+      const stored = dictionaryRows[index];
+      const dictionary = stored ? withoutVersion(stored) : null;
+      const rawCustom = customRows[index];
+      const custom = visibleCustomWord(dictionary, rawCustom);
+      const resolved = Boolean(dictionary || rawCustom);
+      const word = dictionary?.word ?? rawCustom?.word ?? null;
+      const phonetic = custom?.phonetic?.trim() || dictionary?.phonetic?.trim() || '';
+      const translation = firstTranslationLine(custom?.translation) || firstTranslationLine(dictionary?.translation);
+      map.set(wordId, { wordId, word, phonetic, translation, resolved });
+    });
+  }
+  return map;
+}
+
 /** Read only the translation used in a list, under the caller's word-content transaction. */
 export async function readBriefWordTranslations(db: WordFlowDatabase, ids: readonly WordId[]): Promise<string[]> {
   if (!ids.length) return [];

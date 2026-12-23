@@ -5,7 +5,7 @@ import { Card } from '../components/Card';
 import {
   consolidationNotice, consolidationPath, describeConsolidationError, orderLabels, selectionLabels,
 } from '../components/consolidation-ui';
-import { formatCount, wordPath } from '../components/format';
+import { formatCount, recallRatingLabel, wordPath } from '../components/format';
 import { InlineMessage } from '../components/InlineMessage';
 import { ProgressBar } from '../components/ProgressBar';
 import { ResponsivePanel } from '../components/ResponsivePanel';
@@ -20,7 +20,13 @@ import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { usePresentationTimer } from '../hooks/usePresentationTimer';
 import { useSettings } from '../hooks/useSettings';
 import {
-  ConsolidationError, getConsolidationSession, rateConsolidation, resumeConsolidationSession, type ConsolidationView,
+  ConsolidationError,
+  getConsolidationRoundReview,
+  getConsolidationSession,
+  rateConsolidation,
+  resumeConsolidationSession,
+  type ConsolidationRoundReview,
+  type ConsolidationView,
 } from '../services/consolidation-sessions';
 import { DataGenerationError } from '../services/data-generation';
 import { getWordDetails, type WordDetails } from '../services/dictionary';
@@ -55,6 +61,11 @@ function ConsolidationRound({ id }: { id: string }) {
   // The initial checkpoint read starts in an effect. Keep the exit control stable until it settles.
   const [busy, setBusy] = useState(true);
   const [listOpen, setListOpen] = useState(false);
+  const [revealedOpId, setRevealedOpId] = useState<string | null>(null);
+  const [roundReview, setRoundReview] = useState<ConsolidationRoundReview | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const reviewSeqRef = useRef(0);
   const listTrigger = useRef<HTMLButtonElement>(null);
   const locked = useRef(false);
   const refreshQueued = useRef(false);
@@ -63,8 +74,30 @@ function ConsolidationRound({ id }: { id: string }) {
 
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; };
+    return () => {
+      alive.current = false;
+      reviewSeqRef.current += 1;
+    };
   }, []);
+
+  const loadRoundReview = useCallback(async () => {
+    const seq = ++reviewSeqRef.current;
+    setReviewLoading(true);
+    setReviewError(null);
+    try {
+      const next = await getConsolidationRoundReview(id, generation);
+      if (!alive.current || seq !== reviewSeqRef.current) return;
+      setRoundReview(next);
+      setReviewError(null);
+    } catch (reason) {
+      if (!alive.current || seq !== reviewSeqRef.current) return;
+      setReviewError(describeConsolidationError(reason));
+    } finally {
+      if (alive.current && seq === reviewSeqRef.current) {
+        setReviewLoading(false);
+      }
+    }
+  }, [id, generation]);
 
   const refresh = useCallback(async (write?: CheckpointWrite): Promise<void> => {
     if (locked.current) {
@@ -136,6 +169,16 @@ function ConsolidationRound({ id }: { id: string }) {
   const exit = () => void navigate(consolidationPath, { replace: true, state });
 
   const isReady = view?.state === 'ready';
+  const currentOpId = isReady ? view.current.operationId : null;
+  const currentRevealed = Boolean(currentOpId && revealedOpId === currentOpId);
+  const sessionPosition = view?.session.position ?? null;
+  const sessionUpdatedAt = view?.session.updatedAt ?? null;
+
+  useEffect(() => {
+    if (!isReady || !listOpen) return;
+    void loadRoundReview();
+  }, [isReady, listOpen, sessionPosition, sessionUpdatedAt, loadRoundReview]);
+
   const closeList = () => setListOpen(false);
   const upcomingWords = isReady ? view.session.pending.slice(1) : [];
   const exitedCount = isReady
@@ -194,6 +237,7 @@ function ConsolidationRound({ id }: { id: string }) {
           key={view.current.operationId}
           view={view}
           busy={busy}
+          onRevealed={setRevealedOpId}
           onRate={(rating, activeDurationMs) => writeCheckpoint(view, () => rateConsolidation({
             sessionId: id, operationId: view.current.operationId, rating, activeDurationMs,
           }, view.generation))}
@@ -244,9 +288,64 @@ function ConsolidationRound({ id }: { id: string }) {
             <h3>当前</h3>
             <div className={styles.currentWordItem}>
               <strong>{view.current.word}</strong>
-              <Tag tone="primary">当前待答</Tag>
+              <Tag tone="primary">{currentRevealed ? '已翻面' : '当前待答'}</Tag>
             </div>
-            <p className={styles.roundListHint}>当前卡片翻面后才显示释义。</p>
+            {!currentRevealed && (
+              <p className={styles.roundListHint}>当前卡片翻面后才显示释义。</p>
+            )}
+
+            <h3>
+              已练习
+              {roundReview
+                ? ` · ${formatCount(roundReview.uniqueWordCount)} 词（共 ${formatCount(roundReview.scoredCount)} 次评分）`
+                : ''}
+            </h3>
+            {reviewError ? (
+              <div className={styles.briefErrorRow}>
+                <span className={styles.briefErrorText}>已练习词表读取失败：{reviewError}</span>
+                <Button variant="plain" compact disabled={reviewLoading} onClick={() => void loadRoundReview()}>
+                  重试
+                </Button>
+              </div>
+            ) : !roundReview && reviewLoading ? (
+              <p className={styles.roundListHint} role="status">正在读取已练习词表…</p>
+            ) : !roundReview || roundReview.words.length === 0 ? (
+              <p className={styles.roundListHint}>本轮还没有已提交的评分记录。</p>
+            ) : (
+              <ul className={styles.answeredList} aria-label="本轮已练习单词">
+                {roundReview.words.map((item) => {
+                  const maskedCurrent = item.wordId === view.current.wordId && !currentRevealed;
+                  const needsRepeat = item.inPending || item.isRepeating;
+                  return (
+                    <li key={item.wordId} className={styles.answeredItem}>
+                      <div className={styles.answeredItemHead}>
+                        <span className={styles.answeredWord}>
+                          {item.word ?? '词条内容暂不可用'}
+                        </span>
+                        <div className={styles.badges}>
+                          <Tag tone={item.latestRating === 'Again' ? 'warning' : 'default'}>
+                            最近：{recallRatingLabel(item.latestRating)}
+                          </Tag>
+                          {needsRepeat && <Tag tone="warning">已练过 · 仍需重复</Tag>}
+                        </div>
+                      </div>
+                      <p className={styles.roundListHint}>
+                        已评分 {formatCount(item.ratingCount)} 次
+                        {!item.resolved ? ' · 词条内容缺失（保留评分历史）' : ''}
+                      </p>
+                      {maskedCurrent ? (
+                        <p className={styles.roundListHint}>
+                          当前卡片未翻面，翻面后可查看释义。
+                        </p>
+                      ) : item.translation ? (
+                        <p className={styles.briefMeaning}>{item.translation}</p>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
             <h3>待继续练习 · {formatCount(upcomingWords.length)}</h3>
             {upcomingWords.length === 0 ? (
               <p className={styles.roundListHint}>当前为本轮最后一个待练词。</p>
@@ -279,9 +378,10 @@ function ConsolidationRound({ id }: { id: string }) {
   );
 }
 
-function ConsolidationPresentation({ view, busy, onRate }: {
+function ConsolidationPresentation({ view, busy, onRevealed, onRate }: {
   view: ReadyView;
   busy: boolean;
+  onRevealed: (operationId: string) => void;
   onRate: (rating: RecallRating, activeDurationMs: number) => void;
 }) {
   const { view: dictionary } = useDictionaryStatus();
@@ -326,7 +426,10 @@ function ConsolidationPresentation({ view, busy, onRate }: {
         detailError={detailError}
         isDetailReady={details !== null}
         isRevealed={revealed}
-        revealCard={!revealed && !busy && !detailError ? () => setRevealed(true) : undefined}
+        revealCard={!revealed && !busy && !detailError ? () => {
+          setRevealed(true);
+          onRevealed(current.operationId);
+        } : undefined}
         retryDetails={() => setAttempt(value => value + 1)}
         openWord={() => void navigate(wordPath(current.wordId))}
       />

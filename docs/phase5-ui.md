@@ -577,5 +577,65 @@
   - `e2e/pwa.spec.ts`：**12/12 通过**（Chromium 6/6、WebKit 6/6）。
   - `e2e/pwa-audit.spec.ts`（写保护与更新 4 项）：首跑 3 通过 / WebKit 1 失败（既有已知偶发 `openShell` 15s 离线初始化超时，与本批改动无关），双端复跑 **4/4 通过**（Chromium 2/2、WebKit 2/2）。
 - **真实数据安全核验**：上述服务层、界面层及真实浏览器场景均逐表逐值核对 13 张用户逻辑表与 `runtimeState3.generation`，确认合法笔记写/删仅变更 `wordNotes`，冲突拒绝、无修改、取消、失败与只读重试严格零额外写入。
+- **合并状态**：PR #25 已通过独立审查并正式合并至 `01d579d3b8a08ff867b954300189b14292ec7559`（main CI `51260490882` 成功），`NOTE-P1-1` 正式关闭。
+
+---
+
+## 阶段五第八批 B：核心只读接口补全与真实业务数据接入验收
+
+- **分支与基线**：`ag/study-readonly-interfaces`，基于已核实 `main` `01d579d3b8a08ff867b954300189b14292ec7559`（PR #25 已合并，main CI `51260490882` 成功）。
+- **范围遵守**：补齐五项核心只读接口并接入现有正式页面；未修改 Dexie v3（原生版本 30）、13 张用户逻辑表与索引、FSRS-6、评分算法、熟练标准、既有选词/调度/评分语义、完整备份格式 v4 与恢复事务、`runDataWrite` 与持久代次机制、已验收的 8A 笔记并发保护、独立导出规则或项目依赖；前端零 Dexie 直接导入；未提前实现拼写重置/放弃轮次或进入 8C/8D/主题设计。
+
+### 五项核心只读接口与正式界面接入
+
+1. **功能 A & B — 拼写轮次真实只读回顾与已答词表（`getSpellingRoundReview` / `SpellingRoundPage.tsx`）**：
+   - 在单一只读事务内利用 `[sessionId+reviewedAt]` 复合索引读取真实持久化 `spellingReviews`，严禁使用 `spellingCards` 最新状态、全局错词集合或 `queue.slice(0, position)`；不暴露用户错误拼写输入 `submission.answer`；缺失词典/无法解析词条返回 `resolved: false, word: null` 不猜测拼写。
+   - 本轮错词仅纳入 `Again`（含显式空答案），`Hard`（提示后拼对）与 `Good`（无提示拼对）不纳入；保留同词多次 `Again` 与先错后对历史。
+   - 拼写练习顶栏新增「已答」词表（`ResponsivePanel` 模态层与焦点保护），打开/关闭完整保留未提交输入草稿、提示、`operationId`、断点与反馈，不泄露当前待答词和后续队列，支持打开 `WordDetail` Sheet。
+   - 拼写总结接入本轮错词数、查看本轮错词、零错词完成态及「重练本轮错词」（复用既有 `startSpellingSession` + `selection: 'manual'`、不传 `limit`、绑定 `requestId`/`wordbookId`/`currentStudyDate`/`generation`、切本/删本保留历史禁启、部分移出/无法解析/缺释义明确说明排除项且支持显式改用英文听写重练）。
+2. **功能 C — 今日巩固真实已评分词表（`getConsolidationRoundReview` / `ConsolidationRoundPage.tsx`、`ConsolidationSummary.tsx`）**：
+   - 在单一只读事务内利用 `[sessionId+position]` 复合索引读取 `consolidationRatings`，准确区分 `scoredCount` 与 `uniqueWordCount`，保留同一词多次合法重复评分，严格零写入且隔离 FSRS/拼写数据。
+   - 练习页「本轮巩固词表」新增「已练习」区域，体现「已练过 · 仍需重复」双态，当前未翻面卡片隐藏释义防泄密；总结页支持展开真实已练习词表及独立只读重试。
+3. **功能 D — 按 `WordId` 查询所属单词本（`listWordbooksForWord` / `WordDetailPage.tsx`）**：
+   - 在单一只读事务内直接使用 `wordbookMembers.wordId` 索引精确查询全部真实所属词本，不遍历词本、不依赖学习卡、严格区分大小写 `WordId`、当前学习本优先稳定排序。
+   - 接入共用 `WordDetail`「所属单词本」卡片（覆盖查词、词本窄/宽屏、背诵与拼写弹层、自定义词条与无卡词条），支持当前页加入刷新、前台返回去重合并刷新、切词 A→B 迟到隔离、局部重试及完整恢复代次锁定；归属刷新绝不触碰 8A 笔记草稿与事务内 `expected` 快照。
+4. **功能 E — 离线词典本地真实词条数量（`getLocalDictionaryStats` / `useDictionaryStatus.tsx`、`SettingsPage.tsx`）**：
+   - 独立只读服务模块 `src/services/dictionary-local-stats.ts`（并从 `dictionary-init.ts` re-export），在单一只读事务中使用 `[version+id]` 范围 `.count()` 统计当前已激活版本真实条数，不加载词条对象、不计入旧版/新版导入中残留、不硬编码 38,243、不套用远端新版 manifest、不触发下载导入。
+   - `DictionaryProvider` 按 `activeVersion` 按需缓存并在设置「离线词典」接入，准确区分检查中、未激活、读取失败（附独立只读「重新读取数量」重试）、真实 0 条与数量未知，零拖慢学习首页首屏可用时间。
+
+### 性能实测与零写入核验
+
+- **Windows / Node + fake-indexeddb 实测（`src/services/study-readonly-interfaces.test.ts`）**：
+  - 38,243 条激活版本 + 2,000 条旧版本残留并存 `getLocalDictionaryStats()`：**25.5 ms**（精确返回 38,243）。
+  - 5 个词本 × 200 词共享成员 `listWordbooksForWord()`：**0.4 ms**。
+  - 2,000 条无关历史评分噪声下 `getSpellingRoundReview()`：**0.4 ms**。
+  - 2,000 条无关历史评分噪声下 `getConsolidationRoundReview()`：**0.3 ms**。
+- **只读安全核验**：全部纯查看、列表展开/关闭、切词、前台刷新、读取失败与只读重试场景均逐表逐值核对 13 张用户逻辑表、`runtimeState3.generation`、`dictionary` 与 `dictionaryImports`，严格零意外写入。
+
+### 生产构建截图（23 张）
+
+执行 `npm run build` 后运行 `node e2e/study-readonly-screenshots.mjs`（合成数据，检查全视口 0 横向溢出与 0 页面异常），截图保存于 `docs/screenshots/study-readonly-interfaces/`：
+
+- 离线词典本地真实词条数：`320x568` / `390x844` / `820x1180` / `1180x820` / `1440x900` / 深色 `390x844`（6 张）
+- 单词所属多个词本与无归属状态：`390x844` / `1180x820` / 深色 `390x844` / 无归属 `390x844`（4 张）
+- 巩固真实已练习词表：`390x844` / `1180x820` / 深色 `390x844`（3 张）
+- 拼写已答词表：`390x844` / `1180x820` / 深色 `390x844`（3 张）
+- 拼写总结本轮错词、部分可重练与切本不可重练：`320x568` / `390x844` / `820x1180` / `1440x900` / 深色 `390x844` / 部分可重练 `390x844` / 切本不可重练 `390x844`（7 张）
+
+### 自动化验证结果
+
+- **Vitest 单元与界面集成**：保留原 504 项并新增 11 项（服务与性能 5 项 + 界面集成 6 项，覆盖 CE-1 至 CE-16），**连续三次全量 `npm test` 全部通过（均 65 文件 515/515 通过，0 失败、0 跳过）**。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + Service Worker precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量词典）**6/6 通过**。
+- **双端生产 PWA 回归（Chromium + WebKit 串行，合计 84 通过 / 0 失败 / 0 跳过）**：
+  - `e2e/study-readonly-interfaces.spec.ts`（已注册至 `playwright.pwa.config.ts`）：**6/6 通过**（Chromium 3/3、WebKit 3/3）。
+  - `e2e/study-experience-refinement.spec.ts`：**8/8 通过**。
+  - `e2e/search-word-detail-refinement.spec.ts`：**10/10 通过**。
+  - `e2e/word-note-conflict.spec.ts`：**6/6 通过**。
+  - `e2e/settings-data-management-refinement.spec.ts`：**10/10 通过**。
+  - `e2e/phase5-ui.spec.ts`（`UI-P1-1`）：**8/8 通过**。
+  - `e2e/wordbook-refinement.spec.ts`（详情与成员相关）：**2/2 通过**。
+  - `e2e/spelling-ui.spec.ts` + `e2e/consolidation-ui.spec.ts`（直接相关回归）：**34/34 通过**。
+
 
 
