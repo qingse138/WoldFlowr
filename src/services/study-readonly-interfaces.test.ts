@@ -70,7 +70,7 @@ afterEach(async () => {
 
 describe('阶段五第八批 B：五项核心只读服务契约、代次安全与性能验证', () => {
   it('CE-1 / CE-2 / CE-3 / CE-4：拼写轮次只读回顾严格基于 spellingReviews，跳过项不误计，错词不受后续轮次篡改且不暴露错误输入', async () => {
-    let currentTime = new Date('2026-12-23T10:00:00+08:00');
+    let currentTime = new Date(2026, 11, 23, 10, 0, 0);
     const clock = () => currentTime;
     const database = createTestDb('spelling-review');
     const wordbooks = createWordbookService(database);
@@ -142,7 +142,7 @@ describe('阶段五第八批 B：五项核心只读服务契约、代次安全�
     );
 
     // CE-2：开启第二轮把 apple 和 date 全部无提示拼对，使 spellingCards 最新状态变为 correct
-    currentTime = new Date('2026-12-23T11:00:00+08:00');
+    currentTime = new Date(2026, 11, 23, 11, 0, 0);
     const view2 = await spelling.startSpellingSession(
       {
         prompt: 'translation',
@@ -247,7 +247,7 @@ describe('阶段五第八批 B：五项核心只读服务契约、代次安全�
   });
 
   it('CE-6：今日巩固只读回顾准确保留同一词多次合法评分，不修改任何背诵/拼写/巩固表', async () => {
-    const clock = () => new Date('2026-12-23T10:30:00+08:00');
+    const clock = () => new Date(2026, 11, 23, 10, 30, 0);
     const database = createTestDb('consolidation-review');
     const wordbooks = createWordbookService(database);
     const recall = createRecallSessionService(database, clock);
