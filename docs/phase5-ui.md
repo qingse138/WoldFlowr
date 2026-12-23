@@ -637,5 +637,18 @@
   - `e2e/wordbook-refinement.spec.ts`（详情与成员相关）：**2/2 通过**。
   - `e2e/spelling-ui.spec.ts` + `e2e/consolidation-ui.spec.ts`（直接相关回归）：**34/34 通过**。
 
+### PR #26 首次独立审查定向修复（P1-1 / P1-2 / P2-1 / P2-2 / P2-3 / P3-1 / P3-2）
+
+- **修复基线**：`980500b2b46bd01e9b16a51bc0bd2940b902533c`，仅在前端页面与状态 Hook 实施局部修复，未改动已通过审查的四个核心只读服务契约、共享 `useStudyRefresh`、数据库结构、FSRS-6、备份或 8A 笔记锁。
+- **P1-1（NB-1）**：`SpellingRoundPage.tsx` 显式追踪 `inFlightMistakeRetryRef`、`mistakeRetryPendingRef` 与 `mistakeRetryRunSeq`，移除 state updater 副作用；切本、删本、跨日、恢复或可重练集合变化同步作废在途与可重试上下文，隔离迟到 `resolve`/`reject`/`finally`，同上下文保留 `requestId` 幂等性。
+- **P1-2（NB-2）**：`SpellingRoundPage.tsx` 在 `read()` 首个 `await` 前同步置位 `readingRef`，并在快照完成后无缝衔接 `loadRoundReview` 消除空窗；事件入口同步守卫与按钮 `disabled` 双层保护，覆盖主快照在途、错词查询在途、同事件循环 `focus + click`、交错刷新与读取失败，非法点击 `startSpellingSession` 调用严格为 0。
+- **P2-1（NB-4）+ 收口 `SPELLING-P3-1`**：为已完成拼写轮次补齐 `refreshState.wordbookId`，延迟设置首次水合期间切本/删本/跨日自动对账刷新，撤销旧重练资格并清除最后一题旧反馈（切回不复活），同本完成零冗余补刷。
+- **P2-2（NB-5）**：`WordDetailPage.tsx` 移除 150ms 节流，改为同 tick 微任务合并 + `membershipPendingRefreshWordRef` 有界尾随补读，确保在途旧读期间的真实跨页变更收敛到最新数据且不触碰 8A 笔记草稿与 `expected`。
+- **P2-3（NB-7）**：`useDictionaryStatus.tsx` 同步更新 `localEntryCountRef` 消除 `v1→v2` 重复计数；返回版本与目标不一致时最多自动补读 1 次，持续不一致退出加载并展示可重试错误态，补充 `.catch` 与版本往返隔离。
+- **P3-1**：`ConsolidationPage.module.css` 与 `ConsolidationRoundPage.tsx`/`ConsolidationSummary.tsx` 优化双标签换行布局，确保 `abandon` 等英文单词在 320/390/820/1180/1440px 与深色模式下均保持完整单行不折断，已更新受影响的巩固已练习词表截图并保留其余已通过截图。
+- **P3-2（NB-10）**：`ConsolidationRoundPage.tsx` 与 `ConsolidationSummary.tsx` 区分 `generation-changed`（终态清除旧计数/详情入口/旧列表/无效重试，迟到回调不可覆盖）、`generation-unavailable` 与普通失败（保留只读重试）。
+- **复验结果**：新增 `src/pages/__tests__/study-readonly-review-fixes.test.tsx`（10 项）；3 次专项（21/21）、`TZ=UTC`（15/15）、`TZ=Asia/Shanghai`（15/15）、**连续 5 次全量并行 `npm test`（66 文件 525/525）全部通过**，`npm run build` 通过；双端生产 PWA **62/62 通过**（`study-readonly-interfaces` 6/6、`study-experience-refinement` 8/8、`word-note-conflict` 6/6、`search-word-detail-refinement` 10/10、`settings-data-management-refinement` 10/10、`phase5-ui` `UI-P1-1` 8/8、`spelling-ui` + `consolidation-ui` 直接回归 14/14）。
+
+
 
 

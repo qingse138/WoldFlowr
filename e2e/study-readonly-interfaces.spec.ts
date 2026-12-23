@@ -164,8 +164,34 @@ test.describe('阶段五第八批 B：五项核心只读接口生产 PWA 验收'
     await expect(listPanel.getByText(/已练习 · 2 词（共 2 次评分）/)).toBeVisible();
     await expect(listPanel.getByText('已练过 · 仍需重复')).toBeVisible();
     await expect(listPanel.getByText(/当前卡片未翻面，翻面后可查看释义/)).toBeVisible();
+    // P3-1：验证 abandon 英文单词保持完整单行不折断
+    const abandonRect = await listPanel.getByText('abandon', { exact: true }).last().boundingBox();
+    expect(abandonRect).not.toBeNull();
+    expect(abandonRect!.height).toBeLessThan(34);
     await listPanel.getByRole('button', { name: '关闭' }).click();
     await assertUnchanged(page, beforeList);
+
+    // P3-2：模拟无广播完整恢复推进代次，重开巩固词表后应清除旧计数/旧列表与重试按钮，显示恢复提示
+    await page.evaluate(async () => {
+      await new Promise<void>((resolve, reject) => {
+        const req = indexedDB.open('WordFlow');
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(['runtimeState3'], 'readwrite');
+          tx.objectStore('runtimeState3').put({ id: 'generation', value: 1 });
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onerror = () => { db.close(); reject(tx.error); };
+        };
+      });
+    });
+    const beforeExpiredList = await readLearningData(page);
+    await page.getByRole('button', { name: '词表' }).click();
+    const expiredPanel = page.getByLabel('本轮巩固词表');
+    await expect(expiredPanel.getByRole('button', { name: '重新打开首页' })).toBeVisible();
+    await expect(expiredPanel.getByText(/已练习 · 2 词/)).toHaveCount(0);
+    await expect(expiredPanel.getByRole('button', { name: '重试' })).toHaveCount(0);
+    await assertUnchanged(page, beforeExpiredList);
 
     // 离线冷启动（断网 / 拦截 manifest 返回失败）下验证离线词典本地真实词条数
     await page.route('**/dict/manifest.json*', (route) => route.abort('failed'));

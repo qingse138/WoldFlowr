@@ -32,6 +32,7 @@ import { DataGenerationError } from '../services/data-generation';
 import { getWordDetails, type WordDetails } from '../services/dictionary';
 import type { RecallRating } from '../types';
 import { ConsolidationSummary } from './ConsolidationSummary';
+import pageStyles from './ConsolidationPage.module.css';
 
 type ReadyView = Extract<ConsolidationView, { state: 'ready' }>;
 
@@ -45,6 +46,16 @@ type CheckpointWrite = { checkpoint: string; run: () => Promise<unknown> };
 type WriteError =
   | { kind: 'checkpoint'; checkpoint: string; message: string }
   | { kind: 'stale-operation'; synchronized: boolean };
+
+type ReviewErrorState =
+  | { kind: 'generation-changed'; message: string }
+  | { kind: 'generation-unavailable'; message: string }
+  | { kind: 'error'; message: string };
+
+function reopenConsolidationHome() {
+  window.history.replaceState(null, '', '#/');
+  window.location.reload();
+}
 
 export function ConsolidationRoundPage() {
   const { sessionId } = useParams();
@@ -64,8 +75,9 @@ function ConsolidationRound({ id }: { id: string }) {
   const [revealedOpId, setRevealedOpId] = useState<string | null>(null);
   const [roundReview, setRoundReview] = useState<ConsolidationRoundReview | null>(null);
   const [reviewLoading, setReviewLoading] = useState(false);
-  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewError, setReviewError] = useState<ReviewErrorState | null>(null);
   const reviewSeqRef = useRef(0);
+  const reviewExpiredRef = useRef(false);
   const listTrigger = useRef<HTMLButtonElement>(null);
   const locked = useRef(false);
   const refreshQueued = useRef(false);
@@ -81,17 +93,30 @@ function ConsolidationRound({ id }: { id: string }) {
   }, []);
 
   const loadRoundReview = useCallback(async () => {
+    if (reviewExpiredRef.current) return;
     const seq = ++reviewSeqRef.current;
     setReviewLoading(true);
     setReviewError(null);
     try {
       const next = await getConsolidationRoundReview(id, generation);
-      if (!alive.current || seq !== reviewSeqRef.current) return;
+      if (!alive.current || reviewExpiredRef.current || seq !== reviewSeqRef.current) return;
       setRoundReview(next);
       setReviewError(null);
     } catch (reason) {
-      if (!alive.current || seq !== reviewSeqRef.current) return;
-      setReviewError(describeConsolidationError(reason));
+      if (!alive.current || reviewExpiredRef.current || seq !== reviewSeqRef.current) return;
+      if (reason instanceof DataGenerationError && reason.code === 'generation-changed') {
+        reviewExpiredRef.current = true;
+        setRoundReview(null);
+        setReviewError({ kind: 'generation-changed', message: reason.message });
+      } else if (reason instanceof DataGenerationError && reason.code === 'generation-unavailable') {
+        setRoundReview(null);
+        setReviewError({
+          kind: 'generation-unavailable',
+          message: `无法核实本地数据代次：${reason.message}。请稍后重试。`,
+        });
+      } else {
+        setReviewError({ kind: 'error', message: describeConsolidationError(reason) });
+      }
     } finally {
       if (alive.current && seq === reviewSeqRef.current) {
         setReviewLoading(false);
@@ -296,13 +321,24 @@ function ConsolidationRound({ id }: { id: string }) {
 
             <h3>
               已练习
-              {roundReview
+              {roundReview && reviewError?.kind !== 'generation-changed'
                 ? ` · ${formatCount(roundReview.uniqueWordCount)} 词（共 ${formatCount(roundReview.scoredCount)} 次评分）`
                 : ''}
             </h3>
-            {reviewError ? (
+            {reviewError?.kind === 'generation-changed' ? (
+              <div className={pageStyles.stack}>
+                <InlineMessage tone="error">{reviewError.message}</InlineMessage>
+                <Button variant="secondary" compact onClick={reopenConsolidationHome}>
+                  重新打开首页
+                </Button>
+              </div>
+            ) : reviewError ? (
               <div className={styles.briefErrorRow}>
-                <span className={styles.briefErrorText}>已练习词表读取失败：{reviewError}</span>
+                <span className={styles.briefErrorText}>
+                  {reviewError.kind === 'generation-unavailable'
+                    ? reviewError.message
+                    : `已练习词表读取失败：${reviewError.message}`}
+                </span>
                 <Button variant="plain" compact disabled={reviewLoading} onClick={() => void loadRoundReview()}>
                   重试
                 </Button>
@@ -318,11 +354,11 @@ function ConsolidationRound({ id }: { id: string }) {
                   const needsRepeat = item.inPending || item.isRepeating;
                   return (
                     <li key={item.wordId} className={styles.answeredItem}>
-                      <div className={styles.answeredItemHead}>
-                        <span className={styles.answeredWord}>
+                      <div className={pageStyles.practicedItemHead}>
+                        <span className={pageStyles.practicedWord}>
                           {item.word ?? '词条内容暂不可用'}
                         </span>
-                        <div className={styles.badges}>
+                        <div className={pageStyles.practicedBadges}>
                           <Tag tone={item.latestRating === 'Again' ? 'warning' : 'default'}>
                             最近：{recallRatingLabel(item.latestRating)}
                           </Tag>

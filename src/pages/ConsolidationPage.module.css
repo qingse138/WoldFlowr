@@ -158,6 +158,32 @@
   gap: 4px;
 }
 
+.practicedItemHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.practicedWord {
+  font-weight: 600;
+  font-size: var(--text-body);
+  color: var(--text);
+  flex: 1 0 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.practicedBadges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+
 .linkButton {
   text-decoration: none;
 }

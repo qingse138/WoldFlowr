@@ -392,6 +392,7 @@ export function WordDetail({
   const [memberships, setMemberships] = useState<MembershipsState>({ kind: 'loading' });
   const membershipSeqRef = useRef(0);
   const membershipInFlightWordRef = useRef<WordId | null>(null);
+  const membershipPendingRefreshWordRef = useRef<WordId | null>(null);
 
   const [deleteCustomOpen, setDeleteCustomOpen] = useState(false);
   const [deletingCustom, setDeletingCustom] = useState(false);
@@ -432,6 +433,7 @@ export function WordDetail({
       noteSessionSeqRef.current += 1;
       membershipSeqRef.current += 1;
       membershipInFlightWordRef.current = null;
+      membershipPendingRefreshWordRef.current = null;
     };
   }, []);
 
@@ -460,12 +462,18 @@ export function WordDetail({
   }, []);
 
   const loadMemberships = useCallback(
-    async (id: WordId, options?: { silent?: boolean; deduplicate?: boolean }) => {
-      if (options?.deduplicate && membershipInFlightWordRef.current === id) {
+    async (id: WordId, options?: { silent?: boolean; coalesce?: boolean }) => {
+      if (options?.coalesce && membershipInFlightWordRef.current === id) {
+        // Bound concurrent foreground invalidations to at most one trailing follow-up read
+        // instead of dropping a real cross-tab update while a stale read is in flight.
+        membershipPendingRefreshWordRef.current = id;
         return;
       }
       const seq = ++membershipSeqRef.current;
       membershipInFlightWordRef.current = id;
+      if (membershipPendingRefreshWordRef.current === id) {
+        membershipPendingRefreshWordRef.current = null;
+      }
       if (!options?.silent) {
         setMemberships({ kind: 'loading' });
       }
@@ -480,6 +488,7 @@ export function WordDetail({
           return;
         }
         if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          membershipPendingRefreshWordRef.current = null;
           setMemberships({ kind: 'generation-changed', message: err.message });
         } else {
           setMemberships({ kind: 'error', message: describeError(err) });
@@ -487,6 +496,14 @@ export function WordDetail({
       } finally {
         if (seq === membershipSeqRef.current) {
           membershipInFlightWordRef.current = null;
+          if (
+            aliveRef.current &&
+            currentWordIdRef.current === id &&
+            membershipPendingRefreshWordRef.current === id
+          ) {
+            membershipPendingRefreshWordRef.current = null;
+            void loadMemberships(id, { silent: true, coalesce: true });
+          }
         }
       }
     },
@@ -590,13 +607,15 @@ export function WordDetail({
     setNoteToDelete(null);
     setDeletingNote(false);
 
+    membershipSeqRef.current += 1;
+    membershipInFlightWordRef.current = null;
+    membershipPendingRefreshWordRef.current = null;
+
     if (validWordId) {
       void loadDetails(validWordId);
       void loadHistory(validWordId);
       void loadMemberships(validWordId);
     } else {
-      membershipSeqRef.current += 1;
-      membershipInFlightWordRef.current = null;
       setMemberships({ kind: 'ready', items: [] });
       setLoading(false);
       setHistoryLoading(false);
@@ -615,20 +634,22 @@ export function WordDetail({
     if (prevActiveIdRef.current !== nextActiveId) {
       prevActiveIdRef.current = nextActiveId;
       if (validWordId) {
-        void loadMemberships(validWordId, { silent: true });
+        void loadMemberships(validWordId, { silent: true, coalesce: true });
       }
     }
   }, [active?.id, validWordId, loadMemberships]);
 
   useEffect(() => {
     if (!validWordId) return;
-    let lastForegroundAt = 0;
+    let sameTickScheduled = false;
     const onForeground = () => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      const nowMs = +now();
-      if (nowMs - lastForegroundAt < 150) return;
-      lastForegroundAt = nowMs;
-      void loadMemberships(validWordId, { silent: true, deduplicate: true });
+      if (sameTickScheduled) return;
+      sameTickScheduled = true;
+      queueMicrotask(() => {
+        sameTickScheduled = false;
+      });
+      void loadMemberships(validWordId, { silent: true, coalesce: true });
     };
     window.addEventListener('focus', onForeground);
     window.addEventListener('pageshow', onForeground);
@@ -677,7 +698,7 @@ export function WordDetail({
     if (!targetDetails) return;
     const result = await addWordbookWords(book.id, [targetDetails.wordId], generation);
     if (!aliveRef.current || currentWordIdRef.current !== targetDetails.wordId) return;
-    void loadMemberships(targetDetails.wordId, { silent: true });
+    void loadMemberships(targetDetails.wordId, { silent: true, coalesce: true });
     if (result.added > 0) {
       showToast(`已加入「${book.name}」`);
     } else {
@@ -718,7 +739,7 @@ export function WordDetail({
       }
       const result = await addWordbookWords(targetBook.id, [targetDetails.wordId], generation);
       if (aliveRef.current && currentWordIdRef.current === targetDetails.wordId) {
-        void loadMemberships(targetDetails.wordId, { silent: true });
+        void loadMemberships(targetDetails.wordId, { silent: true, coalesce: true });
         showToast(result.added > 0 ? `已加入「${targetBook.name}」` : `已在「${targetBook.name}」中`);
       }
     } catch (err: unknown) {

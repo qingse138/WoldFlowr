@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '../components/Button';
 import buttonStyles from '../components/Button.module.css';
@@ -19,8 +19,19 @@ import {
   type ConsolidationRoundReview,
   type ConsolidationView,
 } from '../services/consolidation-sessions';
+import { DataGenerationError } from '../services/data-generation';
 import { Tag } from '../components/Tag';
 import styles from './ConsolidationPage.module.css';
+
+type SummaryReviewError =
+  | { kind: 'generation-changed'; message: string }
+  | { kind: 'generation-unavailable'; message: string }
+  | { kind: 'error'; message: string };
+
+function reopenConsolidationHome() {
+  window.history.replaceState(null, '', '#/');
+  window.location.reload();
+}
 
 export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
   view: ConsolidationView;
@@ -37,10 +48,12 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [review, setReview] = useState<ConsolidationRoundReview | null>(null);
-  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewError, setReviewError] = useState<SummaryReviewError | null>(null);
   const [reviewLoading, setReviewLoading] = useState(true);
   const [reviewAttempt, setReviewAttempt] = useState(0);
   const [wordsExpanded, setWordsExpanded] = useState(false);
+  const reviewExpiredRef = useRef(false);
+  const reviewSeqRef = useRef(0);
   const launch = useConsolidationLaunch(refresh);
 
   useEffect(() => {
@@ -55,19 +68,33 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
   }, [id, updatedAt, attempt]);
 
   useEffect(() => {
+    if (reviewExpiredRef.current) return;
     let alive = true;
+    const seq = ++reviewSeqRef.current;
     setReviewLoading(true);
     setReviewError(null);
     void getConsolidationRoundReview(id, generation).then(data => {
-      if (alive) {
-        setReview(data);
-        setReviewLoading(false);
-      }
+      if (!alive || reviewExpiredRef.current || seq !== reviewSeqRef.current) return;
+      setReview(data);
+      setReviewLoading(false);
     }, reason => {
-      if (alive) {
-        setReviewError(describeConsolidationError(reason));
-        setReviewLoading(false);
+      if (!alive || reviewExpiredRef.current || seq !== reviewSeqRef.current) return;
+      if (reason instanceof DataGenerationError && reason.code === 'generation-changed') {
+        reviewExpiredRef.current = true;
+        setReview(null);
+        setWordsExpanded(false);
+        setReviewError({ kind: 'generation-changed', message: reason.message });
+      } else if (reason instanceof DataGenerationError && reason.code === 'generation-unavailable') {
+        setReview(null);
+        setWordsExpanded(false);
+        setReviewError({
+          kind: 'generation-unavailable',
+          message: `无法核实本地数据代次：${reason.message}。请稍后重试。`,
+        });
+      } else {
+        setReviewError({ kind: 'error', message: describeConsolidationError(reason) });
       }
+      setReviewLoading(false);
     });
     return () => { alive = false; };
   }, [id, updatedAt, generation, reviewAttempt]);
@@ -103,11 +130,11 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
         <div className={styles.row}>
           <h3 className={styles.subHeading}>
             本轮已练习词表
-            {review
+            {review && reviewError?.kind !== 'generation-changed'
               ? `（${formatCount(review.uniqueWordCount)} 词 · ${formatCount(review.scoredCount)} 次评分）`
               : ''}
           </h3>
-          {review && review.words.length > 0 && (
+          {review && review.words.length > 0 && reviewError?.kind !== 'generation-changed' && (
             <Button
               variant="plain"
               compact
@@ -118,9 +145,20 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
             </Button>
           )}
         </div>
-        {reviewError ? (
+        {reviewError?.kind === 'generation-changed' ? (
           <div className={styles.stack}>
-            <InlineMessage tone="error">已练习词表读取失败：{reviewError}</InlineMessage>
+            <InlineMessage tone="error">{reviewError.message}</InlineMessage>
+            <Button variant="secondary" compact onClick={reopenConsolidationHome}>
+              重新打开首页
+            </Button>
+          </div>
+        ) : reviewError ? (
+          <div className={styles.stack}>
+            <InlineMessage tone="error">
+              {reviewError.kind === 'generation-unavailable'
+                ? reviewError.message
+                : `已练习词表读取失败：${reviewError.message}`}
+            </InlineMessage>
             <Button variant="secondary" compact onClick={() => setReviewAttempt(v => v + 1)}>
               重新读取词表
             </Button>
@@ -133,11 +171,13 @@ export function ConsolidationSummary({ view, busy, refresh, onStartNewRound }: {
           <ul className={styles.reviewList}>
             {review.words.map(item => (
               <li key={item.wordId} className={styles.reviewItem}>
-                <div className={styles.row}>
-                  <strong>{item.word ?? '词条内容暂不可用'}</strong>
-                  <Tag tone={item.latestRating === 'Again' ? 'warning' : 'default'}>
-                    最近：{recallRatingLabel(item.latestRating)}
-                  </Tag>
+                <div className={styles.practicedItemHead}>
+                  <strong className={styles.practicedWord}>{item.word ?? '词条内容暂不可用'}</strong>
+                  <div className={styles.practicedBadges}>
+                    <Tag tone={item.latestRating === 'Again' ? 'warning' : 'default'}>
+                      最近：{recallRatingLabel(item.latestRating)}
+                    </Tag>
+                  </div>
                 </div>
                 <p className={styles.reviewHint}>
                   共评分 {formatCount(item.ratingCount)} 次

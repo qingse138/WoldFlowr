@@ -184,39 +184,87 @@ export function DictionaryProvider({ children }: { children: ReactNode }) {
   const activeVersionRef = useRef<string | null>(null);
   activeVersionRef.current = availability.status === 'available' ? availability.activeVersion : null;
 
-  const fetchLocalEntryCount = useCallback((targetVersion: string) => {
-    const seq = ++localCountSeqRef.current;
-    setLocalEntryCount(Object.freeze({ status: 'loading', activeVersion: targetVersion, entryCount: null }));
-    void getLocalDictionaryStats().then((stats) => {
-      if (!aliveRef.current || seq !== localCountSeqRef.current) return;
-      if (activeVersionRef.current !== targetVersion) return;
-      if (stats.status === 'available' && stats.activeVersion === targetVersion) {
-        setLocalEntryCount(Object.freeze({
-          status: 'ready',
-          activeVersion: stats.activeVersion,
-          entryCount: stats.entryCount,
-        }));
-      } else if (stats.status === 'unknown') {
-        setLocalEntryCount(Object.freeze({
-          status: 'error',
-          activeVersion: targetVersion,
-          entryCount: null,
-          error: stats.error,
-        }));
-      } else if (stats.status === 'available') {
-        // Active version changed while reading; accept if it matches the latest availability.
-        if (activeVersionRef.current === stats.activeVersion) {
-          setLocalEntryCount(Object.freeze({
-            status: 'ready',
-            activeVersion: stats.activeVersion,
-            entryCount: stats.entryCount,
-          }));
-        }
-      } else {
-        setLocalEntryCount(initialLocalEntryCount);
-      }
-    });
+  const updateLocalEntryCount = useCallback((next: Readonly<LocalEntryCountState>) => {
+    localEntryCountRef.current = next;
+    setLocalEntryCount(next);
   }, []);
+
+  const fetchLocalEntryCount = useCallback((targetVersion: string, mismatchAttempt = 0) => {
+    const seq = ++localCountSeqRef.current;
+    updateLocalEntryCount(
+      Object.freeze({ status: 'loading', activeVersion: targetVersion, entryCount: null }),
+    );
+    void getLocalDictionaryStats().then(
+      (stats) => {
+        if (!aliveRef.current || seq !== localCountSeqRef.current) return;
+        const liveVersion = activeVersionRef.current;
+        if (!liveVersion) {
+          updateLocalEntryCount(initialLocalEntryCount);
+          return;
+        }
+        if (liveVersion !== targetVersion) {
+          // Availability has already moved to another version; discard this stale read.
+          return;
+        }
+        if (stats.status === 'available' && stats.activeVersion === targetVersion) {
+          updateLocalEntryCount(
+            Object.freeze({
+              status: 'ready',
+              activeVersion: stats.activeVersion,
+              entryCount: stats.entryCount,
+            }),
+          );
+          return;
+        }
+        if (stats.status === 'unknown') {
+          updateLocalEntryCount(
+            Object.freeze({
+              status: 'error',
+              activeVersion: targetVersion,
+              entryCount: null,
+              error: stats.error,
+            }),
+          );
+          return;
+        }
+        if (stats.status === 'available' && stats.activeVersion !== targetVersion) {
+          // Version temporarily diverged between availability state and local stats transaction.
+          // Never attribute another version's count to targetVersion; allow at most one bounded retry,
+          // then exit loading cleanly with a retryable error state.
+          if (mismatchAttempt < 1) {
+            fetchLocalEntryCount(targetVersion, mismatchAttempt + 1);
+            return;
+          }
+          updateLocalEntryCount(
+            Object.freeze({
+              status: 'error',
+              activeVersion: targetVersion,
+              entryCount: null,
+              error: {
+                code: 'storage' as const,
+                message: '本地词典版本状态暂不一致，未能确认当前版本词条数量，请重新读取。',
+              },
+            }),
+          );
+          return;
+        }
+        updateLocalEntryCount(initialLocalEntryCount);
+      },
+      (error: unknown) => {
+        if (!aliveRef.current || seq !== localCountSeqRef.current) return;
+        if (activeVersionRef.current !== targetVersion) return;
+        const message = error instanceof Error ? error.message : String(error);
+        updateLocalEntryCount(
+          Object.freeze({
+            status: 'error',
+            activeVersion: targetVersion,
+            entryCount: null,
+            error: { code: 'storage' as const, message },
+          }),
+        );
+      },
+    );
+  }, [updateLocalEntryCount]);
 
   const ensureLocalEntryCount = useCallback(() => {
     localCountRequestedRef.current = true;
@@ -226,14 +274,14 @@ export function DictionaryProvider({ children }: { children: ReactNode }) {
     if (current.activeVersion === activeVersion && (current.status === 'loading' || current.status === 'ready')) {
       return;
     }
-    fetchLocalEntryCount(activeVersion);
+    fetchLocalEntryCount(activeVersion, 0);
   }, [fetchLocalEntryCount]);
 
   const retryLocalEntryCount = useCallback(() => {
     localCountRequestedRef.current = true;
     const activeVersion = activeVersionRef.current;
     if (!activeVersion) return;
-    fetchLocalEntryCount(activeVersion);
+    fetchLocalEntryCount(activeVersion, 0);
   }, [fetchLocalEntryCount]);
 
   useEffect(() => {
@@ -267,7 +315,7 @@ export function DictionaryProvider({ children }: { children: ReactNode }) {
     const activeVersion = availability.status === 'available' ? availability.activeVersion : null;
     if (!activeVersion) {
       localCountSeqRef.current += 1;
-      setLocalEntryCount(initialLocalEntryCount);
+      updateLocalEntryCount(initialLocalEntryCount);
       return;
     }
     if (!localCountRequestedRef.current) return;
@@ -275,8 +323,8 @@ export function DictionaryProvider({ children }: { children: ReactNode }) {
     if (current.activeVersion === activeVersion && (current.status === 'loading' || current.status === 'ready')) {
       return;
     }
-    fetchLocalEntryCount(activeVersion);
-  }, [availability, fetchLocalEntryCount]);
+    fetchLocalEntryCount(activeVersion, 0);
+  }, [availability, fetchLocalEntryCount, updateLocalEntryCount]);
 
   const retry = useCallback(async (): Promise<DictionaryImportResult> => {
     const result = await prepareDictionary();

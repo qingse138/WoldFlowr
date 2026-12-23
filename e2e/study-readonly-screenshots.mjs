@@ -122,8 +122,11 @@ try {
   await page.getByRole('button', { name: /^认识/ }).click();
   await page.getByRole('button', { name: '词表' }).click();
   await expect(page.getByText(/已练习 · 2 词/)).toBeVisible();
+  await capture('consolidation-practiced-list', 320, 568);
   await capture('consolidation-practiced-list', 390, 844);
+  await capture('consolidation-practiced-list', 820, 1180);
   await capture('consolidation-practiced-list', 1180, 820);
+  await capture('consolidation-practiced-list', 1440, 900);
   await capture('consolidation-practiced-list-dark', 390, 844, { colorScheme: 'dark' });
   await page.emulateMedia({ colorScheme: 'light' });
 

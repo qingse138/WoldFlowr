@@ -106,6 +106,31 @@ function sameWordIds(left: readonly WordId[], right: readonly WordId[]): boolean
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
+function getPracticeableIds(review: SpellingRoundReview, prompt: SpellingPrompt): WordId[] {
+  return review.mistakes
+    .filter(item => (prompt === 'dictation' ? item.canPracticeWithDictation : item.canPracticeWithTranslation))
+    .map(item => item.wordId);
+}
+
+function isMistakeIntentValidForReview(
+  intent: MistakeRetryIntent,
+  sessionId: string,
+  review: SpellingRoundReview,
+): boolean {
+  if (
+    intent.sessionId !== sessionId ||
+    intent.wordbookId !== review.wordbookId ||
+    intent.studyDate !== review.currentStudyDate ||
+    intent.generation !== review.generation ||
+    !review.wordbookExists ||
+    !review.isActiveWordbook
+  ) {
+    return false;
+  }
+  const currentIds = getPracticeableIds(review, intent.prompt);
+  return currentIds.length > 0 && sameWordIds(intent.wordIds, currentIds);
+}
+
 function sameMistakeIntent(
   intent: MistakeRetryIntent | null,
   sessionId: string,
@@ -155,8 +180,18 @@ function SpellingRound({ id }: { id: string }) {
   const pendingRefresh = useRef(false);
   const readSequence = useRef(0);
   const reviewSequence = useRef(0);
-  const mistakeRetryLock = useRef(false);
+  const readingRef = useRef(true);
+  const readErrorRef = useRef<string | null>(null);
+  const reviewLoadingRef = useRef(false);
+  const reviewErrorRef = useRef<string | null>(null);
+  const roundReviewRef = useRef<SpellingRoundReview | null>(null);
+  roundReviewRef.current = roundReview;
+  const listOpenRef = useRef(false);
+  listOpenRef.current = listOpen;
+  const inFlightMistakeRetryRef = useRef<{ intent: MistakeRetryIntent; epoch: number; runSeq: number } | null>(null);
+  const mistakeRetryPendingRef = useRef<MistakeRetryIntent | null>(null);
   const mistakeRetryEpoch = useRef(0);
+  const mistakeRetryRunSeq = useRef(0);
   const [loadedDictVersion, setLoadedDictVersion] = useState<string | null | undefined>(undefined);
   const handledDictVersionRef = useRef<string | null | undefined>(undefined);
   const feedbackReference = useRef<FeedbackReference | null | undefined>(undefined);
@@ -172,6 +207,15 @@ function SpellingRound({ id }: { id: string }) {
   const shownFeedback = readError ? null : snapshot?.feedback;
   const savedAwaitingRead = notice?.kind === 'saved';
 
+  const invalidateMistakeRetry = useCallback(() => {
+    mistakeRetryEpoch.current++;
+    inFlightMistakeRetryRef.current = null;
+    mistakeRetryPendingRef.current = null;
+    setMistakeRetryPending(null);
+    setMistakeRetryError(null);
+    setMistakeRetryBusy(false);
+  }, []);
+
   useEffect(() => {
     active.current = true;
     return () => {
@@ -179,62 +223,68 @@ function SpellingRound({ id }: { id: string }) {
       readSequence.current++;
       reviewSequence.current++;
       mistakeRetryEpoch.current++;
+      inFlightMistakeRetryRef.current = null;
+      mistakeRetryPendingRef.current = null;
     };
   }, []);
 
-  const loadRoundReview = useCallback(async () => {
+  const loadRoundReview = useCallback(async (preAllocatedSeq?: number) => {
     if (expiredRef.current) return;
-    const seq = ++reviewSequence.current;
+    const seq = preAllocatedSeq ?? ++reviewSequence.current;
+    reviewLoadingRef.current = true;
+    reviewErrorRef.current = null;
     setReviewLoading(true);
     setReviewError(null);
     try {
       const next = await getSpellingRoundReview(id, generation);
       if (!active.current || seq !== reviewSequence.current) return;
+      roundReviewRef.current = next;
       setRoundReview(next);
+      reviewErrorRef.current = null;
       setReviewError(null);
-      setMistakeRetryPending(prev => {
-        if (!prev) return null;
-        if (
-          prev.wordbookId !== next.wordbookId ||
-          prev.studyDate !== next.currentStudyDate ||
-          prev.generation !== next.generation ||
-          !next.wordbookExists ||
-          !next.isActiveWordbook
-        ) {
-          mistakeRetryEpoch.current++;
-          setMistakeRetryError(null);
-          return null;
-        }
-        return prev;
-      });
+
+      // Validate both in-flight launch intent and retryable pending intent outside React state updaters.
+      const inFlight = inFlightMistakeRetryRef.current;
+      const pending = mistakeRetryPendingRef.current;
+      const inFlightInvalid = inFlight !== null && !isMistakeIntentValidForReview(inFlight.intent, id, next);
+      const pendingInvalid = pending !== null && !isMistakeIntentValidForReview(pending, id, next);
+      if (inFlightInvalid || pendingInvalid) {
+        invalidateMistakeRetry();
+      }
     } catch (error) {
       if (!active.current || seq !== reviewSequence.current) return;
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         expiredRef.current = true;
         pendingRefresh.current = false;
-        mistakeRetryEpoch.current++;
-        setMistakeRetryPending(null);
-        setMistakeRetryError(null);
+        invalidateMistakeRetry();
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
+        roundReviewRef.current = null;
         setRoundReview(null);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
+        readErrorRef.current = null;
         setReadError(null);
       } else {
-        setReviewError(describeSpellingError(error));
+        const message = describeSpellingError(error);
+        reviewErrorRef.current = message;
+        setReviewError(message);
       }
     } finally {
-      if (active.current && seq === reviewSequence.current) {
-        setReviewLoading(false);
+      if (seq === reviewSequence.current) {
+        reviewLoadingRef.current = false;
+        if (active.current) {
+          setReviewLoading(false);
+        }
       }
     }
-  }, [id, generation]);
+  }, [id, generation, invalidateMistakeRetry]);
 
   const read = useCallback(async () => {
     const request = ++readSequence.current;
     const reference = feedbackReference.current;
     pendingRefresh.current = false;
+    readingRef.current = true;
     setReading(true);
     setNotice(current => current?.kind === 'conflict' && current.synced ? { ...current, synced: false } : current);
     let dictVersionAtStart: string | null = null;
@@ -243,6 +293,7 @@ function SpellingRound({ id }: { id: string }) {
       const next = await getSpellingRoundSnapshot(id, generation, reference?.operationId);
       if (request !== readSequence.current) return;
       setLoadedDictVersion(dictVersionAtStart);
+      const nextFeedback = reference === feedbackReference.current ? next.feedback : null;
       if (reference === feedbackReference.current) {
         setSnapshot(next);
         if (reference && !next.feedback) {
@@ -252,6 +303,7 @@ function SpellingRound({ id }: { id: string }) {
       } else {
         setSnapshot({ ...next, feedback: null });
       }
+      readErrorRef.current = null;
       setReadError(null);
       setNotice(current => {
         if (current?.kind === 'saved') return null;
@@ -261,24 +313,47 @@ function SpellingRound({ id }: { id: string }) {
         }
         return current;
       });
+
+      // Seamlessly chain review refresh before releasing readingRef so there is zero gap
+      // between snapshot completion and review eligibility verification (P1-2).
+      const nextPendingReconciliation =
+        next.view.state === 'completed' && next.summary?.session.status === 'active';
+      const nextSummaryVisible = Boolean(!nextFeedback && next.summary && !nextPendingReconciliation);
+      if (nextSummaryVisible || listOpenRef.current) {
+        const reviewSeq = ++reviewSequence.current;
+        reviewLoadingRef.current = true;
+        reviewErrorRef.current = null;
+        setReviewLoading(true);
+        setReviewError(null);
+        void loadRoundReview(reviewSeq);
+      }
     } catch (error) {
       if (request !== readSequence.current) return;
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         expiredRef.current = true;
         pendingRefresh.current = false;
+        invalidateMistakeRetry();
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
+        roundReviewRef.current = null;
+        setRoundReview(null);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
+        readErrorRef.current = null;
         setReadError(null);
       } else {
         setLoadedDictVersion(prev => (prev === undefined ? dictVersionAtStart : prev));
-        setReadError(describeSpellingError(error));
+        const message = describeSpellingError(error);
+        readErrorRef.current = message;
+        setReadError(message);
       }
     } finally {
-      if (request === readSequence.current) setReading(false);
+      if (request === readSequence.current) {
+        readingRef.current = false;
+        if (active.current) setReading(false);
+      }
     }
-  }, [id, generation]);
+  }, [id, generation, invalidateMistakeRetry, loadRoundReview]);
 
   const refresh = useCallback(() => {
     if (expiredRef.current || expired) return;
@@ -290,9 +365,9 @@ function SpellingRound({ id }: { id: string }) {
   }, [read, expired]);
 
   const refreshState: StudyRefreshState = view
-    ? view.state === 'ready' || view.state === 'quota-reached'
+    ? view.state === 'ready' || view.state === 'quota-reached' || view.state === 'completed'
       ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
-      : view.state === 'completed' || view.state === 'book-deleted'
+      : view.state === 'book-deleted'
         ? { status: 'ready', studyDate: view.currentStudyDate }
         : { status: 'unmatched' }
     : readError
@@ -321,6 +396,15 @@ function SpellingRound({ id }: { id: string }) {
 
   function continueAfterFeedback() {
     saveFeedbackReference(null);
+    const willShowSummary = Boolean(snapshot?.summary && !pendingReconciliation);
+    if (willShowSummary) {
+      const reviewSeq = ++reviewSequence.current;
+      reviewLoadingRef.current = true;
+      reviewErrorRef.current = null;
+      setReviewLoading(true);
+      setReviewError(null);
+      void loadRoundReview(reviewSeq);
+    }
     setSnapshot(current => current && { ...current, feedback: null });
   }
 
@@ -346,10 +430,14 @@ function SpellingRound({ id }: { id: string }) {
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         expiredRef.current = true;
         pendingRefresh.current = false;
+        invalidateMistakeRetry();
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
+        roundReviewRef.current = null;
+        setRoundReview(null);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
+        readErrorRef.current = null;
         setReadError(null);
       } else if (error instanceof SpellingError &&
         (error.code === 'stale-operation' || error.code === 'quota-reached' || error.code === 'session-not-found')) {
@@ -396,52 +484,65 @@ function SpellingRound({ id }: { id: string }) {
   const completionLabel = view?.state === 'completed' ? '查看总结' : '继续下一题';
   const staleNotice = notice?.kind === 'conflict';
 
-  const sessionPosition = view?.session.position ?? null;
-  const sessionUpdatedAt = view?.session.updatedAt ?? null;
-
-  useEffect(() => {
-    if (expired || !view) return;
-    if (!listOpen && !isSummaryVisible) return;
-    void loadRoundReview();
-  }, [expired, view, listOpen, isSummaryVisible, sessionPosition, sessionUpdatedAt, dictionary.activeVersion, loadRoundReview]);
-
   const closeList = () => setListOpen(false);
+  const openList = () => {
+    setListOpen(true);
+    if (!expiredRef.current && view) {
+      const reviewSeq = ++reviewSequence.current;
+      reviewLoadingRef.current = true;
+      reviewErrorRef.current = null;
+      setReviewLoading(true);
+      setReviewError(null);
+      void loadRoundReview(reviewSeq);
+    }
+  };
 
   async function startMistakeRetry(targetPrompt: SpellingPrompt, targetWordIds: WordId[]) {
+    const currentReview = roundReviewRef.current;
     if (
-      !roundReview ||
-      mistakeRetryLock.current ||
+      !currentReview ||
+      inFlightMistakeRetryRef.current !== null ||
       locked.current ||
       expiredRef.current ||
       expired ||
-      blocked ||
-      !roundReview.wordbookExists ||
-      !roundReview.isActiveWordbook ||
+      readingRef.current ||
+      readErrorRef.current !== null ||
+      reviewLoadingRef.current ||
+      reviewErrorRef.current !== null ||
+      !currentReview.wordbookExists ||
+      !currentReview.isActiveWordbook ||
       targetWordIds.length === 0
     ) {
       return;
     }
 
+    const latestPracticeableIds = getPracticeableIds(currentReview, targetPrompt);
+    if (!sameWordIds(latestPracticeableIds, targetWordIds)) {
+      return;
+    }
+
+    const existingPending = mistakeRetryPendingRef.current;
     const intent: MistakeRetryIntent = sameMistakeIntent(
-      mistakeRetryPending,
+      existingPending,
       id,
-      roundReview,
+      currentReview,
       targetPrompt,
       targetWordIds,
     )
-      ? mistakeRetryPending!
+      ? existingPending!
       : {
           requestId: createSpellingRequestId(),
           sessionId: id,
-          wordbookId: roundReview.wordbookId,
-          studyDate: roundReview.currentStudyDate,
-          generation: roundReview.generation,
+          wordbookId: currentReview.wordbookId,
+          studyDate: currentReview.currentStudyDate,
+          generation: currentReview.generation,
           prompt: targetPrompt,
           wordIds: [...targetWordIds],
         };
 
-    mistakeRetryLock.current = true;
     const myEpoch = mistakeRetryEpoch.current;
+    const myRunSeq = ++mistakeRetryRunSeq.current;
+    inFlightMistakeRetryRef.current = { intent, epoch: myEpoch, runSeq: myRunSeq };
     setMistakeRetryBusy(true);
     setMistakeRetryError(null);
     try {
@@ -458,12 +559,14 @@ function SpellingRound({ id }: { id: string }) {
       );
       if (!active.current || myEpoch !== mistakeRetryEpoch.current) return;
       if (nextView) {
+        mistakeRetryPendingRef.current = null;
         setMistakeRetryPending(null);
         setMistakesSheetOpen(false);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
         void navigate(spellingRoundPath(nextView.session.id), { replace: true, state: { entry: location?.entry } });
       } else {
+        mistakeRetryPendingRef.current = null;
         setMistakeRetryPending(null);
         setMistakeRetryError('当前没有可重练的错词，请重新核对本轮错词状态。');
         void loadRoundReview();
@@ -473,26 +576,30 @@ function SpellingRound({ id }: { id: string }) {
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
         expiredRef.current = true;
         pendingRefresh.current = false;
-        setMistakeRetryPending(null);
-        setMistakeRetryError(null);
+        invalidateMistakeRetry();
         setNotice({ kind: 'expired', message: error.message });
         setSnapshot(null);
+        roundReviewRef.current = null;
         setRoundReview(null);
         feedbackReference.current = null;
         storeFeedbackReference(id, null);
+        readErrorRef.current = null;
         setReadError(null);
       } else if (error instanceof SpellingError && error.code !== 'settings-changed') {
+        mistakeRetryPendingRef.current = null;
         setMistakeRetryPending(null);
         setMistakeRetryError(describeSpellingError(error));
         void read();
-        void loadRoundReview();
       } else {
+        mistakeRetryPendingRef.current = intent;
         setMistakeRetryPending(intent);
         setMistakeRetryError(`启动错词重练失败，可重试。 ${describeSpellingError(error)}`);
       }
     } finally {
-      mistakeRetryLock.current = false;
-      if (active.current) setMistakeRetryBusy(false);
+      if (inFlightMistakeRetryRef.current?.runSeq === myRunSeq) {
+        inFlightMistakeRetryRef.current = null;
+        if (active.current) setMistakeRetryBusy(false);
+      }
     }
   }
 
@@ -528,7 +635,7 @@ function SpellingRound({ id }: { id: string }) {
             ref={listTrigger}
             type="button"
             className={practice.toggle}
-            onClick={() => (listOpen ? closeList() : setListOpen(true))}
+            onClick={() => (listOpen ? closeList() : openList())}
             aria-expanded={listOpen}
           >
             {listOpen ? '收起词表' : '已答'}
@@ -661,7 +768,7 @@ function SpellingRound({ id }: { id: string }) {
                 {roundReview.wordbookExists && roundReview.isActiveWordbook && defaultPracticeableIds.length > 0 && (
                   <Button
                     busy={mistakeRetryBusy}
-                    disabled={blocked || mistakeRetryBusy}
+                    disabled={blocked || reading || reviewLoading || Boolean(reviewError) || mistakeRetryBusy}
                     onClick={() => void startMistakeRetry(defaultRetryPrompt, defaultPracticeableIds)}
                   >
                     {sameMistakeIntent(mistakeRetryPending, id, roundReview, defaultRetryPrompt, defaultPracticeableIds)
@@ -677,7 +784,7 @@ function SpellingRound({ id }: { id: string }) {
                     <Button
                       variant="secondary"
                       busy={mistakeRetryBusy}
-                      disabled={blocked || mistakeRetryBusy}
+                      disabled={blocked || reading || reviewLoading || Boolean(reviewError) || mistakeRetryBusy}
                       onClick={() => void startMistakeRetry('dictation', dictationPracticeableIds)}
                     >
                       改用英文听写重练（{formatCount(dictationPracticeableIds.length)} 词）
@@ -689,9 +796,7 @@ function SpellingRound({ id }: { id: string }) {
                     variant="plain"
                     disabled={mistakeRetryBusy}
                     onClick={() => {
-                      mistakeRetryEpoch.current++;
-                      setMistakeRetryPending(null);
-                      setMistakeRetryError(null);
+                      invalidateMistakeRetry();
                       void loadRoundReview();
                     }}
                   >
