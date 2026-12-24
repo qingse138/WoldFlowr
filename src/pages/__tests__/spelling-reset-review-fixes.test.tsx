@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastProvider } from '../../components/Toast';
 import { bookPath, wordPath } from '../../components/format';
 import { db } from '../../db/instance';
+import { userStore, userTableNames } from '../../db/database';
 import { DataGenerationProvider } from '../../hooks/useDataGeneration';
 import { DictionaryProvider } from '../../hooks/useDictionaryStatus';
 import { SettingsProvider } from '../../hooks/useSettings';
@@ -34,7 +35,7 @@ import {
   removeWordbookWords,
   setActiveWordbook,
 } from '../../services/wordbooks';
-import type { WordId } from '../../types';
+import type { RecallReview, SpellingReview, WordId } from '../../types';
 import { WordDetail } from '../WordDetailPage';
 import { WordbookDetail } from '../WordbookDetailPage';
 import { renderApp, resetDb, seedDictionary } from './helpers';
@@ -828,5 +829,716 @@ describe('spelling-reset UI review fixes (NB-1 UI, NB-5a..h, NB-6a..d, NB-7a..d,
     expect(wbCall).toBe(2);
     expect(resetSpyWb).toHaveBeenCalledTimes(0);
     expect(await db.spellingCards.get(apple)).toBeDefined();
+  });
+
+  // =========================================================================
+  // Round 2 Targeted Review Fixes: NEW-P2-1 (NB-16a..g) & NEW-P2-2 (NB-18a..i)
+  // =========================================================================
+
+  async function snapshot13Tables() {
+    const entries = await Promise.all(
+      userTableNames.map(async (name) => [name, await db.table(userStore(name)).toArray()] as const),
+    );
+    const generation = await db.runtimeState.get('generation');
+    return { generation, tables: Object.fromEntries(entries) };
+  }
+
+  async function seedBulkHistoryReviews(wordId: WordId, spellingCount: number, recallCount = 0) {
+    const baseMs = now().getTime() - 10 * 24 * 60 * 60 * 1_000;
+    const spellingRows: SpellingReview[] = Array.from({ length: spellingCount }, (_, i) => ({
+      id: `nb16-sp-${String(i).padStart(3, '0')}`,
+      wordId,
+      sessionId: `spelling:nb16-legacy-${Math.floor(i / 10)}`,
+      rating: i % 3 === 0 ? 'Hard' : 'Good',
+      reviewedAt: baseMs + i * 60_000,
+      studyDate: '2026-12-10',
+      submission: {
+        position: i % 10,
+        answer: wordId.slice('word:v1:'.length),
+        prompt: 'translation',
+        hintsUsed: i % 3 === 0 ? ['first-letter'] : [],
+        source: 'daily',
+        activeDurationMs: 1_200,
+      },
+    }));
+    if (spellingRows.length > 0) {
+      await db.spellingReviews.bulkAdd(spellingRows);
+    }
+
+    const recallRows: RecallReview[] = Array.from({ length: recallCount }, (_, i) => ({
+      id: `nb16-rc-${String(i).padStart(3, '0')}`,
+      wordId,
+      sessionId: `recall:nb16-legacy-${Math.floor(i / 10)}`,
+      rating: 'Good',
+      reviewedAt: baseMs + i * 60_000,
+      studyDate: '2026-12-10',
+      task: 'review',
+    }));
+    if (recallRows.length > 0) {
+      await db.recallReviews.bulkAdd(recallRows);
+    }
+  }
+
+  it('NEW-P2-1 (NB-16a, NB-16b, NB-16g): in-flight spelling pagination during reset never sticks busy on late resolve/reject, and full 61+ pagination has zero duplicates or missing records', async () => {
+    const user = userEvent.setup();
+    const gen = await getDataGeneration();
+    const bookA = await createWordbook('分页重置词本', gen);
+    await addWordbookWords(bookA.id, [apple], gen);
+    // 1 real practiced session (creates spellingCard + 1 review) + 60 historical reviews = 61 total spelling reviews!
+    await seedPracticedWords(bookA.id, [apple]);
+    await seedBulkHistoryReviews(apple, 60, 0);
+    const totalReviewsInDb = await db.spellingReviews.where('wordId').equals(apple).count();
+    expect(totalReviewsInDb).toBe(61);
+
+    const realHistory = wordHistoryService.getWordLearningHistory;
+    const staleResolvePage = createDeferred<Awaited<ReturnType<typeof realHistory>>>();
+    let interceptSpellingPage = false;
+    const historySpy = vi
+      .spyOn(wordHistoryService, 'getWordLearningHistory')
+      .mockImplementation(async (id, opts) => {
+        if (interceptSpellingPage && id === apple && (opts?.spelling?.offset ?? 0) > 0) {
+          interceptSpellingPage = false;
+          return staleResolvePage.promise;
+        }
+        return realHistory(id, opts);
+      });
+
+    renderApp(wordPath(apple));
+    // Initial first page renders 20 of 61 spelling records
+    const loadMoreBtn = (await screen.findByRole('button', {
+      name: /加载更多拼写记录（已显示 20 \/ 61）/,
+    })) as HTMLButtonElement;
+    expect(loadMoreBtn.disabled).toBe(false);
+
+    // NB-16a: Start spelling pagination and hang it in flight
+    const stalePreResetSnapshot = await realHistory(apple, {
+      recall: { offset: 0, limit: 1 },
+      spelling: { offset: 20, limit: 20 },
+    });
+    expect(stalePreResetSnapshot.spellingCard).not.toBeNull();
+    interceptSpellingPage = true;
+    await user.click(loadMoreBtn);
+    await waitFor(() => expect(loadMoreBtn.getAttribute('aria-busy')).toBe('true'));
+
+    // While pagination is in flight, confirm spelling reset!
+    await user.click(screen.getByRole('button', { name: '重置拼写状态' }));
+    const dialog = await screen.findByRole('dialog', { name: '重置拼写状态' });
+    await within(dialog).findByText(/确定重置「apple」的拼写状态/);
+    await user.click(within(dialog).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText(/已重置「apple」的拼写状态/);
+
+    // Release stale pre-reset pagination late (resolve with non-null spellingCard!)
+    await act(async () => {
+      staleResolvePage.resolve(stalePreResetSnapshot);
+    });
+
+    // Stale resolve MUST NOT overwrite reset spellingCard, and load-more button MUST NOT stay stuck disabled/busy!
+    expect(screen.queryByRole('button', { name: '重置拼写状态' })).toBeNull();
+    expect(screen.getByText(/当前无有效拼写卡片状态.*仍保留 61 条历史拼写记录/)).toBeTruthy();
+    const afterResolveBtn = screen.getByRole('button', {
+      name: /加载更多拼写记录（已显示 20 \/ 61）/,
+    }) as HTMLButtonElement;
+    expect(afterResolveBtn.disabled).toBe(false);
+    expect(afterResolveBtn.getAttribute('aria-busy')).not.toBe('true');
+
+    // NB-16g: Paginate all the way to the end (20 -> 40 -> 60 -> 61) and verify exact count, unique IDs, and 0 DB writes!
+    const beforePaginationSnapshot = await snapshot13Tables();
+    const callsBeforePaginate = historySpy.mock.calls.length;
+
+    await user.click(afterResolveBtn);
+    await screen.findByRole('button', { name: /加载更多拼写记录（已显示 40 \/ 61）/ });
+    expect(historySpy.mock.calls.length).toBeGreaterThan(callsBeforePaginate);
+
+    await user.click(screen.getByRole('button', { name: /加载更多拼写记录（已显示 40 \/ 61）/ }));
+    await screen.findByRole('button', { name: /加载更多拼写记录（已显示 60 \/ 61）/ });
+
+    await user.click(screen.getByRole('button', { name: /加载更多拼写记录（已显示 60 \/ 61）/ }));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /加载更多拼写记录/ })).toBeNull(),
+    );
+
+    // Verify all 61 rendered list items correspond to 61 unique review IDs in DB, zero duplicates, zero writes!
+    const spellingHistoryRegion = screen.getByRole('region', { name: '历史拼写记录' });
+    const renderedRows = within(spellingHistoryRegion).getAllByRole('listitem');
+    expect(renderedRows).toHaveLength(61);
+    const dbRows = await db.spellingReviews.where('wordId').equals(apple).toArray();
+    expect(new Set(dbRows.map((r) => r.id)).size).toBe(61);
+    expect(await snapshot13Tables()).toEqual(beforePaginationSnapshot);
+
+    // --- NB-16b: In-flight spelling pagination rejects late after reset -> no stale error, button not stuck ---
+    cleanup();
+    vi.restoreAllMocks();
+    await seedPracticedWords(bookA.id, [apple]); // 62 total now
+    const staleRejectPage = createDeferred<Awaited<ReturnType<typeof realHistory>>>();
+    let interceptReject = false;
+    const historySpy2 = vi
+      .spyOn(wordHistoryService, 'getWordLearningHistory')
+      .mockImplementation(async (id, opts) => {
+        if (interceptReject && id === apple && (opts?.spelling?.offset ?? 0) > 0) {
+          interceptReject = false;
+          return staleRejectPage.promise;
+        }
+        return realHistory(id, opts);
+      });
+
+    renderApp(wordPath(apple));
+    const btnB = (await screen.findByRole('button', {
+      name: /加载更多拼写记录（已显示 20 \/ 62）/,
+    })) as HTMLButtonElement;
+    interceptReject = true;
+    await user.click(btnB);
+    await waitFor(() => expect(btnB.getAttribute('aria-busy')).toBe('true'));
+
+    await user.click(screen.getByRole('button', { name: '重置拼写状态' }));
+    const dialogB = await screen.findByRole('dialog', { name: '重置拼写状态' });
+    await within(dialogB).findByText(/确定重置「apple」的拼写状态/);
+    await user.click(within(dialogB).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText(/已重置「apple」的拼写状态/);
+
+    // Reject stale pagination late -> MUST NOT inject error toast/banner, button MUST remain clickable!
+    await act(async () => {
+      staleRejectPage.reject(new Error('stale-pagination-failure'));
+    });
+    expect(screen.queryByText(/操作失败，请稍后重试/)).toBeNull();
+    const btnBAfter = screen.getByRole('button', {
+      name: /加载更多拼写记录（已显示 20 \/ 62）/,
+    }) as HTMLButtonElement;
+    expect(btnBAfter.disabled).toBe(false);
+    expect(btnBAfter.getAttribute('aria-busy')).not.toBe('true');
+
+    const callsBeforeB = historySpy2.mock.calls.length;
+    await user.click(btnBAfter);
+    await screen.findByRole('button', { name: /加载更多拼写记录（已显示 40 \/ 62）/ });
+    expect(historySpy2.mock.calls.length).toBeGreaterThan(callsBeforeB);
+  });
+
+  it('NEW-P2-1 (NB-16c, NB-16d, NB-16e, NB-16f): concurrent recall+spelling pagination during reset, post-reset reload failure + recheck interleaving, and old finally never unlocking new pagination', async () => {
+    const user = userEvent.setup();
+    const gen = await getDataGeneration();
+    const bookA = await createWordbook('双侧分页词本', gen);
+    await addWordbookWords(bookA.id, [apple], gen);
+    await seedPracticedWords(bookA.id, [apple]);
+    // 25 recall reviews + 25 extra spelling reviews (26 spelling total)
+    await seedBulkHistoryReviews(apple, 25, 25);
+
+    const realHistory = wordHistoryService.getWordLearningHistory;
+    const staleRecallDef = createDeferred<Awaited<ReturnType<typeof realHistory>>>();
+    const staleSpellingDef = createDeferred<Awaited<ReturnType<typeof realHistory>>>();
+    const newSpellingPageDef = createDeferred<Awaited<ReturnType<typeof realHistory>>>();
+
+    let stage: 'idle' | 'hold-both' | 'hold-new-spelling' | 'fail-post-reset' | 'hold-interleaved' =
+      'idle';
+    const historySpy = vi
+      .spyOn(wordHistoryService, 'getWordLearningHistory')
+      .mockImplementation(async (id, opts) => {
+        if (id === apple && stage === 'hold-both') {
+          if ((opts?.recall?.offset ?? 0) > 0) return staleRecallDef.promise;
+          if ((opts?.spelling?.offset ?? 0) > 0) return staleSpellingDef.promise;
+        }
+        if (id === apple && stage === 'hold-new-spelling' && (opts?.spelling?.offset ?? 0) > 0) {
+          stage = 'idle';
+          return newSpellingPageDef.promise;
+        }
+        if (id === apple && stage === 'fail-post-reset' && (opts?.spelling?.offset ?? 0) === 0) {
+          stage = 'idle';
+          throw new Error('simulated-post-reset-reload-fail');
+        }
+        return realHistory(id, opts);
+      });
+
+    renderApp(wordPath(apple));
+    const recallBtn = (await screen.findByRole('button', {
+      name: /加载更多历史记录（已显示 20 \/ 25）/,
+    })) as HTMLButtonElement;
+    const spellingBtn = (await screen.findByRole('button', {
+      name: /加载更多拼写记录（已显示 20 \/ 26）/,
+    })) as HTMLButtonElement;
+
+    // NB-16c & NB-16d: Put BOTH recall and spelling paginations in flight simultaneously!
+    stage = 'hold-both';
+    await user.click(recallBtn);
+    await user.click(spellingBtn);
+    await waitFor(() => {
+      expect(recallBtn.getAttribute('aria-busy')).toBe('true');
+      expect(spellingBtn.getAttribute('aria-busy')).toBe('true');
+    });
+
+    // Perform spelling reset while both paginations are in flight
+    await user.click(screen.getByRole('button', { name: '重置拼写状态' }));
+    const dialog = await screen.findByRole('dialog', { name: '重置拼写状态' });
+    await within(dialog).findByText(/确定重置「apple」的拼写状态/);
+    stage = 'idle';
+    await user.click(within(dialog).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText(/已重置「apple」的拼写状态/);
+
+    // Immediately after reset, BOTH recall and spelling buttons are cleanly unlocked (not stuck busy)!
+    expect(
+      (screen.getByRole('button', { name: /加载更多历史记录/ }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(
+      (screen.getByRole('button', { name: /加载更多拼写记录/ }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    // NB-16f: Start a NEW spelling pagination (held on newSpellingPageDef), THEN settle OLD spelling & recall paginations!
+    stage = 'hold-new-spelling';
+    const freshSpellingBtn = screen.getByRole('button', {
+      name: /加载更多拼写记录/,
+    }) as HTMLButtonElement;
+    await user.click(freshSpellingBtn);
+    await waitFor(() => expect(freshSpellingBtn.getAttribute('aria-busy')).toBe('true'));
+    const callsWhileNewPending = historySpy.mock.calls.length;
+
+    // Settle old recall (reject) and old spelling (resolve) while new pagination is still in flight!
+    const oldPage = await realHistory(apple, {
+      recall: { offset: 0, limit: 1 },
+      spelling: { offset: 20, limit: 20 },
+    });
+    await act(async () => {
+      staleRecallDef.reject(new Error('old-recall-fail'));
+      staleSpellingDef.resolve(oldPage);
+    });
+
+    // Old finally MUST NOT prematurely unlock the NEW spelling pagination!
+    expect(freshSpellingBtn.disabled).toBe(true);
+    expect(freshSpellingBtn.getAttribute('aria-busy')).toBe('true');
+    fireEvent.click(freshSpellingBtn);
+    expect(historySpy.mock.calls.length).toBe(callsWhileNewPending);
+
+    // Resolve the NEW spelling pagination -> loads all 26 spelling records cleanly!
+    await act(async () => {
+      newSpellingPageDef.resolve(oldPage);
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /加载更多拼写记录/ })).toBeNull(),
+    );
+    expect(
+      within(screen.getByRole('region', { name: '历史拼写记录' })).getAllByRole('listitem'),
+    ).toHaveLength(26);
+
+    // Recall side also continues paginating cleanly to all 25 records!
+    await user.click(screen.getByRole('button', { name: /加载更多历史记录/ }));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /加载更多历史记录/ })).toBeNull(),
+    );
+    expect(
+      within(screen.getByRole('region', { name: '历史背诵记录' })).getAllByRole('listitem'),
+    ).toHaveLength(25);
+
+    // --- NB-16e: Post-reset reload fails -> user triggers pagination + interleaved recheck -> converges cleanly ---
+    cleanup();
+    vi.restoreAllMocks();
+    await seedPracticedWords(bookA.id, [apple]); // 27 spelling reviews
+    const interleavedPageDef = createDeferred<Awaited<ReturnType<typeof realHistory>>>();
+    let eStage: 'idle' | 'fail-reload' | 'hold-page' = 'idle';
+    vi.spyOn(wordHistoryService, 'getWordLearningHistory').mockImplementation(async (id, opts) => {
+      if (id === apple && eStage === 'fail-reload' && (opts?.spelling?.offset ?? 0) === 0) {
+        eStage = 'idle';
+        throw new Error('nb16e-reload-fail');
+      }
+      if (id === apple && eStage === 'hold-page' && (opts?.spelling?.offset ?? 0) > 0) {
+        eStage = 'idle';
+        return interleavedPageDef.promise;
+      }
+      return realHistory(id, opts);
+    });
+
+    renderApp(wordPath(apple));
+    await screen.findByRole('button', { name: '重置拼写状态' });
+    await user.click(screen.getByRole('button', { name: '重置拼写状态' }));
+    const dialogE = await screen.findByRole('dialog', { name: '重置拼写状态' });
+    await within(dialogE).findByText(/确定重置「apple」的拼写状态/);
+    eStage = 'fail-reload';
+    await user.click(within(dialogE).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText(/重置已提交，当前状态暂时无法重新读取/);
+
+    // Start pagination during reload-failed state, then click manual recheck while pagination is in flight!
+    const pageBtnE = screen.getByRole('button', { name: /加载更多拼写记录/ }) as HTMLButtonElement;
+    eStage = 'hold-page';
+    await user.click(pageBtnE);
+    await waitFor(() => expect(pageBtnE.getAttribute('aria-busy')).toBe('true'));
+
+    await user.click(screen.getByRole('button', { name: '重新核对状态' }));
+    await screen.findByText(/已重新核对最新拼写状态/);
+
+    // Release stale interleaved pagination late
+    const pageDataE = await realHistory(apple, {
+      recall: { offset: 0, limit: 1 },
+      spelling: { offset: 20, limit: 20 },
+    });
+    await act(async () => {
+      interleavedPageDef.resolve(pageDataE);
+    });
+
+    const pageBtnEAfter = screen.getByRole('button', {
+      name: /加载更多拼写记录/,
+    }) as HTMLButtonElement;
+    expect(pageBtnEAfter.disabled).toBe(false);
+    expect(pageBtnEAfter.getAttribute('aria-busy')).not.toBe('true');
+    await user.click(pageBtnEAfter);
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /加载更多拼写记录/ })).toBeNull(),
+    );
+    expect(
+      within(screen.getByRole('region', { name: '历史拼写记录' })).getAllByRole('listitem'),
+    ).toHaveLength(27);
+  });
+
+  it('NEW-P2-2 (NB-18a, NB-18b, NB-18c, NB-18d, NB-18e, NB-18i): changing sort/filter/search/A->B->A during verifying hands off safely, isolates stale verify, and allows subsequent legitimate reset', async () => {
+    const user = userEvent.setup();
+    const gen = await getDataGeneration();
+    const bookA = await createWordbook('核对切查询词本', gen);
+    await addWordbookWords(bookA.id, [apple, banana, cherry], gen);
+    await seedPracticedWords(bookA.id, [apple, banana, cherry]);
+
+    const realStats = wordbookService.getWordbookStats;
+    const staleVerifyStats1 = createDeferred<Awaited<ReturnType<typeof realStats>>>();
+    const staleVerifyStatsB = createDeferred<Awaited<ReturnType<typeof realStats>>>();
+    let statsInterceptMode: 'off' | 'hold-first' | 'hold-second' = 'off';
+    const resetSpy = vi.spyOn(spellingResetService, 'resetSpellingState');
+    vi.spyOn(wordbookService, 'getWordbookStats').mockImplementation(async (id) => {
+      const res = await realStats(id);
+      if (statsInterceptMode === 'hold-first') {
+        statsInterceptMode = 'hold-second';
+        return staleVerifyStats1.promise.then(() => res);
+      }
+      if (statsInterceptMode === 'hold-second') {
+        statsInterceptMode = 'off';
+        return staleVerifyStatsB.promise.then(() => res);
+      }
+      return res;
+    });
+
+    renderApp(bookPath(bookA.id));
+    await screen.findByText('apple');
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /apple/ }));
+    await user.click(screen.getByRole('button', { name: '重置拼写' }));
+
+    const dialog1 = await screen.findByRole('dialog', { name: '批量重置拼写状态' });
+    await within(dialog1).findByText(/确定重置这 1 个单词的拼写状态/);
+    statsInterceptMode = 'hold-first';
+    await user.click(within(dialog1).getByRole('button', { name: '确认重置拼写状态' }));
+
+    // Entered verifying state!
+    await screen.findByText('正在核对最新拼写状态…');
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+    expect(await db.spellingCards.get(apple)).toBeUndefined();
+
+    // NB-18a & NB-18d & NB-18e: While verifying, change sort A -> B (alphabetical, held on staleVerifyStatsB) -> A (importOrder, resolves cleanly!)
+    const sortSelect = screen.getByLabelText('排序方式');
+    await user.selectOptions(sortSelect, 'alphabetical');
+    await user.selectOptions(sortSelect, 'importOrder');
+
+    // Handoff to latest query A2 completes verification -> verifying banner disappears!
+    await waitFor(() => expect(screen.queryByText('正在核对最新拼写状态…')).toBeNull());
+    // Stale old Toast MUST NOT appear!
+    expect(screen.queryByText(/已重置 1 个单词的拼写状态/)).toBeNull();
+    // Still only 1 write call!
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+
+    // Select banana NOW before stale verifications settle, then release stale A1 (resolve) and stale B (reject)!
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /banana/ }));
+    const resetBtnAfter = screen.getByRole('button', { name: '重置拼写' }) as HTMLButtonElement;
+    expect(resetBtnAfter.disabled).toBe(false);
+
+    const latestStats = await realStats(bookA.id);
+    await act(async () => {
+      staleVerifyStats1.resolve(latestStats);
+      staleVerifyStatsB.reject(new Error('stale-B-verify-fail'));
+    });
+    // Stale callbacks MUST NOT show stale toast, MUST NOT set reload-failed, MUST NOT clear banana selection!
+    expect(screen.queryByText(/已重置 1 个单词的拼写状态/)).toBeNull();
+    expect(screen.queryByText(/暂时无法重新读取/)).toBeNull();
+    expect(screen.getByText(/来源词本：「核对切查询词本」 · 已选 1 项/)).toBeTruthy();
+
+    // NB-18i: Legitimately reset banana -> proves zero permanent lock & strict 13-table isolation!
+    const beforeSecondReset = await snapshot13Tables();
+    await user.click(resetBtnAfter);
+    const dialog2 = await screen.findByRole('dialog', { name: '批量重置拼写状态' });
+    await within(dialog2).findByText(/确定重置这 1 个单词的拼写状态/);
+    await user.click(within(dialog2).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText(/已重置 1 个单词的拼写状态/);
+    expect(resetSpy).toHaveBeenCalledTimes(2);
+    const afterSecondReset = await snapshot13Tables();
+    expect(afterSecondReset.generation).toEqual(beforeSecondReset.generation);
+    for (const table of userTableNames) {
+      if (table === 'spellingCards') {
+        expect(afterSecondReset.tables.spellingCards).toEqual(
+          (beforeSecondReset.tables.spellingCards as Array<{ wordId: string }>).filter(
+            (r) => r.wordId !== banana,
+          ),
+        );
+      } else {
+        expect(afterSecondReset.tables[table]).toEqual(beforeSecondReset.tables[table]);
+      }
+    }
+
+    // --- NB-18b & NB-18c: Verify filter change AND search + clear search during verifying ---
+    cleanup();
+    vi.restoreAllMocks();
+    await seedPracticedWords(bookA.id, [apple, banana]);
+
+    const holdVerifyForFilter = createDeferred<Awaited<ReturnType<typeof realStats>>>();
+    let holdOnce = false;
+    const resetSpy2 = vi.spyOn(spellingResetService, 'resetSpellingState');
+    vi.spyOn(wordbookService, 'getWordbookStats').mockImplementation(async (id) => {
+      const res = await realStats(id);
+      if (holdOnce) {
+        holdOnce = false;
+        return holdVerifyForFilter.promise.then(() => res);
+      }
+      return res;
+    });
+
+    renderApp(bookPath(bookA.id));
+    await screen.findByText('apple');
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /apple/ }));
+    await user.click(screen.getByRole('button', { name: '重置拼写' }));
+    const dialogF = await screen.findByRole('dialog', { name: '批量重置拼写状态' });
+    await within(dialogF).findByText(/确定重置这 1 个单词的拼写状态/);
+    holdOnce = true;
+    await user.click(within(dialogF).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText('正在核对最新拼写状态…');
+
+    // NB-18b: Toggle direction + change spelling filter during verifying!
+    await user.click(screen.getByRole('button', { name: /切换排序方向/ }));
+    await user.click(screen.getByRole('button', { name: /更多筛选/ }));
+    await user.click(screen.getByRole('button', { name: /已拼写/ }));
+    await waitFor(() => expect(screen.queryByText('正在核对最新拼写状态…')).toBeNull());
+    // Now NB-18c: Reset banana, hang verifying, type search AND clear search!
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /banana/ }));
+    await user.click(screen.getByRole('button', { name: '重置拼写' }));
+    const dialogS = await screen.findByRole('dialog', { name: '批量重置拼写状态' });
+    await within(dialogS).findByText(/确定重置这 1 个单词的拼写状态/);
+    const holdVerifyForSearch = createDeferred<Awaited<ReturnType<typeof realStats>>>();
+    vi.spyOn(wordbookService, 'getWordbookStats').mockImplementationOnce(async (id) => {
+      const res = await realStats(id);
+      return holdVerifyForSearch.promise.then(() => res);
+    });
+    await user.click(within(dialogS).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText('正在核对最新拼写状态…');
+
+    const searchInput = screen.getByRole('searchbox', { name: '搜索单词本成员' });
+    await user.type(searchInput, 'cherry');
+    await waitFor(() => expect(screen.queryByText('正在核对最新拼写状态…')).toBeNull());
+    await user.clear(searchInput);
+    await screen.findByText('cherry');
+    expect(resetSpy2).toHaveBeenCalledTimes(2);
+    // Select cherry -> reset button enabled (no permanent lock!)
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /cherry/ }));
+    expect((screen.getByRole('button', { name: '重置拼写' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    await act(async () => {
+      holdVerifyForFilter.resolve(await realStats(bookA.id));
+      holdVerifyForSearch.resolve(await realStats(bookA.id));
+    });
+
+    // Also verify switching browse wordbook A -> B -> A during verifying cleanly restores A's reset entry!
+    cleanup();
+    vi.restoreAllMocks();
+    const bookB = await createWordbook('切换核对副词本', gen);
+    await addWordbookWords(bookB.id, [cherry], gen);
+    await seedPracticedWords(bookA.id, [apple, banana]);
+    const holdVerifySwitch = createDeferred<Awaited<ReturnType<typeof realStats>>>();
+    let holdSwitchOnce = false;
+    vi.spyOn(wordbookService, 'getWordbookStats').mockImplementation(async (id) => {
+      const res = await realStats(id);
+      if (holdSwitchOnce && id === bookA.id) {
+        holdSwitchOnce = false;
+        return holdVerifySwitch.promise.then(() => res);
+      }
+      return res;
+    });
+
+    renderSwitchableWordbookDetail(bookA.id, bookB.id);
+    await screen.findByText('apple');
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /apple/ }));
+    await user.click(screen.getByRole('button', { name: '重置拼写' }));
+    const dialogSw = await screen.findByRole('dialog', { name: '批量重置拼写状态' });
+    await within(dialogSw).findByText(/确定重置这 1 个单词的拼写状态/);
+    holdSwitchOnce = true;
+    await user.click(within(dialogSw).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText('正在核对最新拼写状态…');
+
+    // Switch A -> B -> A while verifying is still pending!
+    await user.click(screen.getByRole('button', { name: 'switch-book-B' }));
+    await screen.findByText('cherry');
+    await user.click(screen.getByRole('button', { name: 'switch-book-A' }));
+    await screen.findByText('banana');
+    expect(screen.queryByText('正在核对最新拼写状态…')).toBeNull();
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /banana/ }));
+    expect((screen.getByRole('button', { name: '重置拼写' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    await act(async () => {
+      holdVerifySwitch.resolve(await realStats(bookA.id));
+    });
+    expect(screen.queryByText(/已重置 1 个单词的拼写状态/)).toBeNull();
+  });
+
+  it('NEW-P2-2 (NB-18f, NB-18g, NB-18h): query change during verifying preserves generation-changed terminal priority, never clears generation-unavailable on query change, and recovers read-error via read-only recheck', async () => {
+    const user = userEvent.setup();
+    const gen0 = await getDataGeneration();
+    const bookA = await createWordbook('核对安全边界词本', gen0);
+    await addWordbookWords(bookA.id, [apple, banana, cherry], gen0);
+    await seedPracticedWords(bookA.id, [apple, banana, cherry]);
+    const backupText = (await createBackupService(db, now).exportBackup()).text;
+
+    const realStats = wordbookService.getWordbookStats;
+    const realList = learningWordListService.listLearningWords;
+    const realGetGen = dataGeneration.getDataGeneration;
+
+    // --- NB-18g: Query change during verifying encounters generation-unavailable -> ordinary query change MUST NOT clear it -> explicit read-only recheck recovers ---
+    const holdVerifyG = createDeferred<Awaited<ReturnType<typeof realStats>>>();
+    let genUnavailable = false;
+    let holdFirstG = false;
+    const resetSpyG = vi.spyOn(spellingResetService, 'resetSpellingState');
+    vi.spyOn(wordbookService, 'getWordbookStats').mockImplementation(async (id) => {
+      const res = await realStats(id);
+      if (holdFirstG) {
+        holdFirstG = false;
+        return holdVerifyG.promise.then(() => res);
+      }
+      return res;
+    });
+    vi.spyOn(dataGeneration, 'getDataGeneration').mockImplementation(async () => {
+      if (genUnavailable) {
+        throw new DataGenerationError('generation-unavailable');
+      }
+      return realGetGen();
+    });
+
+    renderApp(bookPath(bookA.id));
+    await screen.findByText('apple');
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /apple/ }));
+    await user.click(screen.getByRole('button', { name: '重置拼写' }));
+    const dialogG = await screen.findByRole('dialog', { name: '批量重置拼写状态' });
+    await within(dialogG).findByText(/确定重置这 1 个单词的拼写状态/);
+    holdFirstG = true;
+    await user.click(within(dialogG).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText('正在核对最新拼写状态…');
+
+    // Trigger generation-unavailable when user switches sort during verifying!
+    genUnavailable = true;
+    await user.selectOptions(screen.getByLabelText('排序方式'), 'alphabetical');
+    await screen.findByText(/重置已提交，但暂时无法核实当前数据代次/);
+    expect(screen.queryByText(/数据已恢复/)).toBeNull();
+
+    // Ordinary query change MUST NOT clear generation-unavailable back to writable!
+    genUnavailable = false;
+    await user.selectOptions(screen.getByLabelText('排序方式'), 'importOrder');
+    await screen.findByText('banana');
+    expect(screen.getByText(/重置已提交，但暂时无法核实当前数据代次/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /banana/ }));
+    expect((screen.getByRole('button', { name: '重置拼写' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    // Explicit read-only recheck verifies generation === G and unlocks cleanly with 0 extra writes!
+    await user.click(screen.getByRole('button', { name: '重新核对状态' }));
+    await screen.findByText('已重新核对最新拼写状态');
+    expect(resetSpyG).toHaveBeenCalledTimes(1);
+    expect((screen.getByRole('button', { name: '重置拼写' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    await act(async () => {
+      holdVerifyG.resolve(await realStats(bookA.id));
+    });
+
+    // --- NB-18h: Query change during verifying hits list read failure -> reload-failed + read-only recheck recovers (0 extra writes) ---
+    cleanup();
+    vi.restoreAllMocks();
+    const holdVerifyH = createDeferred<Awaited<ReturnType<typeof realStats>>>();
+    let holdFirstH = false;
+    let failNewQueryList = false;
+    const resetSpyH = vi.spyOn(spellingResetService, 'resetSpellingState');
+    vi.spyOn(wordbookService, 'getWordbookStats').mockImplementation(async (id) => {
+      const res = await realStats(id);
+      if (holdFirstH) {
+        holdFirstH = false;
+        return holdVerifyH.promise.then(() => res);
+      }
+      return res;
+    });
+    vi.spyOn(learningWordListService, 'listLearningWords').mockImplementation(async (...args) => {
+      if (failNewQueryList) {
+        failNewQueryList = false;
+        throw new Error('nb18h-list-read-error');
+      }
+      return realList(...args);
+    });
+
+    renderApp(bookPath(bookA.id));
+    await screen.findByText('banana');
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /banana/ }));
+    await user.click(screen.getByRole('button', { name: '重置拼写' }));
+    const dialogH = await screen.findByRole('dialog', { name: '批量重置拼写状态' });
+    await within(dialogH).findByText(/确定重置这 1 个单词的拼写状态/);
+    holdFirstH = true;
+    await user.click(within(dialogH).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText('正在核对最新拼写状态…');
+
+    failNewQueryList = true;
+    await user.selectOptions(screen.getByLabelText('排序方式'), 'alphabetical');
+    await screen.findByText(/重置已提交，当前状态暂时无法重新读取/);
+    expect(resetSpyH).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: '重新核对状态' }));
+    await screen.findByText('已重新核对最新拼写状态');
+    await screen.findByText('cherry');
+    expect(resetSpyH).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      holdVerifyH.resolve(await realStats(bookA.id));
+    });
+
+    // --- NB-18f: Silent full restore during query change in verifying -> terminal post-commit restore wins highest priority! ---
+    cleanup();
+    vi.restoreAllMocks();
+    const holdVerifyF = createDeferred<Awaited<ReturnType<typeof realStats>>>();
+    let holdFirstF = false;
+    vi.spyOn(wordbookService, 'getWordbookStats').mockImplementation(async (id) => {
+      const res = await realStats(id);
+      if (holdFirstF) {
+        holdFirstF = false;
+        return holdVerifyF.promise.then(() => res);
+      }
+      return res;
+    });
+
+    renderApp(bookPath(bookA.id));
+    await screen.findByText('cherry');
+    await user.click(screen.getByRole('button', { name: '选择' }));
+    await user.click(screen.getByRole('checkbox', { name: /cherry/ }));
+    await user.click(screen.getByRole('button', { name: '重置拼写' }));
+    const dialogF = await screen.findByRole('dialog', { name: '批量重置拼写状态' });
+    await within(dialogF).findByText(/确定重置这 1 个单词的拼写状态/);
+    holdFirstF = true;
+    await user.click(within(dialogF).getByRole('button', { name: '确认重置拼写状态' }));
+    await screen.findByText('正在核对最新拼写状态…');
+
+    // Silent full restore advances generation G -> G+1 BEFORE user changes sort!
+    await silentRestoreFromBackupText(backupText);
+    await user.selectOptions(screen.getByLabelText('排序方式'), 'alphabetical');
+
+    await screen.findByText(/数据已恢复，刚才提交的重置可能已被恢复覆盖/);
+    expect(screen.queryByText(/已重置 1 个单词的拼写状态/)).toBeNull();
+    // Another query change MUST NOT overwrite terminal restore!
+    await user.selectOptions(screen.getByLabelText('排序方式'), 'importOrder');
+    expect(screen.getByText(/数据已恢复，刚才提交的重置可能已被恢复覆盖/)).toBeTruthy();
+
+    await act(async () => {
+      holdVerifyF.resolve(await realStats(bookA.id));
+    });
+    expect(screen.getByText(/数据已恢复，刚才提交的重置可能已被恢复覆盖/)).toBeTruthy();
   });
 });

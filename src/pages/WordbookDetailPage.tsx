@@ -613,6 +613,7 @@ export function WordbookDetail({
   const spellingResetOpSeqRef = useRef(0);
   const spellingResetActiveOpSeqRef = useRef<number | null>(null);
   const spellingResetRecheckSeqRef = useRef(0);
+  const spellingResetVerifySeqRef = useRef(0);
   const bookVisitSeqRef = useRef(0);
   const queryVisitSeqRef = useRef(0);
   const aliveRef = useRef(true);
@@ -756,6 +757,7 @@ export function WordbookDetail({
   useEffect(() => {
     bookVisitSeqRef.current += 1;
     spellingResetRecheckSeqRef.current += 1;
+    spellingResetVerifySeqRef.current += 1;
     spellingResetActiveOpSeqRef.current = null;
     spellingResetBusyRef.current = false;
     setSpellingResetBusy(false);
@@ -870,6 +872,81 @@ export function WordbookDetail({
     [applyListFailure, applyListPage],
   );
 
+  const runPostCommitVerifyForQuery = useCallback(
+    async (target: WordListQuery) => {
+      const startBookVisit = bookVisitSeqRef.current;
+      const startQueryVisit = queryVisitSeqRef.current;
+      const verifySeq = ++spellingResetVerifySeqRef.current;
+      const loadSeq = ++loadSeqRef.current;
+      const expectedGen = generationRef.current;
+      const versionAtFetch = activeVersionRef.current;
+
+      moreSeqRef.current += 1;
+      loadingMoreLockRef.current = null;
+      setLoadingMore(false);
+      setListResult(null);
+
+      const verified = await readVerifiedWordbookAfterReset(
+        target.bookId,
+        target,
+        expectedGen,
+        versionAtFetch,
+      );
+
+      if (verified.kind === 'generation-changed') {
+        if (aliveRef.current) enterSpellingRestoredTerminal('post-commit');
+        return;
+      }
+
+      if (
+        !aliveRef.current ||
+        startBookVisit !== bookVisitSeqRef.current ||
+        startQueryVisit !== queryVisitSeqRef.current ||
+        verifySeq !== spellingResetVerifySeqRef.current ||
+        queryRef.current !== target ||
+        spellingResetRestoredModeRef.current !== null
+      ) {
+        return;
+      }
+
+      if (verified.kind === 'generation-unavailable') {
+        const nextState: WordbookSpellingPostCommitState = {
+          kind: 'generation-unavailable',
+          bookId: target.bookId,
+          message: verified.message,
+        };
+        spellingResetPostCommitRef.current = nextState;
+        setSpellingResetPostCommit(nextState);
+        setListResult({ query: target, error: verified.message });
+        return;
+      }
+
+      if (verified.kind === 'read-error') {
+        const nextState: WordbookSpellingPostCommitState = {
+          kind: 'reload-failed',
+          bookId: target.bookId,
+          message: verified.message,
+        };
+        spellingResetPostCommitRef.current = nextState;
+        setSpellingResetPostCommit(nextState);
+        setListResult({ query: target, error: verified.message });
+        return;
+      }
+
+      // Confirmed same generation before & after read for the new query:
+      // resolve verifying state, apply latest stats & list, and restore legal reset entry without stale toast.
+      spellingResetPostCommitRef.current = null;
+      setSpellingResetPostCommit(null);
+      setStats(verified.stats);
+      if (verified.page && loadSeq === loadSeqRef.current) {
+        loadedVersionRef.current = { bookId: target.bookId, version: verified.versionAtFetch };
+        applyListPage(target, verified.page);
+      }
+      void refresh();
+    },
+    [applyListPage, enterSpellingRestoredTerminal, refresh],
+  );
+
   const loadedBookId = book?.id ?? null;
 
   useEffect(() => {
@@ -885,8 +962,21 @@ export function WordbookDetail({
     if (!query || loadedBookId !== query.bookId || searchPending) {
       return;
     }
+    if (spellingResetRestoredModeRef.current !== null) {
+      return;
+    }
+    // NEW-P2-2 (NB-18): When query changes while post-commit verification is in flight,
+    // hand off read-only generation + stats + list verification to the new query so
+    // `verifying` always converges safely without clearing generation protection early.
+    if (
+      spellingResetPostCommitRef.current?.kind === 'verifying' &&
+      spellingResetPostCommitRef.current.bookId === query.bookId
+    ) {
+      void runPostCommitVerifyForQuery(query);
+      return;
+    }
     void loadFirstPage(query);
-  }, [query, loadedBookId, searchPending, loadFirstPage]);
+  }, [query, loadedBookId, searchPending, loadFirstPage, runPostCommitVerifyForQuery]);
 
   // Synchronize cross-tab renames and deletions reflected by useWordbooks() refreshes
   // without causing reload loops or false positives during loading/errors.
@@ -1035,6 +1125,7 @@ export function WordbookDetail({
     const startQuery = queryRef.current;
     const startQueryVisit = queryVisitSeqRef.current;
     const recheckSeq = ++spellingResetRecheckSeqRef.current;
+    spellingResetVerifySeqRef.current += 1;
     const loadSeqBefore = ++loadSeqRef.current;
     moreSeqRef.current += 1;
     loadingMoreLockRef.current = null;
@@ -1047,6 +1138,10 @@ export function WordbookDetail({
         generationRef.current,
         activeVersionRef.current,
       );
+      if (verified.kind === 'generation-changed') {
+        if (aliveRef.current) enterSpellingRestoredTerminal('post-commit');
+        return;
+      }
       if (
         !aliveRef.current ||
         startBookVisit !== bookVisitSeqRef.current ||
@@ -1054,10 +1149,6 @@ export function WordbookDetail({
         bookRef.current?.id !== targetBookId ||
         spellingResetRestoredModeRef.current !== null
       ) {
-        return;
-      }
-      if (verified.kind === 'generation-changed') {
-        enterSpellingRestoredTerminal('post-commit');
         return;
       }
       if (verified.kind === 'generation-unavailable') {
@@ -1875,6 +1966,7 @@ export function WordbookDetail({
     spellingResetPostCommitRef.current = verifyingState;
     setSpellingResetPostCommit(verifyingState);
 
+    const verifySeq = ++spellingResetVerifySeqRef.current;
     const loadSeqBefore = ++loadSeqRef.current;
     moreSeqRef.current += 1;
     loadingMoreLockRef.current = null;
@@ -1890,7 +1982,11 @@ export function WordbookDetail({
       return;
     }
 
-    if (!isSameQueryVisit() || spellingResetRestoredModeRef.current !== null) {
+    if (
+      !isSameQueryVisit() ||
+      verifySeq !== spellingResetVerifySeqRef.current ||
+      spellingResetRestoredModeRef.current !== null
+    ) {
       return;
     }
     if (verified.kind === 'generation-unavailable') {

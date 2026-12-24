@@ -718,6 +718,20 @@
   - `e2e/spelling-ui.spec.ts` + `e2e/wordbook-refinement.spec.ts` + `e2e/search-word-detail-refinement.spec.ts` + `e2e/backup.spec.ts`：**88 通过 / 0 失败 / 12 跳过**（`backup.spec.ts` 6 项历史构建归档迁移双端按既有条件跳过）。
   - `e2e/phase5-ui.spec.ts`（`UI-P1-1`）：**8/8 通过**。
 
+### PR #27 第二轮最小定向修复验收（待修复基线 `d5631971e42e08d031d00ffa08fb1255cca8f481`，远端 CI `51600612178`）
+
+第一轮全部 6 项缺陷（P0-1 / P1-1 / P2-1 / P2-2 / P3-1 / P3-2）与 NB-9 同步加固均已独立复验通过并关闭；本轮仅在 `src/pages/WordDetailPage.tsx` 与 `src/pages/WordbookDetailPage.tsx` 最小修复复验新增的 2 项界面状态 P2 缺陷，零触碰核心服务、公共契约、数据库、备份、8A/8B 或第七批导出，无视觉变更：
+
+1. **NEW-P2-1（NB-16，`WordDetailPage.tsx`）**：抽取统一辅助函数 `resetHistoryPaginationState` / `advanceHistorySeq` 并增加按类型序号 `historyMoreSeqRef`，覆盖 `loadHistory`（含静默前台刷新）、词条访问切换、重置后历史核对与手动 `handleRecheckSpellingAfterReset` 全部递增 `historySeqRef` 路径，同步清理被废弃分页持有的锁、loading 与错误态；旧分页迟到 `resolve`/`reject`/`finally` 绝不覆盖新卡片、不写过期历史、不注入旧错误、不提前释放新分页锁，双侧并发分页及 61+ 条连续分页至末尾零重复零遗漏。
+2. **NEW-P2-2（NB-18，`WordbookDetailPage.tsx`）**：引入 `spellingResetVerifySeqRef` 与只读 `runPostCommitVerifyForQuery`，在 `spellingResetPostCommit.kind === 'verifying'` 期间若同词本发生搜索、清空搜索、筛选、排序、升降序或连续查询切换（含 `A→B→A`），将持久代次 + 统计 + 列表只读核对安全转交给最新查询（不无条件清空 `verifying` 提前开放写入口）；同代次核对通过后恢复合法重置入口且不弹旧成功 Toast，期间发生完整恢复仍保持 `generation-changed` 最高终态优先级，`generation-unavailable` 与普通读失败保留明确只读「重新核对状态」入口且普通切查询绝不清除 `generation-unavailable`。
+
+**第二轮验证结果**：
+- **Vitest 单元与界面集成**：在 `src/pages/__tests__/spelling-reset-review-fixes.test.tsx` 新增 4 组测试（覆盖 NB-16a–g 与 NB-18a–i，13 表逐值零额外写入及二次合法重置校验）；本文件连续 3 次 **11/11**、本批 4 文件联合 **31/31**、默认并行**连续 3 次全量 `npm test` 全部 70 文件 556/556 通过（0 失败、0 跳过）**。
+- **构建**：`npm run build`（4 套 `tsconfig` + Vite + SW precache 13 项）通过。
+- **双端生产 PWA 回归（Chromium + WebKit 串行，合计 54/54 通过、0 失败、0 跳过）**：
+  - 全量：`spelling-state-reset.spec.ts` **8/8**、`study-readonly-interfaces.spec.ts` **6/6**、`word-note-conflict.spec.ts` **6/6**。
+  - 直接相关回归：`wordbook-refinement.spec.ts` **16/16**、`search-word-detail-refinement.spec.ts` **10/10**、`spelling-ui.spec.ts` 定向 **8/8**。
+
 ### 自动化验证结果
 
 - **Vitest 单元与界面集成**：保留原有 525 项并新增 14 项（`spelling-reset.test.ts` 9 项 + `spelling-state-reset.test.tsx` 5 项，覆盖 CE-1 至 CE-25），默认并发**连续 3 次全量 `npm test` 全部通过（均 68 文件 539/539 通过，0 失败、0 跳过）**。

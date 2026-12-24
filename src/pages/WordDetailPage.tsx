@@ -516,6 +516,7 @@ export function WordDetail({
   const detailSeqRef = useRef(0);
   const historySeqRef = useRef(0);
   const historyMoreLocksRef = useRef(new Set<HistoryKind>());
+  const historyMoreSeqRef = useRef<Record<HistoryKind, number>>({ recall: 0, spelling: 0 });
   const historyPageSeqRef = useRef(0);
   const latestCardPageRef = useRef(0);
   const editingNoteRef = useRef(false);
@@ -614,15 +615,26 @@ export function WordDetail({
     [generation],
   );
 
+  const resetHistoryPaginationState = useCallback(() => {
+    historyMoreLocksRef.current.clear();
+    historyMoreSeqRef.current = { recall: 0, spelling: 0 };
+    latestCardPageRef.current = ++historyPageSeqRef.current;
+    setHistoryLoadingMore({ recall: false, spelling: false });
+    setHistoryMoreError({ recall: null, spelling: null });
+  }, []);
+
+  const advanceHistorySeq = useCallback(() => {
+    const nextSeq = ++historySeqRef.current;
+    resetHistoryPaginationState();
+    return nextSeq;
+  }, [resetHistoryPaginationState]);
+
   const loadHistory = useCallback(
     async (id: WordId, options?: { silent?: boolean }) => {
       const visitSeq = wordVisitSeqRef.current;
-      const seq = ++historySeqRef.current;
-      historyMoreLocksRef.current.clear();
+      const seq = advanceHistorySeq();
       if (!options?.silent) {
         setHistoryLoading(true);
-        setHistoryLoadingMore({ recall: false, spelling: false });
-        setHistoryMoreError({ recall: null, spelling: null });
         setHistoryError(null);
       }
       try {
@@ -675,7 +687,7 @@ export function WordDetail({
         }
       }
     },
-    [generation],
+    [generation, advanceHistorySeq],
   );
 
   const handleLoadMoreHistory = async (kind: HistoryKind) => {
@@ -694,6 +706,7 @@ export function WordDetail({
     const pageSeq = ++historyPageSeqRef.current;
     const current = history[kind];
     historyMoreLocksRef.current.add(kind);
+    historyMoreSeqRef.current[kind] = pageSeq;
     setHistoryLoadingMore((prev) => ({ ...prev, [kind]: true }));
     setHistoryMoreError((prev) => ({ ...prev, [kind]: null }));
     try {
@@ -706,6 +719,7 @@ export function WordDetail({
         !aliveRef.current ||
         visitSeq !== wordVisitSeqRef.current ||
         seq !== historySeqRef.current ||
+        historyMoreSeqRef.current[kind] !== pageSeq ||
         spellingResetRestoredModeRef.current !== null
       ) {
         return;
@@ -720,6 +734,7 @@ export function WordDetail({
           !aliveRef.current ||
           visitSeq !== wordVisitSeqRef.current ||
           seq !== historySeqRef.current ||
+          historyMoreSeqRef.current[kind] !== pageSeq ||
           spellingResetRestoredModeRef.current !== null
         ) {
           return;
@@ -743,6 +758,7 @@ export function WordDetail({
         aliveRef.current &&
         visitSeq === wordVisitSeqRef.current &&
         seq === historySeqRef.current &&
+        historyMoreSeqRef.current[kind] === pageSeq &&
         spellingResetRestoredModeRef.current === null
       ) {
         const message = describeError(err);
@@ -753,7 +769,8 @@ export function WordDetail({
       if (
         aliveRef.current &&
         visitSeq === wordVisitSeqRef.current &&
-        seq === historySeqRef.current
+        seq === historySeqRef.current &&
+        historyMoreSeqRef.current[kind] === pageSeq
       ) {
         historyMoreLocksRef.current.delete(kind);
         setHistoryLoadingMore((prev) => ({ ...prev, [kind]: false }));
@@ -765,7 +782,7 @@ export function WordDetail({
     // Advance visit & history sequence so any late resolve/reject/finally from a prior word visit
     // (including A -> B -> A) is strictly isolated and cannot contaminate the new visit.
     wordVisitSeqRef.current += 1;
-    historySeqRef.current += 1;
+    advanceHistorySeq();
     noteSessionSeqRef.current += 1;
     noteActionRef.current = false;
     noteAtEditRef.current = null;
@@ -812,7 +829,7 @@ export function WordDetail({
       setLoading(false);
       setHistoryLoading(false);
     }
-  }, [validWordId, loadDetails, loadHistory, loadMemberships]);
+  }, [validWordId, loadDetails, loadHistory, loadMemberships, advanceHistorySeq]);
 
   // Refresh wordbook memberships when active wordbook changes in this page
   // or when returning to foreground from another tab/page, without touching note drafts.
@@ -1276,7 +1293,7 @@ export function WordDetail({
     spellingResetPostCommitRef.current = verifyingState;
     setSpellingResetPostCommit(verifyingState);
 
-    const histSeq = ++historySeqRef.current;
+    const histSeq = advanceHistorySeq();
     const verified = await readVerifiedWordHistory(targetWordId, generation);
 
     if (verified.kind === 'generation-changed') {
@@ -1340,7 +1357,7 @@ export function WordDetail({
     }
     const targetWordId = validWordId;
     const visitSeq = wordVisitSeqRef.current;
-    const histSeq = ++historySeqRef.current;
+    const histSeq = advanceHistorySeq();
     setRecheckingSpellingAfterReset(true);
     try {
       const verified = await readVerifiedWordHistory(targetWordId, generation);
