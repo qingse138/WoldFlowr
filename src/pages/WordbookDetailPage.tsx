@@ -24,6 +24,7 @@ import { SearchField } from '../components/SearchField';
 import { Sheet } from '../components/Sheet';
 import { spellingPath, type SpellingSetupLocation } from '../components/spelling-ui';
 import { Spinner } from '../components/Spinner';
+import { SpellingResetSheet } from '../components/SpellingResetSheet';
 import { Tag } from '../components/Tag';
 import { TextField } from '../components/TextField';
 import { useToast } from '../components/Toast';
@@ -36,7 +37,11 @@ import { useStudyRefresh } from '../hooks/useStudyRefresh';
 import { useWordbooks } from '../hooks/useWordbooks';
 import { trackAppWrite } from '../lib/app-writes';
 import { getWordSpelling } from '../lib/word-identity';
-import { getDataGeneration, type DataGeneration } from '../services/data-generation';
+import {
+  DataGenerationError,
+  getDataGeneration,
+  type DataGeneration,
+} from '../services/data-generation';
 import {
   listLearningWords,
   type LearningWordFilter,
@@ -55,6 +60,12 @@ import {
   startRecallSession,
   startSelectedRecallSession,
 } from '../services/recall-sessions';
+import {
+  previewSpellingReset,
+  resetSpellingState,
+  SpellingResetError,
+  type SpellingResetPreview,
+} from '../services/spelling-reset';
 import {
   copyWordbook,
   copyWordbookWords,
@@ -127,6 +138,74 @@ type WordListResult = { query: WordListQuery } & (
   | { page: LearningWordListPage; error?: never }
   | { page?: never; error: string }
 );
+
+type VerifiedWordbookReload =
+  | { kind: 'ok'; stats: WordbookStats; page: LearningWordListPage | null; versionAtFetch: string | null }
+  | { kind: 'generation-changed' }
+  | { kind: 'generation-unavailable'; message: string }
+  | { kind: 'read-error'; message: string };
+
+type WordbookSpellingPostCommitState =
+  | { kind: 'verifying'; bookId: WordbookId }
+  | { kind: 'generation-unavailable'; bookId: WordbookId; message: string }
+  | { kind: 'reload-failed'; bookId: WordbookId; message: string };
+
+type WordbookSpellingRestoredMode = 'pre-commit' | 'post-commit';
+
+async function readVerifiedWordbookAfterReset(
+  targetBookId: WordbookId,
+  targetQuery: WordListQuery | null,
+  expectedGeneration: DataGeneration,
+  versionAtFetch: string | null,
+): Promise<VerifiedWordbookReload> {
+  try {
+    const genBefore = await getDataGeneration();
+    if (genBefore !== expectedGeneration) {
+      return { kind: 'generation-changed' };
+    }
+  } catch (err: unknown) {
+    if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+      return { kind: 'generation-changed' };
+    }
+    return { kind: 'generation-unavailable', message: describeError(err) };
+  }
+
+  let bookStats: WordbookStats;
+  let nextPage: LearningWordListPage | null;
+  try {
+    [bookStats, nextPage] = await Promise.all([
+      getWordbookStats(targetBookId),
+      targetQuery?.bookId === targetBookId ? readListPage(targetQuery, 0, PAGE_SIZE) : Promise.resolve(null),
+    ]);
+  } catch (err: unknown) {
+    try {
+      const genAfterError = await getDataGeneration();
+      if (genAfterError !== expectedGeneration) {
+        return { kind: 'generation-changed' };
+      }
+    } catch (genErr: unknown) {
+      if (genErr instanceof DataGenerationError && genErr.code === 'generation-changed') {
+        return { kind: 'generation-changed' };
+      }
+      return { kind: 'generation-unavailable', message: describeError(genErr) };
+    }
+    return { kind: 'read-error', message: describeError(err) };
+  }
+
+  try {
+    const genAfter = await getDataGeneration();
+    if (genAfter !== expectedGeneration) {
+      return { kind: 'generation-changed' };
+    }
+  } catch (err: unknown) {
+    if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+      return { kind: 'generation-changed' };
+    }
+    return { kind: 'generation-unavailable', message: describeError(err) };
+  }
+
+  return { kind: 'ok', stats: bookStats, page: nextPage, versionAtFetch };
+}
 
 function sameWordIdSet(wordIds: readonly WordId[], selected: ReadonlySet<WordId>): boolean {
   if (wordIds.length !== selected.size) return false;
@@ -296,10 +375,12 @@ function MemberDetail({
   bookId,
   wordId,
   onClose,
+  onSpellingReset,
 }: {
   bookId: string;
   wordId: WordId;
   onClose: () => void;
+  onSpellingReset?: () => void;
 }) {
   const generation = useDataGeneration();
   const { refresh } = useWordbooks();
@@ -324,7 +405,9 @@ function MemberDetail({
     }
   }, [bookId, wordId, generation, refresh]);
   useStudyRefresh(verify);
-  if (status === 'valid') return <WordDetail validWordId={wordId} onClose={onClose} />;
+  if (status === 'valid') {
+    return <WordDetail validWordId={wordId} onClose={onClose} onSpellingReset={onSpellingReset} />;
+  }
   return (
     <>
       <NavBar title="词条详情" onBack={onClose} />
@@ -479,6 +562,18 @@ export function WordbookDetail({
   const [studyIntent, setStudyIntent] = useState<StudyIntent | null>(null);
   const [resetIntent, setResetIntent] = useState<ResetIntent | null>(null);
   const [resetNotice, setResetNotice] = useState<string | null>(null);
+  const [spellingResetIntent, setSpellingResetIntent] = useState<BatchIntentBase | null>(null);
+  const [spellingResetPreview, setSpellingResetPreview] = useState<SpellingResetPreview | null>(null);
+  const [spellingResetPreviewLoading, setSpellingResetPreviewLoading] = useState(false);
+  const [spellingResetPreviewError, setSpellingResetPreviewError] = useState<string | null>(null);
+  const [spellingResetNotice, setSpellingResetNotice] = useState<string | null>(null);
+  const [spellingResetRestoredMode, setSpellingResetRestoredMode] =
+    useState<WordbookSpellingRestoredMode | null>(null);
+  const [spellingResetGenUnavailable, setSpellingResetGenUnavailable] = useState<string | null>(null);
+  const [spellingResetBusy, setSpellingResetBusy] = useState(false);
+  const [spellingResetPostCommit, setSpellingResetPostCommit] =
+    useState<WordbookSpellingPostCommitState | null>(null);
+  const [recheckingAfterReset, setRecheckingAfterReset] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
 
@@ -508,6 +603,19 @@ export function WordbookDetail({
   const deletingBookRef = useRef(false);
   const batchBusyRef = useRef(false);
   const resetBusyRef = useRef(false);
+  const spellingResetBusyRef = useRef(false);
+  const spellingResetPreviewLoadingRef = useRef(false);
+  const spellingResetPreviewRef = useRef<SpellingResetPreview | null>(null);
+  const spellingResetRestoredModeRef = useRef<WordbookSpellingRestoredMode | null>(null);
+  const spellingResetGenUnavailableRef = useRef<string | null>(null);
+  const spellingResetPostCommitRef = useRef<WordbookSpellingPostCommitState | null>(null);
+  const spellingResetPreviewSeqRef = useRef(0);
+  const spellingResetOpSeqRef = useRef(0);
+  const spellingResetActiveOpSeqRef = useRef<number | null>(null);
+  const spellingResetRecheckSeqRef = useRef(0);
+  const spellingResetVerifySeqRef = useRef(0);
+  const bookVisitSeqRef = useRef(0);
+  const queryVisitSeqRef = useRef(0);
   const aliveRef = useRef(true);
   const activeVersionRef = useRef<string | null>(view.activeVersion);
   activeVersionRef.current = view.activeVersion;
@@ -518,16 +626,53 @@ export function WordbookDetail({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      bookVisitSeqRef.current += 1;
+      queryVisitSeqRef.current += 1;
+      spellingResetPreviewSeqRef.current += 1;
+      spellingResetRecheckSeqRef.current += 1;
+      spellingResetPreviewLoadingRef.current = false;
+      spellingResetPreviewRef.current = null;
     };
   }, []);
 
+  const enterSpellingRestoredTerminal = useCallback((mode: WordbookSpellingRestoredMode) => {
+    if (spellingResetRestoredModeRef.current === 'post-commit') return;
+    spellingResetRestoredModeRef.current = mode;
+    spellingResetPreviewSeqRef.current += 1;
+    spellingResetPreviewLoadingRef.current = false;
+    spellingResetPreviewRef.current = null;
+    spellingResetGenUnavailableRef.current = null;
+    spellingResetPostCommitRef.current = null;
+    setSpellingResetRestoredMode(mode);
+    setSpellingResetPreview(null);
+    setSpellingResetPreviewLoading(false);
+    setSpellingResetPreviewError(null);
+    setSpellingResetNotice(null);
+    setSpellingResetGenUnavailable(null);
+    setSpellingResetPostCommit(null);
+    setRecheckingAfterReset(false);
+    if (mode === 'post-commit') {
+      setSpellingResetIntent(null);
+    }
+  }, []);
+
   const invalidatePendingIntents = useCallback(() => {
+    spellingResetPreviewSeqRef.current += 1;
+    spellingResetPreviewLoadingRef.current = false;
+    spellingResetPreviewRef.current = null;
+    spellingResetGenUnavailableRef.current = null;
     setTransferIntent(null);
     setPendingMove(null);
     setRemoveIntent(null);
     setStudyIntent(null);
     setResetIntent(null);
     setResetNotice(null);
+    setSpellingResetIntent(null);
+    setSpellingResetPreview(null);
+    setSpellingResetPreviewLoading(false);
+    setSpellingResetPreviewError(null);
+    setSpellingResetNotice(null);
+    setSpellingResetGenUnavailable(null);
   }, []);
 
   const commitSelection = useCallback(
@@ -605,8 +750,25 @@ export function WordbookDetail({
   }, [commitSelection]);
 
   useEffect(() => {
+    queryVisitSeqRef.current += 1;
     commitSelection(null);
   }, [query, commitSelection]);
+
+  useEffect(() => {
+    bookVisitSeqRef.current += 1;
+    spellingResetRecheckSeqRef.current += 1;
+    spellingResetVerifySeqRef.current += 1;
+    spellingResetActiveOpSeqRef.current = null;
+    spellingResetBusyRef.current = false;
+    setSpellingResetBusy(false);
+    setSelectMode(false);
+    invalidatePendingIntents();
+    if (spellingResetRestoredModeRef.current === null) {
+      spellingResetPostCommitRef.current = null;
+      setSpellingResetPostCommit(null);
+      setRecheckingAfterReset(false);
+    }
+  }, [bookId, invalidatePendingIntents]);
 
   const handleSelectFilter = (next: LearningWordFilter) => {
     if (next === filter) return;
@@ -710,6 +872,81 @@ export function WordbookDetail({
     [applyListFailure, applyListPage],
   );
 
+  const runPostCommitVerifyForQuery = useCallback(
+    async (target: WordListQuery) => {
+      const startBookVisit = bookVisitSeqRef.current;
+      const startQueryVisit = queryVisitSeqRef.current;
+      const verifySeq = ++spellingResetVerifySeqRef.current;
+      const loadSeq = ++loadSeqRef.current;
+      const expectedGen = generationRef.current;
+      const versionAtFetch = activeVersionRef.current;
+
+      moreSeqRef.current += 1;
+      loadingMoreLockRef.current = null;
+      setLoadingMore(false);
+      setListResult(null);
+
+      const verified = await readVerifiedWordbookAfterReset(
+        target.bookId,
+        target,
+        expectedGen,
+        versionAtFetch,
+      );
+
+      if (verified.kind === 'generation-changed') {
+        if (aliveRef.current) enterSpellingRestoredTerminal('post-commit');
+        return;
+      }
+
+      if (
+        !aliveRef.current ||
+        startBookVisit !== bookVisitSeqRef.current ||
+        startQueryVisit !== queryVisitSeqRef.current ||
+        verifySeq !== spellingResetVerifySeqRef.current ||
+        queryRef.current !== target ||
+        spellingResetRestoredModeRef.current !== null
+      ) {
+        return;
+      }
+
+      if (verified.kind === 'generation-unavailable') {
+        const nextState: WordbookSpellingPostCommitState = {
+          kind: 'generation-unavailable',
+          bookId: target.bookId,
+          message: verified.message,
+        };
+        spellingResetPostCommitRef.current = nextState;
+        setSpellingResetPostCommit(nextState);
+        setListResult({ query: target, error: verified.message });
+        return;
+      }
+
+      if (verified.kind === 'read-error') {
+        const nextState: WordbookSpellingPostCommitState = {
+          kind: 'reload-failed',
+          bookId: target.bookId,
+          message: verified.message,
+        };
+        spellingResetPostCommitRef.current = nextState;
+        setSpellingResetPostCommit(nextState);
+        setListResult({ query: target, error: verified.message });
+        return;
+      }
+
+      // Confirmed same generation before & after read for the new query:
+      // resolve verifying state, apply latest stats & list, and restore legal reset entry without stale toast.
+      spellingResetPostCommitRef.current = null;
+      setSpellingResetPostCommit(null);
+      setStats(verified.stats);
+      if (verified.page && loadSeq === loadSeqRef.current) {
+        loadedVersionRef.current = { bookId: target.bookId, version: verified.versionAtFetch };
+        applyListPage(target, verified.page);
+      }
+      void refresh();
+    },
+    [applyListPage, enterSpellingRestoredTerminal, refresh],
+  );
+
   const loadedBookId = book?.id ?? null;
 
   useEffect(() => {
@@ -725,8 +962,21 @@ export function WordbookDetail({
     if (!query || loadedBookId !== query.bookId || searchPending) {
       return;
     }
+    if (spellingResetRestoredModeRef.current !== null) {
+      return;
+    }
+    // NEW-P2-2 (NB-18): When query changes while post-commit verification is in flight,
+    // hand off read-only generation + stats + list verification to the new query so
+    // `verifying` always converges safely without clearing generation protection early.
+    if (
+      spellingResetPostCommitRef.current?.kind === 'verifying' &&
+      spellingResetPostCommitRef.current.bookId === query.bookId
+    ) {
+      void runPostCommitVerifyForQuery(query);
+      return;
+    }
     void loadFirstPage(query);
-  }, [query, loadedBookId, searchPending, loadFirstPage]);
+  }, [query, loadedBookId, searchPending, loadFirstPage, runPostCommitVerifyForQuery]);
 
   // Synchronize cross-tab renames and deletions reflected by useWordbooks() refreshes
   // without causing reload loops or false positives during loading/errors.
@@ -786,7 +1036,8 @@ export function WordbookDetail({
       loadingMoreLockRef.current !== null ||
       batchBusy ||
       deletingBook ||
-      resetBusy
+      resetBusy ||
+      spellingResetBusy
     ) {
       setRefreshing(false);
       return;
@@ -838,6 +1089,7 @@ export function WordbookDetail({
     batchBusy,
     deletingBook,
     resetBusy,
+    spellingResetBusy,
     items.length,
     applyListFailure,
     applyListPage,
@@ -858,6 +1110,170 @@ export function WordbookDetail({
     [loadFirstPage],
   );
 
+  const handleRetryPostResetReload = async () => {
+    const currentPostCommit = spellingResetPostCommitRef.current;
+    if (
+      !currentPostCommit ||
+      currentPostCommit.kind === 'verifying' ||
+      recheckingAfterReset ||
+      spellingResetRestoredModeRef.current !== null
+    ) {
+      return;
+    }
+    const targetBookId = currentPostCommit.bookId;
+    const startBookVisit = bookVisitSeqRef.current;
+    const startQuery = queryRef.current;
+    const startQueryVisit = queryVisitSeqRef.current;
+    const recheckSeq = ++spellingResetRecheckSeqRef.current;
+    spellingResetVerifySeqRef.current += 1;
+    const loadSeqBefore = ++loadSeqRef.current;
+    moreSeqRef.current += 1;
+    loadingMoreLockRef.current = null;
+
+    setRecheckingAfterReset(true);
+    try {
+      const verified = await readVerifiedWordbookAfterReset(
+        targetBookId,
+        startQuery?.bookId === targetBookId ? startQuery : null,
+        generationRef.current,
+        activeVersionRef.current,
+      );
+      if (verified.kind === 'generation-changed') {
+        if (aliveRef.current) enterSpellingRestoredTerminal('post-commit');
+        return;
+      }
+      if (
+        !aliveRef.current ||
+        startBookVisit !== bookVisitSeqRef.current ||
+        recheckSeq !== spellingResetRecheckSeqRef.current ||
+        bookRef.current?.id !== targetBookId ||
+        spellingResetRestoredModeRef.current !== null
+      ) {
+        return;
+      }
+      if (verified.kind === 'generation-unavailable') {
+        const nextState: WordbookSpellingPostCommitState = {
+          kind: 'generation-unavailable',
+          bookId: targetBookId,
+          message: verified.message,
+        };
+        spellingResetPostCommitRef.current = nextState;
+        setSpellingResetPostCommit(nextState);
+        return;
+      }
+      if (verified.kind === 'read-error') {
+        const nextState: WordbookSpellingPostCommitState = {
+          kind: 'reload-failed',
+          bookId: targetBookId,
+          message: verified.message,
+        };
+        spellingResetPostCommitRef.current = nextState;
+        setSpellingResetPostCommit(nextState);
+        return;
+      }
+      spellingResetPostCommitRef.current = null;
+      setSpellingResetPostCommit(null);
+      setStats(verified.stats);
+      if (
+        verified.page &&
+        startQuery &&
+        startQueryVisit === queryVisitSeqRef.current &&
+        queryRef.current === startQuery &&
+        loadSeqBefore === loadSeqRef.current
+      ) {
+        loadedVersionRef.current = { bookId: startQuery.bookId, version: verified.versionAtFetch };
+        applyListPage(startQuery, verified.page);
+      }
+      void refresh();
+      showToast('已重新核对最新拼写状态');
+    } finally {
+      if (
+        aliveRef.current &&
+        startBookVisit === bookVisitSeqRef.current &&
+        recheckSeq === spellingResetRecheckSeqRef.current
+      ) {
+        setRecheckingAfterReset(false);
+      }
+    }
+  };
+
+  // Silently sync stats and loaded list when returning to foreground from another tab/page
+  // (e.g. after another tab resets spelling state), without disrupting active selection/modals.
+  useEffect(() => {
+    if (!bookId || loadedBookId !== bookId) return;
+    let sameTickScheduled = false;
+    const onForeground = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (sameTickScheduled) return;
+      sameTickScheduled = true;
+      queueMicrotask(() => {
+        sameTickScheduled = false;
+      });
+      if (
+        selectMode ||
+        menuOpen ||
+        renameOpen ||
+        exportOpen ||
+        deleteBookOpen ||
+        batchBusyRef.current ||
+        resetBusyRef.current ||
+        spellingResetBusyRef.current ||
+        spellingResetRestoredModeRef.current !== null ||
+        spellingResetPostCommitRef.current !== null ||
+        deletingBookRef.current ||
+        refreshingRef.current ||
+        loadingMoreLockRef.current !== null
+      ) {
+        return;
+      }
+      const target = queryRef.current;
+      if (!target || target.bookId !== bookId) return;
+      const desiredCount = Math.max(PAGE_SIZE, items.length);
+      const startBookVisit = bookVisitSeqRef.current;
+      const seq = ++loadSeqRef.current;
+      const versionAtFetch = activeVersionRef.current;
+      const expectedGen = generationRef.current;
+      const isCurrent = () =>
+        aliveRef.current &&
+        startBookVisit === bookVisitSeqRef.current &&
+        seq === loadSeqRef.current &&
+        target === queryRef.current &&
+        spellingResetRestoredModeRef.current === null;
+      void Promise.all([
+        getWordbookStats(bookId),
+        readListPrefix(target, desiredCount, isCurrent),
+      ])
+        .then(async ([bookStats, nextPage]) => {
+          const liveGen = await getDataGeneration();
+          if (liveGen !== expectedGen || !isCurrent()) return;
+          setStats(bookStats);
+          loadedVersionRef.current = { bookId: target.bookId, version: versionAtFetch };
+          applyListPage(target, nextPage);
+        })
+        .catch(() => {
+          // Ignore transient foreground refresh errors; existing list remains intact.
+        });
+    };
+    window.addEventListener('focus', onForeground);
+    window.addEventListener('pageshow', onForeground);
+    document.addEventListener('visibilitychange', onForeground);
+    return () => {
+      window.removeEventListener('focus', onForeground);
+      window.removeEventListener('pageshow', onForeground);
+      document.removeEventListener('visibilitychange', onForeground);
+    };
+  }, [
+    bookId,
+    loadedBookId,
+    selectMode,
+    menuOpen,
+    renameOpen,
+    exportOpen,
+    deleteBookOpen,
+    items.length,
+    applyListPage,
+  ]);
+
   const handleLoadMore = async () => {
     if (
       !query ||
@@ -865,6 +1281,7 @@ export function WordbookDetail({
       loadingMore ||
       batchBusyRef.current ||
       resetBusyRef.current ||
+      spellingResetBusyRef.current ||
       items.length === 0 ||
       items.length >= totalItems
     ) {
@@ -1017,7 +1434,15 @@ export function WordbookDetail({
 
   const toggleItem = (wordId: WordId) => {
     const liveQuery = queryRef.current;
-    if (!liveQuery || !isListStableNow() || batchBusyRef.current || resetBusyRef.current) return;
+    if (
+      !liveQuery ||
+      !isListStableNow() ||
+      batchBusyRef.current ||
+      resetBusyRef.current ||
+      spellingResetBusyRef.current
+    ) {
+      return;
+    }
     const prev = selectionStateRef.current;
     const ids = new Set(prev?.query === liveQuery ? prev.ids : NO_SELECTION);
     if (ids.has(wordId)) {
@@ -1038,7 +1463,8 @@ export function WordbookDetail({
       !isListStableNow() ||
       items.length === 0 ||
       batchBusyRef.current ||
-      resetBusyRef.current
+      resetBusyRef.current ||
+      spellingResetBusyRef.current
     ) {
       return;
     }
@@ -1046,18 +1472,25 @@ export function WordbookDetail({
   };
 
   const clearSelectedOnly = () => {
-    if (!isListStableNow() || batchBusyRef.current || resetBusyRef.current) return;
+    if (
+      !isListStableNow() ||
+      batchBusyRef.current ||
+      resetBusyRef.current ||
+      spellingResetBusyRef.current
+    ) {
+      return;
+    }
     commitSelection(null);
   };
 
   const exitSelectMode = () => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     setSelectMode(false);
     clearSelection();
   };
 
   const openTransferPicker = (mode: 'copy' | 'move') => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     const base = captureCurrentBatchIntent();
     if (!base) return;
     invalidatePendingIntents();
@@ -1065,7 +1498,7 @@ export function WordbookDetail({
   };
 
   const openRemoveConfirm = () => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     const base = captureCurrentBatchIntent();
     if (!base) return;
     invalidatePendingIntents();
@@ -1074,7 +1507,7 @@ export function WordbookDetail({
 
   const runStudyForSelection = trackAppWrite(
     async (intent: StudyIntent, switchFirst: boolean) => {
-      if (batchBusyRef.current || resetBusyRef.current) return;
+      if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
       if (!isIntentCurrent(intent)) {
         invalidatePendingIntents();
         showToast('所选词条或词表状态已变化，操作未执行，请重新确认');
@@ -1135,7 +1568,7 @@ export function WordbookDetail({
   );
 
   const triggerStudyAction = (mode: SelectedStudyAction) => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     const base = captureCurrentBatchIntent();
     if (!base) return;
     const intent: StudyIntent = { ...base, mode };
@@ -1148,7 +1581,7 @@ export function WordbookDetail({
   };
 
   const handleOpenResetPreview = async () => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     const base = captureCurrentBatchIntent();
     if (!base) return;
     batchBusyRef.current = true;
@@ -1184,7 +1617,7 @@ export function WordbookDetail({
   };
 
   const handleConfirmReset = trackAppWrite(async () => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     if (!resetIntent || !isIntentCurrent(resetIntent)) {
       invalidatePendingIntents();
       showToast('所选词条或词表状态已变化，重置未执行，请重新确认');
@@ -1257,8 +1690,347 @@ export function WordbookDetail({
     }
   });
 
+  const loadSpellingResetPreview = useCallback(
+    async (intent: BatchIntentBase, options?: { keepExistingPreview?: boolean }) => {
+      if (spellingResetRestoredModeRef.current !== null) return null;
+      const seq = ++spellingResetPreviewSeqRef.current;
+      const startBookVisit = bookVisitSeqRef.current;
+      const startQueryVisit = queryVisitSeqRef.current;
+      // Synchronous NB-9 guard before first await: block any same-tick confirm click while preview is loading.
+      spellingResetPreviewLoadingRef.current = true;
+      spellingResetPreviewRef.current = null;
+      spellingResetGenUnavailableRef.current = null;
+      setSpellingResetPreviewLoading(true);
+      setSpellingResetPreviewError(null);
+      setSpellingResetGenUnavailable(null);
+      if (!options?.keepExistingPreview) {
+        setSpellingResetPreview(null);
+      }
+      try {
+        const preview = await previewSpellingReset({
+          source: { kind: 'wordbook', wordbookId: intent.sourceBookId },
+          wordIds: intent.wordIds,
+          expectedGeneration: intent.generation,
+        });
+        if (
+          !aliveRef.current ||
+          seq !== spellingResetPreviewSeqRef.current ||
+          startBookVisit !== bookVisitSeqRef.current ||
+          startQueryVisit !== queryVisitSeqRef.current ||
+          spellingResetRestoredModeRef.current !== null ||
+          !isIntentCurrent(intent, { allowInFlight: true })
+        ) {
+          return null;
+        }
+        spellingResetPreviewRef.current = preview;
+        setSpellingResetPreview(preview);
+        return preview;
+      } catch (err: unknown) {
+        if (
+          !aliveRef.current ||
+          seq !== spellingResetPreviewSeqRef.current ||
+          startBookVisit !== bookVisitSeqRef.current ||
+          startQueryVisit !== queryVisitSeqRef.current ||
+          spellingResetRestoredModeRef.current !== null ||
+          !isIntentCurrent(intent, { allowInFlight: true })
+        ) {
+          return null;
+        }
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          enterSpellingRestoredTerminal('pre-commit');
+        } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+          spellingResetPreviewRef.current = null;
+          spellingResetGenUnavailableRef.current = err.message;
+          setSpellingResetGenUnavailable(err.message);
+          setSpellingResetPreview(null);
+          setSpellingResetNotice(null);
+          setSpellingResetPreviewError(null);
+        } else if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
+          invalidatePendingIntents();
+          setBook(null);
+          setStats(null);
+          setListResult(null);
+          setSelectMode(false);
+          setNotFound(true);
+          void refresh();
+        } else {
+          spellingResetPreviewRef.current = null;
+          setSpellingResetPreview(null);
+          setSpellingResetPreviewError(describeError(err));
+        }
+        return null;
+      } finally {
+        if (
+          seq === spellingResetPreviewSeqRef.current &&
+          startBookVisit === bookVisitSeqRef.current &&
+          startQueryVisit === queryVisitSeqRef.current
+        ) {
+          spellingResetPreviewLoadingRef.current = false;
+          if (aliveRef.current) {
+            setSpellingResetPreviewLoading(false);
+          }
+        }
+      }
+    },
+    [enterSpellingRestoredTerminal, invalidatePendingIntents, isIntentCurrent, refresh],
+  );
+
+  const handleOpenSpellingResetPreview = () => {
+    if (
+      batchBusyRef.current ||
+      resetBusyRef.current ||
+      spellingResetBusyRef.current ||
+      spellingResetRestoredModeRef.current !== null ||
+      spellingResetPostCommitRef.current !== null
+    ) {
+      return;
+    }
+    const base = captureCurrentBatchIntent();
+    if (!base) return;
+    invalidatePendingIntents();
+    setSpellingResetIntent(base);
+    setSpellingResetNotice(null);
+    setSpellingResetGenUnavailable(null);
+    setSpellingResetPreviewError(null);
+    void loadSpellingResetPreview(base);
+  };
+
+  const handleCloseSpellingReset = () => {
+    if (spellingResetBusyRef.current) return;
+    spellingResetPreviewSeqRef.current += 1;
+    spellingResetPreviewLoadingRef.current = false;
+    spellingResetPreviewRef.current = null;
+    spellingResetGenUnavailableRef.current = null;
+    setSpellingResetIntent(null);
+    setSpellingResetPreview(null);
+    setSpellingResetPreviewLoading(false);
+    setSpellingResetPreviewError(null);
+    setSpellingResetNotice(null);
+    setSpellingResetGenUnavailable(null);
+  };
+
+  const handleConfirmSpellingReset = trackAppWrite(async () => {
+    // Synchronous NB-9 + P1-1 guard checked before any await.
+    if (
+      batchBusyRef.current ||
+      resetBusyRef.current ||
+      spellingResetBusyRef.current ||
+      spellingResetPreviewLoadingRef.current ||
+      spellingResetRestoredModeRef.current !== null ||
+      spellingResetGenUnavailableRef.current !== null ||
+      spellingResetPostCommitRef.current !== null ||
+      !spellingResetPreviewRef.current ||
+      !spellingResetPreviewRef.current.canReset
+    ) {
+      return;
+    }
+    const currentIntent = spellingResetIntent;
+    const currentPreview = spellingResetPreviewRef.current;
+    if (!currentIntent || !isIntentCurrent(currentIntent)) {
+      invalidatePendingIntents();
+      showToast('所选词条或词表状态已变化，重置未执行，请重新确认');
+      return;
+    }
+
+    const opSeq = ++spellingResetOpSeqRef.current;
+    const startBookVisit = bookVisitSeqRef.current;
+    const startQueryVisit = queryVisitSeqRef.current;
+
+    const isSameBookVisit = () =>
+      aliveRef.current &&
+      bookVisitSeqRef.current === startBookVisit &&
+      bookRef.current?.id === currentIntent.sourceBookId;
+
+    const isSameQueryVisit = () =>
+      isSameBookVisit() &&
+      queryVisitSeqRef.current === startQueryVisit &&
+      queryRef.current === currentIntent.query;
+
+    spellingResetActiveOpSeqRef.current = opSeq;
+    spellingResetBusyRef.current = true;
+    setSpellingResetBusy(true);
+    setSpellingResetNotice(null);
+
+    let result;
+    try {
+      result = await resetSpellingState(
+        {
+          source: currentPreview.source,
+          wordIds: currentPreview.wordIds,
+          confirmation: currentPreview.confirmation,
+          confirmed: true,
+        },
+        currentIntent.generation,
+      );
+    } catch (err: unknown) {
+      try {
+        if (!isSameQueryVisit() || spellingResetRestoredModeRef.current !== null) return;
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          enterSpellingRestoredTerminal('pre-commit');
+        } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+          spellingResetPreviewRef.current = null;
+          spellingResetGenUnavailableRef.current = err.message;
+          setSpellingResetGenUnavailable(err.message);
+          setSpellingResetPreview(null);
+          setSpellingResetNotice(null);
+          setSpellingResetPreviewError(null);
+        } else if (err instanceof WordbookError && err.code === 'wordbook-not-found') {
+          invalidatePendingIntents();
+          setBook(null);
+          setStats(null);
+          setListResult(null);
+          setSelectMode(false);
+          setNotFound(true);
+          void refresh();
+        } else if (
+          err instanceof SpellingResetError &&
+          (err.code === 'preview-changed' ||
+            err.code === 'active-session-conflict' ||
+            err.code === 'no-resettable-words')
+        ) {
+          const updatedPreview = await loadSpellingResetPreview(currentIntent, {
+            keepExistingPreview: false,
+          });
+          if (!isSameQueryVisit() || spellingResetRestoredModeRef.current !== null || !updatedPreview) {
+            return;
+          }
+          if (!isIntentCurrent(currentIntent, { allowInFlight: true })) {
+            invalidatePendingIntents();
+            return;
+          }
+          if (updatedPreview.blockingActiveSessions.length > 0) {
+            setSpellingResetNotice(
+              '检测到新的未完成拼写轮次包含目标待答词，本次重置未执行。',
+            );
+          } else if (updatedPreview.resettableCount === 0) {
+            setSpellingResetNotice('所选单词当前已无需要重置的拼写状态，本次未执行写入。');
+          } else {
+            setSpellingResetNotice(
+              '所选单词的拼写状态、共享单词本或活跃轮次已发生变化，已重新读取最新影响范围，请核对后再次确认。',
+            );
+          }
+        } else {
+          setSpellingResetNotice(
+            `重置未提交：${describeError(err)}。本地数据未发生部分修改，可核对后重试。`,
+          );
+        }
+      } finally {
+        if (spellingResetActiveOpSeqRef.current === opSeq) {
+          spellingResetActiveOpSeqRef.current = null;
+          spellingResetBusyRef.current = false;
+          if (aliveRef.current) {
+            setSpellingResetBusy(false);
+          }
+        }
+      }
+      return;
+    }
+
+    // Write has committed successfully in `currentIntent.generation`.
+    // P2-2 (NB-7): Strictly isolate ALL side effects by (sourceBookId, query, bookVisitSeq, queryVisitSeq, opSeq, generation).
+    if (spellingResetActiveOpSeqRef.current === opSeq) {
+      spellingResetActiveOpSeqRef.current = null;
+      spellingResetBusyRef.current = false;
+      if (aliveRef.current) {
+        setSpellingResetBusy(false);
+      }
+    }
+
+    if (!isSameBookVisit() || !isSameQueryVisit()) {
+      // User already switched wordbook, switched A -> B -> A, changed search/filter/sort, or unmounted.
+      // Do NOT show stale Toast, do NOT clear new page's selection/errors, and do NOT mutate new page state!
+      return;
+    }
+
+    if (spellingResetRestoredModeRef.current !== null) {
+      return;
+    }
+
+    // Close the confirmation dialog & exit current selection immediately so committed reset cannot be resubmitted.
+    spellingResetPreviewSeqRef.current += 1;
+    spellingResetPreviewLoadingRef.current = false;
+    spellingResetPreviewRef.current = null;
+    setSpellingResetIntent(null);
+    setSpellingResetPreview(null);
+    setSpellingResetNotice(null);
+    setSpellingResetPreviewError(null);
+    setSelectMode(false);
+    clearSelection();
+
+    // P1-1 (NB-5): Verify persisted generation BOTH before and after read-only reload
+    // BEFORE showing any success Toast, calling refresh(), or updating React state!
+    const verifyingState: WordbookSpellingPostCommitState = {
+      kind: 'verifying',
+      bookId: currentIntent.sourceBookId,
+    };
+    spellingResetPostCommitRef.current = verifyingState;
+    setSpellingResetPostCommit(verifyingState);
+
+    const verifySeq = ++spellingResetVerifySeqRef.current;
+    const loadSeqBefore = ++loadSeqRef.current;
+    moreSeqRef.current += 1;
+    loadingMoreLockRef.current = null;
+    const verified = await readVerifiedWordbookAfterReset(
+      currentIntent.sourceBookId,
+      currentIntent.query,
+      currentIntent.generation,
+      activeVersionRef.current,
+    );
+
+    if (verified.kind === 'generation-changed') {
+      if (aliveRef.current) enterSpellingRestoredTerminal('post-commit');
+      return;
+    }
+
+    if (
+      !isSameQueryVisit() ||
+      verifySeq !== spellingResetVerifySeqRef.current ||
+      spellingResetRestoredModeRef.current !== null
+    ) {
+      return;
+    }
+    if (verified.kind === 'generation-unavailable') {
+      const nextState: WordbookSpellingPostCommitState = {
+        kind: 'generation-unavailable',
+        bookId: currentIntent.sourceBookId,
+        message: verified.message,
+      };
+      spellingResetPostCommitRef.current = nextState;
+      setSpellingResetPostCommit(nextState);
+      return;
+    }
+    if (verified.kind === 'read-error') {
+      const nextState: WordbookSpellingPostCommitState = {
+        kind: 'reload-failed',
+        bookId: currentIntent.sourceBookId,
+        message: verified.message,
+      };
+      spellingResetPostCommitRef.current = nextState;
+      setSpellingResetPostCommit(nextState);
+      return;
+    }
+
+    // Type E: Confirmed same generation before & after read on the same visit!
+    spellingResetPostCommitRef.current = null;
+    setSpellingResetPostCommit(null);
+    setStats(verified.stats);
+    if (
+      verified.page &&
+      isSameQueryVisit() &&
+      loadSeqBefore === loadSeqRef.current
+    ) {
+      loadedVersionRef.current = {
+        bookId: currentIntent.query.bookId,
+        version: verified.versionAtFetch,
+      };
+      applyListPage(currentIntent.query, verified.page);
+    }
+    void refresh();
+    showToast(`已重置 ${formatCount(result.resetCount)} 个单词的拼写状态`);
+  });
+
   const handleTransferTargetPicked = trackAppWrite(async (destination: Wordbook) => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     if (!transferIntent || !isIntentCurrent(transferIntent)) {
       invalidatePendingIntents();
       showToast('所选词条或词表状态已变化，操作未执行，请重新确认');
@@ -1313,7 +2085,7 @@ export function WordbookDetail({
   });
 
   const handleConfirmMove = trackAppWrite(async () => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     if (!pendingMove || !isIntentCurrent(pendingMove)) {
       invalidatePendingIntents();
       showToast('所选词条或词表状态已变化，移动未执行，请重新确认');
@@ -1357,7 +2129,7 @@ export function WordbookDetail({
   });
 
   const handleConfirmRemove = trackAppWrite(async () => {
-    if (batchBusyRef.current || resetBusyRef.current) return;
+    if (batchBusyRef.current || resetBusyRef.current || spellingResetBusyRef.current) return;
     if (!removeIntent || !isIntentCurrent(removeIntent)) {
       invalidatePendingIntents();
       showToast('所选词条或词表状态已变化，移出未执行，请重新确认');
@@ -1456,13 +2228,17 @@ export function WordbookDetail({
   }
 
   const hasSelection = selectedIds.size > 0;
-  const canBatch = listReady && hasSelection && !batchBusy && !resetBusy;
+  const anyBatchBusy = batchBusy || resetBusy || spellingResetBusy;
+  const canBatch = listReady && hasSelection && !anyBatchBusy;
   const transferPickerOpen =
     !pendingMove && isIntentCurrent(transferIntent, { allowInFlight: batchBusy });
   const moveConfirmOpen = isIntentCurrent(pendingMove, { allowInFlight: batchBusy });
   const removeConfirmOpen = isIntentCurrent(removeIntent, { allowInFlight: batchBusy });
   const studyConfirmOpen = isIntentCurrent(studyIntent, { allowInFlight: batchBusy });
   const resetDialogOpen = isIntentCurrent(resetIntent, { allowInFlight: resetBusy });
+  const spellingResetDialogOpen = isIntentCurrent(spellingResetIntent, {
+    allowInFlight: spellingResetBusy || spellingResetPreviewLoading,
+  });
 
   const isCurrentActive = active?.id === book.id;
   const bookTotal = stats?.total ?? 0;
@@ -1504,6 +2280,78 @@ export function WordbookDetail({
 
           <div className={styles.page}>
             {error && <InlineMessage tone="error">{error}</InlineMessage>}
+            {spellingResetRestoredMode === 'post-commit' ? (
+              <InlineMessage tone="error">
+                <div className={styles.inlineRetryRow}>
+                  <span>
+                    数据已恢复，刚才提交的重置可能已被恢复覆盖。请重新打开页面并核对当前数据。
+                  </span>
+                  <Button
+                    variant="secondary"
+                    compact
+                    onClick={() => void navigate('/', { replace: true })}
+                  >
+                    重新打开首页
+                  </Button>
+                </div>
+              </InlineMessage>
+            ) : spellingResetRestoredMode === 'pre-commit' ? (
+              <InlineMessage tone="error">
+                <div className={styles.inlineRetryRow}>
+                  <span>
+                    数据已恢复，旧操作未执行。请重新打开页面并核对当前数据。
+                  </span>
+                  <Button
+                    variant="secondary"
+                    compact
+                    onClick={() => void navigate('/', { replace: true })}
+                  >
+                    重新打开首页
+                  </Button>
+                </div>
+              </InlineMessage>
+            ) : spellingResetPostCommit?.kind === 'verifying' &&
+              spellingResetPostCommit.bookId === book.id ? (
+              <InlineMessage tone="info">
+                <span>正在核对最新拼写状态…</span>
+              </InlineMessage>
+            ) : spellingResetPostCommit?.kind === 'generation-unavailable' &&
+              spellingResetPostCommit.bookId === book.id ? (
+              <InlineMessage tone="warning">
+                <div className={styles.inlineRetryRow}>
+                  <span>
+                    重置已提交，但暂时无法核实当前数据代次（{spellingResetPostCommit.message}
+                    ）。请勿重复重置，请关闭旧版页面或点击右侧进行只读核对。
+                  </span>
+                  <Button
+                    variant="secondary"
+                    compact
+                    busy={recheckingAfterReset}
+                    onClick={() => void handleRetryPostResetReload()}
+                  >
+                    重新核对状态
+                  </Button>
+                </div>
+              </InlineMessage>
+            ) : spellingResetPostCommit?.kind === 'reload-failed' &&
+              spellingResetPostCommit.bookId === book.id ? (
+              <InlineMessage tone="warning">
+                <div className={styles.inlineRetryRow}>
+                  <span>
+                    重置已提交，当前状态暂时无法重新读取（{spellingResetPostCommit.message}
+                    ）。请勿重复重置，点击右侧进行只读重新核对。
+                  </span>
+                  <Button
+                    variant="secondary"
+                    compact
+                    busy={recheckingAfterReset}
+                    onClick={() => void handleRetryPostResetReload()}
+                  >
+                    重新核对状态
+                  </Button>
+                </div>
+              </InlineMessage>
+            ) : null}
 
             <section className={styles.overviewCard} aria-label="词本进度概览">
               <div className={styles.statusRow}>
@@ -1584,7 +2432,7 @@ export function WordbookDetail({
                         setSelectMode(true);
                       }
                     }}
-                    disabled={batchBusy || resetBusy}
+                    disabled={anyBatchBusy}
                   >
                     {selectMode ? '完成' : '选择'}
                   </Button>
@@ -1760,7 +2608,7 @@ export function WordbookDetail({
                     <Button
                       variant="plain"
                       compact
-                      disabled={!listReady || items.length === 0 || allVisibleSelected || batchBusy || resetBusy}
+                      disabled={!listReady || items.length === 0 || allVisibleSelected || anyBatchBusy}
                       onClick={selectAllLoaded}
                     >
                       全选当前已加载
@@ -1768,7 +2616,7 @@ export function WordbookDetail({
                     <Button
                       variant="plain"
                       compact
-                      disabled={!listReady || selectedIds.size === 0 || batchBusy || resetBusy}
+                      disabled={!listReady || selectedIds.size === 0 || anyBatchBusy}
                       onClick={clearSelectedOnly}
                     >
                       清空选择
@@ -1776,7 +2624,7 @@ export function WordbookDetail({
                     <Button
                       variant="plain"
                       compact
-                      disabled={batchBusy || resetBusy}
+                      disabled={anyBatchBusy}
                       onClick={exitSelectMode}
                     >
                       取消
@@ -1871,7 +2719,7 @@ export function WordbookDetail({
                       type="button"
                       role={selectMode ? 'checkbox' : undefined}
                       aria-checked={selectMode ? checked : undefined}
-                      disabled={selectMode && (!listReady || batchBusy || resetBusy)}
+                      disabled={selectMode && (!listReady || anyBatchBusy)}
                       className={styles.memberRow}
                       onClick={(event) => {
                         if (selectMode) {
@@ -1925,7 +2773,7 @@ export function WordbookDetail({
                 <Button
                   variant="secondary"
                   busy={loadingMore || refreshing}
-                  disabled={!listReady || batchBusy || resetBusy}
+                  disabled={!listReady || anyBatchBusy}
                   onClick={() => void handleLoadMore()}
                 >
                   加载更多（已显示 {formatCount(items.length)} / {formatCount(totalItems)}）
@@ -1989,6 +2837,18 @@ export function WordbookDetail({
                   <Button
                     variant="dangerTint"
                     compact
+                    disabled={
+                      !canBatch ||
+                      spellingResetRestoredMode !== null ||
+                      spellingResetPostCommit !== null
+                    }
+                    onClick={handleOpenSpellingResetPreview}
+                  >
+                    重置拼写
+                  </Button>
+                  <Button
+                    variant="dangerTint"
+                    compact
                     disabled={!canBatch}
                     onClick={openRemoveConfirm}
                   >
@@ -2008,7 +2868,55 @@ export function WordbookDetail({
             trigger={detailTrigger}
             onClose={closeDetail}
           >
-            <MemberDetail bookId={book.id} wordId={detailId} onClose={closeDetail} />
+            <MemberDetail
+              bookId={book.id}
+              wordId={detailId}
+              onClose={closeDetail}
+              onSpellingReset={() => {
+                const targetBookId = book.id;
+                const startBookVisit = bookVisitSeqRef.current;
+                const startQuery = queryRef.current;
+                const startQueryVisit = queryVisitSeqRef.current;
+                const loadSeqBefore = ++loadSeqRef.current;
+                moreSeqRef.current += 1;
+                loadingMoreLockRef.current = null;
+                void readVerifiedWordbookAfterReset(
+                  targetBookId,
+                  startQuery?.bookId === targetBookId ? startQuery : null,
+                  generationRef.current,
+                  activeVersionRef.current,
+                ).then((verified) => {
+                  if (aliveRef.current && verified.kind === 'generation-changed') {
+                    enterSpellingRestoredTerminal('post-commit');
+                    return;
+                  }
+                  if (
+                    !aliveRef.current ||
+                    startBookVisit !== bookVisitSeqRef.current ||
+                    bookRef.current?.id !== targetBookId ||
+                    spellingResetRestoredModeRef.current !== null ||
+                    verified.kind !== 'ok'
+                  ) {
+                    return;
+                  }
+                  setStats(verified.stats);
+                  if (
+                    verified.page &&
+                    startQuery &&
+                    startQueryVisit === queryVisitSeqRef.current &&
+                    queryRef.current === startQuery &&
+                    loadSeqBefore === loadSeqRef.current
+                  ) {
+                    loadedVersionRef.current = {
+                      bookId: startQuery.bookId,
+                      version: verified.versionAtFetch,
+                    };
+                    applyListPage(startQuery, verified.page);
+                  }
+                  void refresh();
+                });
+              }}
+            />
           </ResponsivePanel>
         )}
       </div>
@@ -2207,6 +3115,27 @@ export function WordbookDetail({
           </div>
         )}
       </Sheet>
+
+      <SpellingResetSheet
+        open={spellingResetDialogOpen}
+        mode="batch"
+        sourceBookName={book.name}
+        loadingPreview={spellingResetPreviewLoading}
+        preview={spellingResetPreview}
+        previewError={spellingResetPreviewError}
+        generationExpired={spellingResetRestoredMode !== null}
+        generationUnavailableMessage={spellingResetGenUnavailable}
+        notice={spellingResetNotice}
+        busy={spellingResetBusy}
+        confirmDisabled={!listReady}
+        onRetryPreview={() => {
+          if (spellingResetIntent) {
+            void loadSpellingResetPreview(spellingResetIntent);
+          }
+        }}
+        onConfirm={() => void handleConfirmSpellingReset()}
+        onClose={handleCloseSpellingReset}
+      />
 
       <WordbookPicker
         open={transferPickerOpen}

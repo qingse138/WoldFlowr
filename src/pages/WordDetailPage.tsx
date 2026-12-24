@@ -19,6 +19,7 @@ import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import { PronounceButtons } from '../components/PronounceButtons';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { SpellingResetSheet } from '../components/SpellingResetSheet';
 import { Spinner } from '../components/Spinner';
 import { Tag } from '../components/Tag';
 import { TextArea } from '../components/TextField';
@@ -44,6 +45,12 @@ import {
   saveWordNote,
   type WordDetails,
 } from '../services/dictionary';
+import {
+  previewSpellingReset,
+  resetSpellingState,
+  SpellingResetError,
+  type SpellingResetPreview,
+} from '../services/spelling-reset';
 import {
   getWordLearningHistory,
   type WordLearningHistory,
@@ -92,6 +99,19 @@ type VerifiedNoteRead =
   | { kind: 'generation-changed' }
   | { kind: 'generation-unavailable'; message: string }
   | { kind: 'read-error'; message: string };
+
+type VerifiedWordHistoryRead =
+  | { kind: 'ok'; history: WordLearningHistory }
+  | { kind: 'generation-changed' }
+  | { kind: 'generation-unavailable'; message: string }
+  | { kind: 'read-error'; message: string };
+
+type PostCommitSpellingState =
+  | { kind: 'verifying' }
+  | { kind: 'generation-unavailable'; message: string }
+  | { kind: 'reload-failed'; message: string };
+
+type SpellingResetRestoredMode = 'pre-commit' | 'post-commit';
 
 type NoteConflictState =
   | { kind: 'read-failed'; message: string }
@@ -153,6 +173,58 @@ async function readVerifiedLatestNote(
     return { kind: 'generation-unavailable', message: describeError(err) };
   }
   return { kind: 'ok', note: cloneNote(latestDetails?.note ?? null) };
+}
+
+async function readVerifiedWordHistory(
+  targetWordId: WordId,
+  expectedGeneration: DataGeneration,
+): Promise<VerifiedWordHistoryRead> {
+  try {
+    const genBefore = await getDataGeneration();
+    if (genBefore !== expectedGeneration) {
+      return { kind: 'generation-changed' };
+    }
+  } catch (err: unknown) {
+    if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+      return { kind: 'generation-changed' };
+    }
+    return { kind: 'generation-unavailable', message: describeError(err) };
+  }
+
+  let freshHistory: WordLearningHistory;
+  try {
+    freshHistory = await getWordLearningHistory(targetWordId, {
+      recall: FIRST_HISTORY_PAGE,
+      spelling: FIRST_HISTORY_PAGE,
+    });
+  } catch (err: unknown) {
+    try {
+      const genAfterError = await getDataGeneration();
+      if (genAfterError !== expectedGeneration) {
+        return { kind: 'generation-changed' };
+      }
+    } catch (genErr: unknown) {
+      if (genErr instanceof DataGenerationError && genErr.code === 'generation-changed') {
+        return { kind: 'generation-changed' };
+      }
+      return { kind: 'generation-unavailable', message: describeError(genErr) };
+    }
+    return { kind: 'read-error', message: describeError(err) };
+  }
+
+  try {
+    const genAfter = await getDataGeneration();
+    if (genAfter !== expectedGeneration) {
+      return { kind: 'generation-changed' };
+    }
+  } catch (err: unknown) {
+    if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+      return { kind: 'generation-changed' };
+    }
+    return { kind: 'generation-unavailable', message: describeError(err) };
+  }
+
+  return { kind: 'ok', history: freshHistory };
 }
 
 function wordDetailConflictMessage(latest: WordNote | null, expected: WordNote | null): string {
@@ -356,10 +428,12 @@ export function WordDetail({
   validWordId,
   onClose,
   hideNavBar = false,
+  onSpellingReset,
 }: {
   validWordId: WordId | null;
   onClose?: () => void;
   hideNavBar?: boolean;
+  onSpellingReset?: () => void;
 }) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
@@ -411,6 +485,30 @@ export function WordDetail({
   const noteActionRef = useRef(false);
   const noteAtEditRef = useRef<WordNote | null>(null);
 
+  const [spellingResetOpen, setSpellingResetOpen] = useState(false);
+  const [spellingResetPreview, setSpellingResetPreview] = useState<SpellingResetPreview | null>(null);
+  const [spellingResetLoading, setSpellingResetLoading] = useState(false);
+  const [spellingResetError, setSpellingResetError] = useState<string | null>(null);
+  const [spellingResetNotice, setSpellingResetNotice] = useState<string | null>(null);
+  const [spellingResetRestoredMode, setSpellingResetRestoredMode] =
+    useState<SpellingResetRestoredMode | null>(null);
+  const [spellingResetGenUnavailable, setSpellingResetGenUnavailable] = useState<string | null>(null);
+  const [spellingResetBusy, setSpellingResetBusy] = useState(false);
+  const [spellingResetPostCommit, setSpellingResetPostCommit] =
+    useState<PostCommitSpellingState | null>(null);
+  const [recheckingSpellingAfterReset, setRecheckingSpellingAfterReset] = useState(false);
+  const spellingResetBusyRef = useRef(false);
+  const spellingResetPreviewLoadingRef = useRef(false);
+  const spellingResetPreviewRef = useRef<SpellingResetPreview | null>(null);
+  const spellingResetRestoredModeRef = useRef<SpellingResetRestoredMode | null>(null);
+  const spellingResetGenUnavailableRef = useRef<string | null>(null);
+  const spellingResetPostCommitRef = useRef<PostCommitSpellingState | null>(null);
+  const spellingResetSessionSeqRef = useRef(0);
+  const spellingResetPreviewSeqRef = useRef(0);
+  const spellingResetOpSeqRef = useRef(0);
+  const spellingResetActiveOpSeqRef = useRef<number | null>(null);
+  const wordVisitSeqRef = useRef(0);
+
   const aliveRef = useRef(true);
   const currentWordIdRef = useRef<WordId | null>(validWordId);
   currentWordIdRef.current = validWordId;
@@ -418,6 +516,7 @@ export function WordDetail({
   const detailSeqRef = useRef(0);
   const historySeqRef = useRef(0);
   const historyMoreLocksRef = useRef(new Set<HistoryKind>());
+  const historyMoreSeqRef = useRef<Record<HistoryKind, number>>({ recall: 0, spelling: 0 });
   const historyPageSeqRef = useRef(0);
   const latestCardPageRef = useRef(0);
   const editingNoteRef = useRef(false);
@@ -430,7 +529,13 @@ export function WordDetail({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      wordVisitSeqRef.current += 1;
+      historySeqRef.current += 1;
       noteSessionSeqRef.current += 1;
+      spellingResetSessionSeqRef.current += 1;
+      spellingResetPreviewSeqRef.current += 1;
+      spellingResetPreviewLoadingRef.current = false;
+      spellingResetPreviewRef.current = null;
       membershipSeqRef.current += 1;
       membershipInFlightWordRef.current = null;
       membershipPendingRefreshWordRef.current = null;
@@ -510,44 +615,98 @@ export function WordDetail({
     [generation],
   );
 
-  const loadHistory = useCallback(async (id: WordId) => {
-    const seq = ++historySeqRef.current;
+  const resetHistoryPaginationState = useCallback(() => {
     historyMoreLocksRef.current.clear();
-    setHistoryLoading(true);
+    historyMoreSeqRef.current = { recall: 0, spelling: 0 };
+    latestCardPageRef.current = ++historyPageSeqRef.current;
     setHistoryLoadingMore({ recall: false, spelling: false });
     setHistoryMoreError({ recall: null, spelling: null });
-    setHistoryError(null);
-    try {
-      const first = await getWordLearningHistory(id, {
-        recall: FIRST_HISTORY_PAGE,
-        spelling: FIRST_HISTORY_PAGE,
-      });
-      if (!aliveRef.current || seq !== historySeqRef.current) return;
-      setHistory(first);
-    } catch (err: unknown) {
-      if (!aliveRef.current || seq !== historySeqRef.current) return;
-      setHistoryError(describeError(err));
-    } finally {
-      if (aliveRef.current && seq === historySeqRef.current) {
-        setHistoryLoading(false);
-      }
-    }
   }, []);
+
+  const advanceHistorySeq = useCallback(() => {
+    const nextSeq = ++historySeqRef.current;
+    resetHistoryPaginationState();
+    return nextSeq;
+  }, [resetHistoryPaginationState]);
+
+  const loadHistory = useCallback(
+    async (id: WordId, options?: { silent?: boolean }) => {
+      const visitSeq = wordVisitSeqRef.current;
+      const seq = advanceHistorySeq();
+      if (!options?.silent) {
+        setHistoryLoading(true);
+        setHistoryError(null);
+      }
+      try {
+        const first = await getWordLearningHistory(id, {
+          recall: FIRST_HISTORY_PAGE,
+          spelling: FIRST_HISTORY_PAGE,
+        });
+        if (options?.silent) {
+          // Never write cross-generation data into a stale page on silent foreground refresh.
+          const liveGen = await getDataGeneration();
+          if (liveGen !== generation) {
+            return;
+          }
+        }
+        if (
+          !aliveRef.current ||
+          visitSeq !== wordVisitSeqRef.current ||
+          seq !== historySeqRef.current ||
+          currentWordIdRef.current !== id
+        ) {
+          return;
+        }
+        if (options?.silent && spellingResetRestoredModeRef.current !== null) {
+          return;
+        }
+        setHistory(first);
+        if (options?.silent) {
+          setHistoryError(null);
+        }
+      } catch (err: unknown) {
+        if (
+          !aliveRef.current ||
+          visitSeq !== wordVisitSeqRef.current ||
+          seq !== historySeqRef.current ||
+          currentWordIdRef.current !== id
+        ) {
+          return;
+        }
+        if (!options?.silent) {
+          setHistoryError(describeError(err));
+        }
+      } finally {
+        if (
+          !options?.silent &&
+          aliveRef.current &&
+          visitSeq === wordVisitSeqRef.current &&
+          seq === historySeqRef.current
+        ) {
+          setHistoryLoading(false);
+        }
+      }
+    },
+    [generation, advanceHistorySeq],
+  );
 
   const handleLoadMoreHistory = async (kind: HistoryKind) => {
     if (
       !validWordId ||
       !history ||
       historyLoading ||
+      spellingResetRestoredModeRef.current !== null ||
       historyMoreLocksRef.current.has(kind) ||
       history[kind].items.length >= history[kind].total
     ) {
       return;
     }
+    const visitSeq = wordVisitSeqRef.current;
     const seq = historySeqRef.current;
     const pageSeq = ++historyPageSeqRef.current;
     const current = history[kind];
     historyMoreLocksRef.current.add(kind);
+    historyMoreSeqRef.current[kind] = pageSeq;
     setHistoryLoadingMore((prev) => ({ ...prev, [kind]: true }));
     setHistoryMoreError((prev) => ({ ...prev, [kind]: null }));
     try {
@@ -556,14 +715,30 @@ export function WordDetail({
         ...options,
         [kind]: { offset: current.items.length, limit: HISTORY_PAGE_SIZE },
       });
-      if (!aliveRef.current || seq !== historySeqRef.current) return;
+      if (
+        !aliveRef.current ||
+        visitSeq !== wordVisitSeqRef.current ||
+        seq !== historySeqRef.current ||
+        historyMoreSeqRef.current[kind] !== pageSeq ||
+        spellingResetRestoredModeRef.current !== null
+      ) {
+        return;
+      }
       const known = new Set(current.items.map(({ id }) => id));
       const historyChanged =
         next[kind].total !== current.total || next[kind].items.some(({ id }) => known.has(id));
       if (historyChanged) {
         // A concurrent rating can shift the offset. Reload this history from its newest row.
         next = await getWordLearningHistory(validWordId, { ...options, [kind]: FIRST_HISTORY_PAGE });
-        if (!aliveRef.current || seq !== historySeqRef.current) return;
+        if (
+          !aliveRef.current ||
+          visitSeq !== wordVisitSeqRef.current ||
+          seq !== historySeqRef.current ||
+          historyMoreSeqRef.current[kind] !== pageSeq ||
+          spellingResetRestoredModeRef.current !== null
+        ) {
+          return;
+        }
       }
       const updateCards = pageSeq > latestCardPageRef.current;
       if (updateCards) latestCardPageRef.current = pageSeq;
@@ -579,13 +754,24 @@ export function WordDetail({
         return { ...prev, ...cards, ...pages };
       });
     } catch (err: unknown) {
-      if (aliveRef.current && seq === historySeqRef.current) {
+      if (
+        aliveRef.current &&
+        visitSeq === wordVisitSeqRef.current &&
+        seq === historySeqRef.current &&
+        historyMoreSeqRef.current[kind] === pageSeq &&
+        spellingResetRestoredModeRef.current === null
+      ) {
         const message = describeError(err);
         setHistoryMoreError((prev) => ({ ...prev, [kind]: message }));
         showToast(message);
       }
     } finally {
-      if (aliveRef.current && seq === historySeqRef.current) {
+      if (
+        aliveRef.current &&
+        visitSeq === wordVisitSeqRef.current &&
+        seq === historySeqRef.current &&
+        historyMoreSeqRef.current[kind] === pageSeq
+      ) {
         historyMoreLocksRef.current.delete(kind);
         setHistoryLoadingMore((prev) => ({ ...prev, [kind]: false }));
       }
@@ -593,7 +779,10 @@ export function WordDetail({
   };
 
   useEffect(() => {
-    // Invalidate any in-flight note verification/editing session when switching words.
+    // Advance visit & history sequence so any late resolve/reject/finally from a prior word visit
+    // (including A -> B -> A) is strictly isolated and cannot contaminate the new visit.
+    wordVisitSeqRef.current += 1;
+    advanceHistorySeq();
     noteSessionSeqRef.current += 1;
     noteActionRef.current = false;
     noteAtEditRef.current = null;
@@ -606,6 +795,26 @@ export function WordDetail({
     setNoteGenerationExpired(false);
     setNoteToDelete(null);
     setDeletingNote(false);
+
+    spellingResetSessionSeqRef.current += 1;
+    spellingResetPreviewSeqRef.current += 1;
+    spellingResetActiveOpSeqRef.current = null;
+    spellingResetBusyRef.current = false;
+    spellingResetPreviewLoadingRef.current = false;
+    spellingResetPreviewRef.current = null;
+    spellingResetGenUnavailableRef.current = null;
+    spellingResetPostCommitRef.current = null;
+    setSpellingResetOpen(false);
+    setSpellingResetPreview(null);
+    setSpellingResetLoading(false);
+    setSpellingResetError(null);
+    setSpellingResetNotice(null);
+    setSpellingResetGenUnavailable(null);
+    setSpellingResetBusy(false);
+    setSpellingResetPostCommit(null);
+    setRecheckingSpellingAfterReset(false);
+    setSpellingFsrsExpanded(false);
+    setFsrsExpanded(false);
 
     membershipSeqRef.current += 1;
     membershipInFlightWordRef.current = null;
@@ -620,7 +829,7 @@ export function WordDetail({
       setLoading(false);
       setHistoryLoading(false);
     }
-  }, [validWordId, loadDetails, loadHistory, loadMemberships]);
+  }, [validWordId, loadDetails, loadHistory, loadMemberships, advanceHistorySeq]);
 
   // Refresh wordbook memberships when active wordbook changes in this page
   // or when returning to foreground from another tab/page, without touching note drafts.
@@ -649,7 +858,15 @@ export function WordDetail({
       queueMicrotask(() => {
         sameTickScheduled = false;
       });
+      if (spellingResetRestoredModeRef.current !== null) return;
       void loadMemberships(validWordId, { silent: true, coalesce: true });
+      if (
+        !spellingResetBusyRef.current &&
+        spellingResetPostCommitRef.current === null &&
+        historyMoreLocksRef.current.size === 0
+      ) {
+        void loadHistory(validWordId, { silent: true });
+      }
     };
     window.addEventListener('focus', onForeground);
     window.addEventListener('pageshow', onForeground);
@@ -659,7 +876,7 @@ export function WordDetail({
       window.removeEventListener('pageshow', onForeground);
       document.removeEventListener('visibilitychange', onForeground);
     };
-  }, [validWordId, loadMemberships]);
+  }, [validWordId, loadMemberships, loadHistory]);
 
   // Silently refresh builtin dictionary fields when active dictionary version changes,
   // without resetting or overwriting in-progress note editing.
@@ -796,6 +1013,405 @@ export function WordDetail({
       }
     }
   });
+
+  const enterSpellingRestoredTerminal = useCallback((mode: SpellingResetRestoredMode) => {
+    // Terminal highest-priority state: once post-commit or pre-commit restore is confirmed,
+    // never allow late errors, generation-unavailable, or normal refreshes to overwrite it.
+    if (spellingResetRestoredModeRef.current === 'post-commit') return;
+    spellingResetRestoredModeRef.current = mode;
+    spellingResetPreviewLoadingRef.current = false;
+    spellingResetPreviewRef.current = null;
+    spellingResetGenUnavailableRef.current = null;
+    spellingResetPostCommitRef.current = null;
+    setSpellingResetRestoredMode(mode);
+    setSpellingResetPreview(null);
+    setSpellingResetLoading(false);
+    setSpellingResetNotice(null);
+    setSpellingResetError(null);
+    setSpellingResetGenUnavailable(null);
+    setSpellingResetPostCommit(null);
+    setRecheckingSpellingAfterReset(false);
+    if (mode === 'post-commit') {
+      spellingResetSessionSeqRef.current += 1;
+      spellingResetPreviewSeqRef.current += 1;
+      setSpellingResetOpen(false);
+    }
+  }, []);
+
+  const loadSingleSpellingResetPreview = useCallback(
+    async (targetWordId: WordId, options?: { keepExistingPreview?: boolean }) => {
+      if (spellingResetRestoredModeRef.current !== null) return null;
+      const visitSeq = wordVisitSeqRef.current;
+      const sessionSeq = spellingResetSessionSeqRef.current;
+      const previewSeq = ++spellingResetPreviewSeqRef.current;
+      // Synchronous NB-9 guard before first await: block any same-tick confirm click while preview is loading.
+      spellingResetPreviewLoadingRef.current = true;
+      spellingResetGenUnavailableRef.current = null;
+      if (!options?.keepExistingPreview) {
+        spellingResetPreviewRef.current = null;
+        setSpellingResetPreview(null);
+      } else {
+        // Even if UI keeps old preview text visible, invalidate confirmation token synchronously until verified!
+        spellingResetPreviewRef.current = null;
+      }
+      setSpellingResetLoading(true);
+      setSpellingResetError(null);
+      setSpellingResetGenUnavailable(null);
+      try {
+        const preview = await previewSpellingReset({
+          source: { kind: 'word' },
+          wordIds: [targetWordId],
+          expectedGeneration: generation,
+        });
+        if (
+          !aliveRef.current ||
+          visitSeq !== wordVisitSeqRef.current ||
+          sessionSeq !== spellingResetSessionSeqRef.current ||
+          previewSeq !== spellingResetPreviewSeqRef.current ||
+          currentWordIdRef.current !== targetWordId ||
+          spellingResetRestoredModeRef.current !== null
+        ) {
+          return null;
+        }
+        spellingResetPreviewRef.current = preview;
+        setSpellingResetPreview(preview);
+        return preview;
+      } catch (err: unknown) {
+        if (
+          !aliveRef.current ||
+          visitSeq !== wordVisitSeqRef.current ||
+          sessionSeq !== spellingResetSessionSeqRef.current ||
+          previewSeq !== spellingResetPreviewSeqRef.current ||
+          currentWordIdRef.current !== targetWordId ||
+          spellingResetRestoredModeRef.current !== null
+        ) {
+          return null;
+        }
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          enterSpellingRestoredTerminal('pre-commit');
+        } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+          spellingResetPreviewRef.current = null;
+          spellingResetGenUnavailableRef.current = err.message;
+          setSpellingResetGenUnavailable(err.message);
+          setSpellingResetPreview(null);
+          setSpellingResetNotice(null);
+          setSpellingResetError(null);
+        } else {
+          spellingResetPreviewRef.current = null;
+          setSpellingResetPreview(null);
+          setSpellingResetError(describeError(err));
+        }
+        return null;
+      } finally {
+        if (
+          visitSeq === wordVisitSeqRef.current &&
+          sessionSeq === spellingResetSessionSeqRef.current &&
+          previewSeq === spellingResetPreviewSeqRef.current
+        ) {
+          spellingResetPreviewLoadingRef.current = false;
+          if (aliveRef.current) {
+            setSpellingResetLoading(false);
+          }
+        }
+      }
+    },
+    [generation, enterSpellingRestoredTerminal],
+  );
+
+  const handleOpenSpellingReset = () => {
+    if (
+      !details ||
+      spellingResetBusyRef.current ||
+      spellingResetRestoredModeRef.current !== null ||
+      spellingResetPostCommitRef.current !== null
+    ) {
+      return;
+    }
+    spellingResetSessionSeqRef.current += 1;
+    spellingResetPreviewRef.current = null;
+    spellingResetGenUnavailableRef.current = null;
+    setSpellingResetOpen(true);
+    setSpellingResetNotice(null);
+    setSpellingResetGenUnavailable(null);
+    setSpellingResetError(null);
+    void loadSingleSpellingResetPreview(details.wordId);
+  };
+
+  const handleCloseSpellingReset = () => {
+    if (spellingResetBusyRef.current) return;
+    spellingResetSessionSeqRef.current += 1;
+    spellingResetPreviewSeqRef.current += 1;
+    spellingResetPreviewLoadingRef.current = false;
+    spellingResetPreviewRef.current = null;
+    spellingResetGenUnavailableRef.current = null;
+    setSpellingResetOpen(false);
+    setSpellingResetPreview(null);
+    setSpellingResetLoading(false);
+    setSpellingResetError(null);
+    setSpellingResetNotice(null);
+    setSpellingResetGenUnavailable(null);
+  };
+
+  const handleConfirmSpellingReset = trackAppWrite(async () => {
+    // Synchronous NB-9 + P1-1 guard checked before any await.
+    if (
+      !details ||
+      spellingResetBusyRef.current ||
+      spellingResetPreviewLoadingRef.current ||
+      spellingResetRestoredModeRef.current !== null ||
+      spellingResetGenUnavailableRef.current !== null ||
+      spellingResetPostCommitRef.current !== null ||
+      !spellingResetPreviewRef.current ||
+      !spellingResetPreviewRef.current.canReset
+    ) {
+      return;
+    }
+
+    const targetWordId = details.wordId;
+    const targetWordLabel = details.word;
+    const currentPreview = spellingResetPreviewRef.current;
+    const visitSeq = wordVisitSeqRef.current;
+    const sessionSeq = spellingResetSessionSeqRef.current;
+    const opSeq = ++spellingResetOpSeqRef.current;
+
+    const isSameVisit = () =>
+      aliveRef.current &&
+      visitSeq === wordVisitSeqRef.current &&
+      currentWordIdRef.current === targetWordId;
+
+    spellingResetActiveOpSeqRef.current = opSeq;
+    spellingResetBusyRef.current = true;
+    setSpellingResetBusy(true);
+    setSpellingResetNotice(null);
+
+    try {
+      await resetSpellingState(
+        {
+          source: currentPreview.source,
+          wordIds: currentPreview.wordIds,
+          confirmation: currentPreview.confirmation,
+          confirmed: true,
+        },
+        generation,
+      );
+    } catch (err: unknown) {
+      try {
+        if (
+          !isSameVisit() ||
+          sessionSeq !== spellingResetSessionSeqRef.current ||
+          spellingResetRestoredModeRef.current !== null
+        ) {
+          return;
+        }
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          enterSpellingRestoredTerminal('pre-commit');
+        } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+          spellingResetPreviewRef.current = null;
+          spellingResetGenUnavailableRef.current = err.message;
+          setSpellingResetGenUnavailable(err.message);
+          setSpellingResetPreview(null);
+          setSpellingResetNotice(null);
+          setSpellingResetError(null);
+        } else if (
+          err instanceof SpellingResetError &&
+          (err.code === 'preview-changed' ||
+            err.code === 'active-session-conflict' ||
+            err.code === 'no-resettable-words')
+        ) {
+          const updatedPreview = await loadSingleSpellingResetPreview(targetWordId, {
+            keepExistingPreview: false,
+          });
+          if (
+            !isSameVisit() ||
+            sessionSeq !== spellingResetSessionSeqRef.current ||
+            spellingResetRestoredModeRef.current !== null ||
+            !updatedPreview
+          ) {
+            return;
+          }
+          if (updatedPreview.blockingActiveSessions.length > 0) {
+            setSpellingResetNotice(
+              '检测到未完成的拼写轮次包含该词待答任务，本次重置未执行。',
+            );
+          } else if (updatedPreview.resettableCount === 0) {
+            setSpellingResetNotice('该词当前已无需要重置的拼写状态，本次未执行写入。');
+            void loadHistory(targetWordId, { silent: true });
+          } else {
+            setSpellingResetNotice(
+              '该词的拼写状态、所属单词本或活跃轮次已发生变化，已重新读取最新影响范围，请核对后再次确认。',
+            );
+          }
+        } else {
+          setSpellingResetNotice(
+            `重置未提交：${describeError(err)}。本地数据未发生部分修改，可核对后重试。`,
+          );
+        }
+      } finally {
+        if (spellingResetActiveOpSeqRef.current === opSeq) {
+          spellingResetActiveOpSeqRef.current = null;
+          spellingResetBusyRef.current = false;
+          if (isSameVisit() && sessionSeq === spellingResetSessionSeqRef.current) {
+            setSpellingResetBusy(false);
+          }
+        }
+      }
+      return;
+    }
+
+    // Write has committed successfully in `generation`.
+    // P1-1 (NB-5): Verify persisted generation BOTH before and after read-only reload
+    // BEFORE showing any success Toast, notifying parent, or applying reloaded data to React state.
+    if (spellingResetActiveOpSeqRef.current === opSeq) {
+      spellingResetActiveOpSeqRef.current = null;
+      spellingResetBusyRef.current = false;
+    }
+    if (!isSameVisit()) {
+      // User already switched away (A -> B or A -> B -> A) or unmounted while write was in flight.
+      // Do not show stale toast or mutate the new visit's UI state.
+      return;
+    }
+
+    // Close the confirmation sheet immediately so the already-committed write cannot be resubmitted.
+    if (sessionSeq === spellingResetSessionSeqRef.current) {
+      spellingResetSessionSeqRef.current += 1;
+      spellingResetPreviewSeqRef.current += 1;
+      spellingResetPreviewLoadingRef.current = false;
+      spellingResetPreviewRef.current = null;
+      setSpellingResetBusy(false);
+      setSpellingResetOpen(false);
+      setSpellingResetPreview(null);
+      setSpellingResetNotice(null);
+      setSpellingResetError(null);
+    }
+
+    if (spellingResetRestoredModeRef.current !== null) {
+      return;
+    }
+
+    // Enter verifying post-commit state so reset button stays disabled until generation + read settle.
+    const verifyingState: PostCommitSpellingState = { kind: 'verifying' };
+    spellingResetPostCommitRef.current = verifyingState;
+    setSpellingResetPostCommit(verifyingState);
+
+    const histSeq = advanceHistorySeq();
+    const verified = await readVerifiedWordHistory(targetWordId, generation);
+
+    if (verified.kind === 'generation-changed') {
+      // Type B: Full restore occurred after commit. Highest priority terminal state; NO success toast, NO G+1 state!
+      if (aliveRef.current) enterSpellingRestoredTerminal('post-commit');
+      return;
+    }
+
+    if (
+      !isSameVisit() ||
+      histSeq !== historySeqRef.current ||
+      spellingResetRestoredModeRef.current !== null
+    ) {
+      return;
+    }
+    if (verified.kind === 'generation-unavailable') {
+      // Type C: Committed, but generation cannot currently be verified. Read-only recheck only; never claim restored!
+      const nextState: PostCommitSpellingState = {
+        kind: 'generation-unavailable',
+        message: verified.message,
+      };
+      spellingResetPostCommitRef.current = nextState;
+      setSpellingResetPostCommit(nextState);
+      return;
+    }
+    if (verified.kind === 'read-error') {
+      // Type D: Committed in same generation, business reload failed. Preserve committed semantics & read-only retry.
+      const nextState: PostCommitSpellingState = {
+        kind: 'reload-failed',
+        message: verified.message,
+      };
+      spellingResetPostCommitRef.current = nextState;
+      setSpellingResetPostCommit(nextState);
+      return;
+    }
+
+    // Type E: Confirmed same generation before & after read! Safe to update UI, notify parent, and show toast.
+    spellingResetPostCommitRef.current = null;
+    setSpellingResetPostCommit(null);
+    setHistory(verified.history);
+    setHistoryError(null);
+    if (verified.history.spellingCard === null) {
+      setSpellingFsrsExpanded(false);
+    }
+    onSpellingReset?.();
+    void loadMemberships(targetWordId, { silent: true, coalesce: true });
+    showToast(
+      verified.history.spellingCard === null
+        ? `已重置「${targetWordLabel}」的拼写状态`
+        : `已提交「${targetWordLabel}」的拼写重置，当前已同步最新拼写状态`,
+    );
+  });
+
+  const handleRecheckSpellingAfterReset = async () => {
+    if (
+      !validWordId ||
+      recheckingSpellingAfterReset ||
+      spellingResetRestoredModeRef.current !== null
+    ) {
+      return;
+    }
+    const targetWordId = validWordId;
+    const visitSeq = wordVisitSeqRef.current;
+    const histSeq = advanceHistorySeq();
+    setRecheckingSpellingAfterReset(true);
+    try {
+      const verified = await readVerifiedWordHistory(targetWordId, generation);
+      if (verified.kind === 'generation-changed') {
+        if (aliveRef.current) enterSpellingRestoredTerminal('post-commit');
+        return;
+      }
+      if (
+        !aliveRef.current ||
+        visitSeq !== wordVisitSeqRef.current ||
+        histSeq !== historySeqRef.current ||
+        currentWordIdRef.current !== targetWordId ||
+        spellingResetRestoredModeRef.current !== null
+      ) {
+        return;
+      }
+      if (verified.kind === 'generation-unavailable') {
+        const nextState: PostCommitSpellingState = {
+          kind: 'generation-unavailable',
+          message: verified.message,
+        };
+        spellingResetPostCommitRef.current = nextState;
+        setSpellingResetPostCommit(nextState);
+        return;
+      }
+      if (verified.kind === 'read-error') {
+        const nextState: PostCommitSpellingState = {
+          kind: 'reload-failed',
+          message: verified.message,
+        };
+        spellingResetPostCommitRef.current = nextState;
+        setSpellingResetPostCommit(nextState);
+        return;
+      }
+      spellingResetPostCommitRef.current = null;
+      setSpellingResetPostCommit(null);
+      setHistory(verified.history);
+      setHistoryError(null);
+      if (verified.history.spellingCard === null) {
+        setSpellingFsrsExpanded(false);
+      }
+      onSpellingReset?.();
+      void loadMemberships(targetWordId, { silent: true, coalesce: true });
+      showToast('已重新核对最新拼写状态');
+    } finally {
+      if (
+        aliveRef.current &&
+        visitSeq === wordVisitSeqRef.current &&
+        histSeq === historySeqRef.current
+      ) {
+        setRecheckingSpellingAfterReset(false);
+      }
+    }
+  };
 
   const startEditNote = () => {
     if (!details || noteActionRef.current || deletingCustomRef.current) return;
@@ -1786,13 +2402,151 @@ export function WordDetail({
                             <FsrsDetailsGrid fsrs={spellingCard.fsrs} includeLapses />
                           )}
                         </div>
+
+                        {spellingResetRestoredMode === 'post-commit' ? (
+                          <InlineMessage tone="error">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                数据已恢复，刚才提交的重置可能已被恢复覆盖。请重新打开页面并核对当前数据。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                onClick={() => void navigate('/', { replace: true })}
+                              >
+                                重新打开首页
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        ) : spellingResetRestoredMode === 'pre-commit' ? (
+                          <InlineMessage tone="error">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                数据已恢复，旧操作未执行。请重新打开页面并核对当前数据。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                onClick={() => void navigate('/', { replace: true })}
+                              >
+                                重新打开首页
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        ) : spellingResetPostCommit?.kind === 'verifying' ? (
+                          <div className={styles.loadingInline} role="status">
+                            <Spinner size={16} />
+                            <span>正在核对最新拼写状态…</span>
+                          </div>
+                        ) : spellingResetPostCommit?.kind === 'generation-unavailable' ? (
+                          <InlineMessage tone="warning">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                重置已提交，但暂时无法核实当前数据代次（
+                                {spellingResetPostCommit.message}
+                                ）。请勿重复重置，请关闭旧版页面或点击右侧进行只读核对。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                busy={recheckingSpellingAfterReset}
+                                onClick={() => void handleRecheckSpellingAfterReset()}
+                              >
+                                重新核对状态
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        ) : spellingResetPostCommit?.kind === 'reload-failed' ? (
+                          <InlineMessage tone="warning">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                重置已提交，当前状态暂时无法重新读取（
+                                {spellingResetPostCommit.message}
+                                ）。请勿重复重置，点击右侧重新核对。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                busy={recheckingSpellingAfterReset}
+                                onClick={() => void handleRecheckSpellingAfterReset()}
+                              >
+                                重新核对状态
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        ) : (
+                          <div className={styles.spellingResetRow}>
+                            <Button
+                              variant="dangerTint"
+                              compact
+                              disabled={spellingResetBusy}
+                              onClick={openDialog(handleOpenSpellingReset)}
+                            >
+                              重置拼写状态
+                            </Button>
+                          </div>
+                        )}
                       </>
                     ) : (
-                      <p className={styles.emptyHint}>
-                        {history.spelling.total > 0
-                          ? `当前无有效拼写卡片状态（未拼写），保留 ${formatCount(history.spelling.total)} 条历史拼写记录。`
-                          : `该词尚未进行拼写练习。连续 ${spellingMasteryStreak} 次无提示一次拼对后达成拼写熟练。`}
-                      </p>
+                      <>
+                        {spellingResetRestoredMode === 'post-commit' ? (
+                          <InlineMessage tone="error">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                数据已恢复，刚才提交的重置可能已被恢复覆盖。请重新打开页面并核对当前数据。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                onClick={() => void navigate('/', { replace: true })}
+                              >
+                                重新打开首页
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        ) : spellingResetPostCommit?.kind === 'generation-unavailable' ? (
+                          <InlineMessage tone="warning">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                重置已提交，但暂时无法核实当前数据代次（
+                                {spellingResetPostCommit.message}
+                                ）。请勿重复重置，请关闭旧版页面或点击右侧进行只读核对。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                busy={recheckingSpellingAfterReset}
+                                onClick={() => void handleRecheckSpellingAfterReset()}
+                              >
+                                重新核对状态
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        ) : spellingResetPostCommit?.kind === 'reload-failed' ? (
+                          <InlineMessage tone="warning">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                重置已提交，当前状态暂时无法重新读取（
+                                {spellingResetPostCommit.message}
+                                ）。请勿重复重置，点击右侧重新核对。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                busy={recheckingSpellingAfterReset}
+                                onClick={() => void handleRecheckSpellingAfterReset()}
+                              >
+                                重新核对状态
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        ) : null}
+                        <p className={styles.emptyHint}>
+                          {history.spelling.total > 0
+                            ? `当前无有效拼写卡片状态（未拼写，当前进度已重置），仍保留 ${formatCount(history.spelling.total)} 条历史拼写记录。`
+                            : `该词尚未进行拼写练习。连续 ${spellingMasteryStreak} 次无提示一次拼对后达成拼写熟练。`}
+                        </p>
+                      </>
                     )}
                   </section>
                 </div>
@@ -1951,6 +2705,26 @@ export function WordDetail({
         busy={deletingNote}
         onConfirm={() => void handleDeleteNote()}
         onCancel={() => setNoteToDelete(null)}
+      />
+
+      <SpellingResetSheet
+        open={spellingResetOpen}
+        mode="single"
+        wordLabel={details.word}
+        loadingPreview={spellingResetLoading}
+        preview={spellingResetPreview}
+        previewError={spellingResetError}
+        generationExpired={spellingResetRestoredMode !== null}
+        generationUnavailableMessage={spellingResetGenUnavailable}
+        notice={spellingResetNotice}
+        busy={spellingResetBusy}
+        onRetryPreview={() => {
+          if (details) {
+            void loadSingleSpellingResetPreview(details.wordId);
+          }
+        }}
+        onConfirm={() => void handleConfirmSpellingReset()}
+        onClose={handleCloseSpellingReset}
       />
     </>
   );

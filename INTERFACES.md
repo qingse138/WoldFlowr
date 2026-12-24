@@ -11,7 +11,7 @@
 | 单词本与成员 | `Wordbook`、`WordbookMember`、`WordWordbookMembership`、`WordWordbookList` |
 | FSRS 状态 | `FsrsMemoryState`、`FsrsCardState` |
 | 背诵 | `RecallRating`、`RecallCard`、`RecallTask`、`RecallReview` |
-| 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview`、`SpellingTrainingOptions`、`SpellingCheckpoint`、`SpellingSubmission`、`SpellingRoundReview`、`SpellingRoundAnsweredItem`、`SpellingRoundMistakeItem` |
+| 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview`、`SpellingTrainingOptions`、`SpellingCheckpoint`、`SpellingSubmission`、`SpellingRoundReview`、`SpellingRoundAnsweredItem`、`SpellingRoundMistakeItem`、`SpellingResetSource`、`SpellingResetRequest`、`SpellingResetAffectedWordbook`、`SpellingResetActiveSessionImpact`、`SpellingResetPreview`、`ConfirmSpellingResetInput`、`SpellingResetResult` |
 | 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`、`LearningScope`、`SpellingMode` |
 | 设置 | `AppSettings` |
 | 完整备份与恢复 | `BackupTables`、`BackupPreview`、`BackupFile`、`ValidatedBackup`、`RestorePreparation`、`RestoreResult`（`src/types/backup.ts`） |
@@ -522,6 +522,25 @@ resetWordRecall(input: Pick<RecallResetPreview, 'wordbookId' | 'wordIds' | 'conf
 
 - 操作者明确确认当前背诵进度和排程的清除后，将原预览和 `confirmed: true` 一并提交。`confirmation` 为服务生成的不透明快照。服务在同一事务内重新核对卡片、共享词本及受影响的待办；需要重新确认时返回 `RecallResetError('preview-changed')`，缺少确认时返回 `confirmation-required`。
 - 重置清除同一 `WordId` 的全局背诵卡和活跃背诵会话中该词的未评分项。评分前缀、评分历史、计划完成量、历史会话用时、拼写卡和流水、成员、词条和笔记均保留。重置词作为当前本的未学候选，若已计入当日普通 `new` 任务，再次学习沿用原完成量。界面刷新各受影响词本的进度、词表和词条详情。已打开的旧评分操作按现有 `stale-operation` 路径重新读取。
+
+## 拼写状态重置
+
+从 `src/services/spelling-reset.ts` 调用，公共类型从 `src/types/spelling.ts`（及本模块）导出。
+
+```ts
+previewSpellingReset(request: SpellingResetRequest): Promise<SpellingResetPreview>
+resetSpellingState(input: ConfirmSpellingResetInput, generation?: DataGeneration): Promise<SpellingResetResult>
+createSpellingResetService(database: WordFlowDatabase)
+```
+
+- **来源与目标规范化**：支持单词本批量来源 `{ kind: 'wordbook', wordbookId }`（校验词本存在并区分当前成员与 `missingWordIds`）与全局词条详情来源 `{ kind: 'word' }`（允许重置已不在任何词本中的全局拼写卡）。请求中的 `wordIds` 按调用顺序去重，严格校验 `WordId` 规范格式，按精确 `WordId` 区分大小写与自定义词条，绝不模糊匹配或静默截断。`source.kind === 'word'` 在规范化、合法性校验与去重后**严格仅允许单一目标**（`wordIds.length === 1`，如 `[apple]`、`[apple, apple]` 允许，`[]`、`[apple, banana]` 在预览与重置两端统一抛出 `SpellingResetError('invalid-input')`）；批量重置必须使用合法 `wordbook` 来源。
+- **代次参数严格校验**：`previewSpellingReset` 的可选 `expectedGeneration` 与 `resetSpellingState` 的可选 `generation`（省略时保留既有默认 `0` 兼容语义）均严格按 `DataGeneration` 契约校验（必须为非负安全整数 `Number.isSafeInteger(v) && v >= 0`）；传入负数、`NaN`、`Infinity`、小数、超安全整数、字符串或 `null` 时统一抛出 `SpellingResetError('invalid-input')`（绝不误报 `DataGenerationError('generation-changed')`，且零写入）；真实旧代次与缺失代次记录继续分别抛出 `DataGenerationError('generation-changed')` 与 `DataGenerationError('generation-unavailable')`。
+- **只读预览（`previewSpellingReset`）**：在单一只读事务内读取 `runtimeState3`、`settings`、`wordbooks`、`wordbookMembers`、`spellingCards`、`spellingReviews`、`learningSessions`，绝不初始化数据、不写入任何表、不更新时间戳。返回选择总数（`selectedCount`）、可重置拼写卡集合与数量（`resettableWordIds` / `resettableCount`，仅 `status !== 'unpracticed'` 的现存卡片）、无卡无需重置集合与数量（`unpracticedWordIds` / `unpracticedCount`）、缺失成员（`missingWordIds` / `missingCount`）、真实受影响词本与共享其他词本（`affectedWordbooks` / `sharedOtherWordbooks`）、阻断的活跃拼写轮次明细（`blockingActiveSessions`，含 `blockedWordIds` 与已临时移出该轮次来源词本但断点未推进的子集 `removedFromSessionWordbookIds`）、是否允许重置（`canReset`）、读取时的持久代次（`generation`）与结构化快照摘要（`confirmation`）。传入合法 `expectedGeneration` 且与持久代次不一致时抛出 `DataGenerationError('generation-changed')`。
+- **事务原子性与并发校验（`resetSpellingState`）**：包裹在 `trackAppWrite` 与 `runDataWrite` 中，在同一写事务内顺序核对：① 持久数据代次（最高优先级，`generation-changed` / `generation-unavailable`）；② 来源词本有效性（`WordbookError('wordbook-not-found')`）；③ 活跃拼写轮次阻塞上下文（`SpellingResetError('active-session-conflict')`，批量集合含任意受阻目标即整批原子拒绝）；④ 结构化确认快照 `confirmation`（覆盖来源、成员归属、每张目标 `SpellingCard` 全字段、目标词 `spellingReviews` 计数防同毫秒重置再练 ABA 竞态、共享词本集合及阻断轮次上下文含 `removedFromSessionWordbookIds`；不依赖 `activeWordbookId`、时钟/跨日或无关词条，变更时抛出 `SpellingResetError('preview-changed')`）；⑤ 可重置数量非零（`SpellingResetError('no-resettable-words')`）。校验通过后按 1,000 条分块在同一事务内仅删除明确目标 `spellingCards`，任何异常整笔回滚。
+- **数据保留与重置后语义**：合法重置仅清除目标 `WordId` 对应的全局 `spellingCards`，所有共享该词的单词本同步恢复 `unpracticed`。完整保留 `spellingReviews`、历史正确率与有效时长、当日已完成拼写计数、已完成与历史会话、8B 错词/已答记录、`recallCards`/`recallReviews`、`consolidationSessions`/`consolidationRatings`、词本与成员、自定义词条、个人笔记、`dailyPlans`、`settings` 及 `runtimeState3.generation`。下次合法拼写评分按全新拼写卡重新建立排程与连续无提示拼对次数（从 0 重新累计，绝不从历史流水拼接），且无 `spellingCard` 保留真实 `spellingReviews` 的状态与备份格式 v4 完整兼容。
+- **活跃拼写轮次保守安全策略与 8C-2 衔接**：因既有拼写会话采用固定非空 `queue`、`operationId = ['spelling-v1', sessionId, position]` 与严格备份 v4 队列/位置/手动子序列校验，直接裁剪活跃拼写队列或自动推进游标会破坏 `operationId` 稳定性与备份兼容性；同时若某词仅被临时移出来源词本而 `session.position` 尚未持久推进，将其重新加入原词本后旧 `operationId` 仍可复活并重建已重置卡片。因此预览与写事务均采取保守阻断策略：只要 `session.mode === 'spelling'`、`session.status === 'active'`、起始词本仍真实存在，且目标可重置 `WordId` 仍位于持久化 `queue.slice(Math.max(0, session.position))` 中，即必须纳入 `blockingActiveSessions` 并拒绝重置（`active-session-conflict`，零写入），不因临时移出原词本、当前不属于任何词本、已切换当前学习本、今日额度耗尽、当前未到期、已被其他轮次计入今日完成量、只读 `inspect` 临时跳过或跨学习日而放行。已完成轮次、已删除起始词本的失效轮次、持久游标已合法推进越过目标的轮次以及活跃轮次中已评分且不再待答（`index < position` 且未出现在后续待答中）的词条均正常放行。对现有入口难以直接推进的历史轮次阻断，留待 **8C-2 活跃轮次管理**承接。
+- **前端提交后代次核实与反馈语义**：`WordDetailPage` 与 `WordbookDetailPage` 在 `resetSpellingState` 成功返回后、向用户展示成功提示、通知父视图或把重读结果写入 React 状态前，均先后两次核实持久 `getDataGeneration()`（读取前与读取后），严格区分五类状态：① 写前恢复（`数据已恢复，旧操作未执行`）；② 写后恢复（终态最高优先级：`数据已恢复，刚才提交的重置可能已被恢复覆盖。请重新打开页面并核对当前数据。`，绝不弹出成功 Toast 或把 `G+1` 数据拼入 `G` 页面，且不可被迟到错误/刷新覆盖）；③ 写后代次暂时不可读（明确提示无法核实代次并提供严格只读重核，绝不误报已恢复或重复触发写事务）；④ 写后普通业务重读失败（保留已提交语义与只读重核，绝不误报写失败）；⑤ 同代次确认成功（准确提示并同步最新状态；若同代次下他页已重新练习建卡则如实展示最新卡片且绝不再次删除）。
+- **`SpellingResetError.code`**：区分 `'invalid-input'`、`'confirmation-required'`、`'no-resettable-words'`、`'active-session-conflict'`、`'preview-changed'`；来源词本不存在抛出 `WordbookError('wordbook-not-found')`，代次异常抛出 `DataGenerationError`。
 
 ## 学习总结与单词历史
 

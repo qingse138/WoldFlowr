@@ -7,6 +7,7 @@ import type { LearningWordFilter } from '../services/learning-word-list';
 import { RecallError } from '../services/recall-queue';
 import { RecallResetError } from '../services/recall-reset';
 import { SettingsError } from '../services/settings';
+import { SpellingResetError } from '../services/spelling-reset';
 import { WordImportError } from '../services/word-import';
 import { WordbookError } from '../services/wordbooks';
 import type {
@@ -290,6 +291,21 @@ export function describeError(error: unknown): string {
         return '请先核对影响范围并确认重置';
       case 'preview-changed':
         return '所选单词状态或待办刚刚发生变化，已刷新影响范围，请重新确认';
+    }
+  }
+
+  if (error instanceof SpellingResetError) {
+    switch (error.code) {
+      case 'invalid-input':
+        return '所选拼写重置参数无效，请重新选择';
+      case 'confirmation-required':
+        return '请先核对拼写重置影响范围并明确确认';
+      case 'no-resettable-words':
+        return '所选单词当前没有可重置的拼写状态';
+      case 'active-session-conflict':
+        return '所选单词仍有未完成的拼写练习待答，请先完成相关轮次后再重置';
+      case 'preview-changed':
+        return '所选单词的拼写状态、共享单词本或活跃轮次已发生变化，请重新核对后再确认';
     }
   }
 
