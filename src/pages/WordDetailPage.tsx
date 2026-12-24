@@ -19,6 +19,7 @@ import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import { PronounceButtons } from '../components/PronounceButtons';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { SpellingResetSheet } from '../components/SpellingResetSheet';
 import { Spinner } from '../components/Spinner';
 import { Tag } from '../components/Tag';
 import { TextArea } from '../components/TextField';
@@ -44,6 +45,12 @@ import {
   saveWordNote,
   type WordDetails,
 } from '../services/dictionary';
+import {
+  previewSpellingReset,
+  resetSpellingState,
+  SpellingResetError,
+  type SpellingResetPreview,
+} from '../services/spelling-reset';
 import {
   getWordLearningHistory,
   type WordLearningHistory,
@@ -356,10 +363,12 @@ export function WordDetail({
   validWordId,
   onClose,
   hideNavBar = false,
+  onSpellingReset,
 }: {
   validWordId: WordId | null;
   onClose?: () => void;
   hideNavBar?: boolean;
+  onSpellingReset?: () => void;
 }) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
@@ -411,6 +420,20 @@ export function WordDetail({
   const noteActionRef = useRef(false);
   const noteAtEditRef = useRef<WordNote | null>(null);
 
+  const [spellingResetOpen, setSpellingResetOpen] = useState(false);
+  const [spellingResetPreview, setSpellingResetPreview] = useState<SpellingResetPreview | null>(null);
+  const [spellingResetLoading, setSpellingResetLoading] = useState(false);
+  const [spellingResetError, setSpellingResetError] = useState<string | null>(null);
+  const [spellingResetNotice, setSpellingResetNotice] = useState<string | null>(null);
+  const [spellingResetGenExpired, setSpellingResetGenExpired] = useState(false);
+  const [spellingResetGenUnavailable, setSpellingResetGenUnavailable] = useState<string | null>(null);
+  const [spellingResetBusy, setSpellingResetBusy] = useState(false);
+  const [spellingResetReloadFailed, setSpellingResetReloadFailed] = useState<string | null>(null);
+  const [recheckingSpellingAfterReset, setRecheckingSpellingAfterReset] = useState(false);
+  const spellingResetBusyRef = useRef(false);
+  const spellingResetSessionSeqRef = useRef(0);
+  const spellingResetPreviewSeqRef = useRef(0);
+
   const aliveRef = useRef(true);
   const currentWordIdRef = useRef<WordId | null>(validWordId);
   currentWordIdRef.current = validWordId;
@@ -431,6 +454,8 @@ export function WordDetail({
     return () => {
       aliveRef.current = false;
       noteSessionSeqRef.current += 1;
+      spellingResetSessionSeqRef.current += 1;
+      spellingResetPreviewSeqRef.current += 1;
       membershipSeqRef.current += 1;
       membershipInFlightWordRef.current = null;
       membershipPendingRefreshWordRef.current = null;
@@ -510,25 +535,33 @@ export function WordDetail({
     [generation],
   );
 
-  const loadHistory = useCallback(async (id: WordId) => {
+  const loadHistory = useCallback(async (id: WordId, options?: { silent?: boolean }) => {
     const seq = ++historySeqRef.current;
     historyMoreLocksRef.current.clear();
-    setHistoryLoading(true);
-    setHistoryLoadingMore({ recall: false, spelling: false });
-    setHistoryMoreError({ recall: null, spelling: null });
-    setHistoryError(null);
+    if (!options?.silent) {
+      setHistoryLoading(true);
+      setHistoryLoadingMore({ recall: false, spelling: false });
+      setHistoryMoreError({ recall: null, spelling: null });
+      setHistoryError(null);
+    }
     try {
       const first = await getWordLearningHistory(id, {
         recall: FIRST_HISTORY_PAGE,
         spelling: FIRST_HISTORY_PAGE,
       });
-      if (!aliveRef.current || seq !== historySeqRef.current) return;
+      if (!aliveRef.current || seq !== historySeqRef.current || currentWordIdRef.current !== id) return;
       setHistory(first);
+      if (options?.silent) {
+        setHistoryError(null);
+        setSpellingResetReloadFailed(null);
+      }
     } catch (err: unknown) {
-      if (!aliveRef.current || seq !== historySeqRef.current) return;
-      setHistoryError(describeError(err));
+      if (!aliveRef.current || seq !== historySeqRef.current || currentWordIdRef.current !== id) return;
+      if (!options?.silent) {
+        setHistoryError(describeError(err));
+      }
     } finally {
-      if (aliveRef.current && seq === historySeqRef.current) {
+      if (!options?.silent && aliveRef.current && seq === historySeqRef.current) {
         setHistoryLoading(false);
       }
     }
@@ -607,6 +640,19 @@ export function WordDetail({
     setNoteToDelete(null);
     setDeletingNote(false);
 
+    spellingResetSessionSeqRef.current += 1;
+    spellingResetPreviewSeqRef.current += 1;
+    setSpellingResetOpen(false);
+    setSpellingResetPreview(null);
+    setSpellingResetLoading(false);
+    setSpellingResetError(null);
+    setSpellingResetNotice(null);
+    setSpellingResetGenExpired(false);
+    setSpellingResetGenUnavailable(null);
+    setSpellingResetBusy(false);
+    setSpellingResetReloadFailed(null);
+    setRecheckingSpellingAfterReset(false);
+
     membershipSeqRef.current += 1;
     membershipInFlightWordRef.current = null;
     membershipPendingRefreshWordRef.current = null;
@@ -650,6 +696,9 @@ export function WordDetail({
         sameTickScheduled = false;
       });
       void loadMemberships(validWordId, { silent: true, coalesce: true });
+      if (!spellingResetBusyRef.current && historyMoreLocksRef.current.size === 0) {
+        void loadHistory(validWordId, { silent: true });
+      }
     };
     window.addEventListener('focus', onForeground);
     window.addEventListener('pageshow', onForeground);
@@ -659,7 +708,7 @@ export function WordDetail({
       window.removeEventListener('pageshow', onForeground);
       document.removeEventListener('visibilitychange', onForeground);
     };
-  }, [validWordId, loadMemberships]);
+  }, [validWordId, loadMemberships, loadHistory]);
 
   // Silently refresh builtin dictionary fields when active dictionary version changes,
   // without resetting or overwriting in-progress note editing.
@@ -796,6 +845,258 @@ export function WordDetail({
       }
     }
   });
+
+  const loadSingleSpellingResetPreview = useCallback(
+    async (targetWordId: WordId, options?: { keepExistingPreview?: boolean }) => {
+      const sessionSeq = spellingResetSessionSeqRef.current;
+      const previewSeq = ++spellingResetPreviewSeqRef.current;
+      setSpellingResetLoading(true);
+      setSpellingResetError(null);
+      setSpellingResetGenUnavailable(null);
+      if (!options?.keepExistingPreview) {
+        setSpellingResetPreview(null);
+      }
+      try {
+        const preview = await previewSpellingReset({
+          source: { kind: 'word' },
+          wordIds: [targetWordId],
+          expectedGeneration: generation,
+        });
+        if (
+          !aliveRef.current ||
+          sessionSeq !== spellingResetSessionSeqRef.current ||
+          previewSeq !== spellingResetPreviewSeqRef.current ||
+          currentWordIdRef.current !== targetWordId
+        ) {
+          return null;
+        }
+        setSpellingResetPreview(preview);
+        return preview;
+      } catch (err: unknown) {
+        if (
+          !aliveRef.current ||
+          sessionSeq !== spellingResetSessionSeqRef.current ||
+          previewSeq !== spellingResetPreviewSeqRef.current ||
+          currentWordIdRef.current !== targetWordId
+        ) {
+          return null;
+        }
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setSpellingResetGenExpired(true);
+          setSpellingResetPreview(null);
+          setSpellingResetNotice(null);
+          setSpellingResetError(null);
+        } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+          setSpellingResetGenUnavailable(err.message);
+          setSpellingResetPreview(null);
+          setSpellingResetNotice(null);
+          setSpellingResetError(null);
+        } else {
+          setSpellingResetPreview(null);
+          setSpellingResetError(describeError(err));
+        }
+        return null;
+      } finally {
+        if (
+          aliveRef.current &&
+          sessionSeq === spellingResetSessionSeqRef.current &&
+          previewSeq === spellingResetPreviewSeqRef.current
+        ) {
+          setSpellingResetLoading(false);
+        }
+      }
+    },
+    [generation],
+  );
+
+  const handleOpenSpellingReset = () => {
+    if (!details || spellingResetBusyRef.current || spellingResetReloadFailed) return;
+    spellingResetSessionSeqRef.current += 1;
+    setSpellingResetOpen(true);
+    setSpellingResetNotice(null);
+    setSpellingResetGenExpired(false);
+    setSpellingResetGenUnavailable(null);
+    setSpellingResetError(null);
+    void loadSingleSpellingResetPreview(details.wordId);
+  };
+
+  const handleCloseSpellingReset = () => {
+    if (spellingResetBusyRef.current) return;
+    spellingResetSessionSeqRef.current += 1;
+    spellingResetPreviewSeqRef.current += 1;
+    setSpellingResetOpen(false);
+    setSpellingResetPreview(null);
+    setSpellingResetLoading(false);
+    setSpellingResetError(null);
+    setSpellingResetNotice(null);
+    setSpellingResetGenExpired(false);
+    setSpellingResetGenUnavailable(null);
+  };
+
+  const handleConfirmSpellingReset = trackAppWrite(async () => {
+    if (
+      !details ||
+      spellingResetBusyRef.current ||
+      spellingResetGenExpired ||
+      Boolean(spellingResetGenUnavailable) ||
+      spellingResetLoading ||
+      Boolean(spellingResetError) ||
+      !spellingResetPreview ||
+      !spellingResetPreview.canReset
+    ) {
+      return;
+    }
+
+    const targetWordId = details.wordId;
+    const targetWordLabel = details.word;
+    const currentPreview = spellingResetPreview;
+    const sessionSeq = spellingResetSessionSeqRef.current;
+
+    spellingResetBusyRef.current = true;
+    setSpellingResetBusy(true);
+    setSpellingResetNotice(null);
+
+    try {
+      await resetSpellingState(
+        {
+          source: currentPreview.source,
+          wordIds: currentPreview.wordIds,
+          confirmation: currentPreview.confirmation,
+          confirmed: true,
+        },
+        generation,
+      );
+    } catch (err: unknown) {
+      try {
+        if (
+          !aliveRef.current ||
+          sessionSeq !== spellingResetSessionSeqRef.current ||
+          currentWordIdRef.current !== targetWordId
+        ) {
+          return;
+        }
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setSpellingResetGenExpired(true);
+          setSpellingResetPreview(null);
+          setSpellingResetNotice(null);
+          setSpellingResetError(null);
+        } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
+          setSpellingResetGenUnavailable(err.message);
+          setSpellingResetPreview(null);
+          setSpellingResetNotice(null);
+          setSpellingResetError(null);
+        } else if (
+          err instanceof SpellingResetError &&
+          (err.code === 'preview-changed' ||
+            err.code === 'active-session-conflict' ||
+            err.code === 'no-resettable-words')
+        ) {
+          const updatedPreview = await loadSingleSpellingResetPreview(targetWordId, {
+            keepExistingPreview: false,
+          });
+          if (
+            !aliveRef.current ||
+            sessionSeq !== spellingResetSessionSeqRef.current ||
+            currentWordIdRef.current !== targetWordId ||
+            !updatedPreview
+          ) {
+            return;
+          }
+          if (updatedPreview.blockingActiveSessions.length > 0) {
+            setSpellingResetNotice(
+              '检测到未完成的拼写轮次包含该词待答任务，本次重置未执行。',
+            );
+          } else if (updatedPreview.resettableCount === 0) {
+            setSpellingResetNotice('该词当前已无需要重置的拼写状态，本次未执行写入。');
+            void loadHistory(targetWordId, { silent: true });
+          } else {
+            setSpellingResetNotice(
+              '该词的拼写状态、所属单词本或活跃轮次已发生变化，已重新读取最新影响范围，请核对后再次确认。',
+            );
+          }
+        } else {
+          setSpellingResetNotice(
+            `重置未提交：${describeError(err)}。本地数据未发生部分修改，可核对后重试。`,
+          );
+        }
+      } finally {
+        spellingResetBusyRef.current = false;
+        if (
+          aliveRef.current &&
+          sessionSeq === spellingResetSessionSeqRef.current &&
+          currentWordIdRef.current === targetWordId
+        ) {
+          setSpellingResetBusy(false);
+        }
+      }
+      return;
+    }
+
+    // Write has committed successfully. Never treat post-commit reload failure as write failure.
+    spellingResetBusyRef.current = false;
+    onSpellingReset?.();
+    if (!aliveRef.current || currentWordIdRef.current !== targetWordId) {
+      return;
+    }
+
+    if (sessionSeq === spellingResetSessionSeqRef.current) {
+      spellingResetSessionSeqRef.current += 1;
+      spellingResetPreviewSeqRef.current += 1;
+      setSpellingResetBusy(false);
+      setSpellingResetOpen(false);
+      setSpellingResetPreview(null);
+      setSpellingResetNotice(null);
+      setSpellingResetError(null);
+      setSpellingResetReloadFailed(null);
+      showToast(`已重置「${targetWordLabel}」的拼写状态`);
+    }
+
+    try {
+      const freshHistory = await getWordLearningHistory(targetWordId, {
+        recall: FIRST_HISTORY_PAGE,
+        spelling: FIRST_HISTORY_PAGE,
+      });
+      if (aliveRef.current && currentWordIdRef.current === targetWordId) {
+        setHistory(freshHistory);
+        setHistoryError(null);
+        setSpellingFsrsExpanded(false);
+        setSpellingResetReloadFailed(null);
+      }
+      void loadMemberships(targetWordId, { silent: true, coalesce: true });
+    } catch (reloadErr: unknown) {
+      if (aliveRef.current && currentWordIdRef.current === targetWordId) {
+        setSpellingResetReloadFailed(describeError(reloadErr));
+      }
+    }
+  });
+
+  const handleRecheckSpellingAfterReset = async () => {
+    if (!validWordId || recheckingSpellingAfterReset) return;
+    const targetWordId = validWordId;
+    setRecheckingSpellingAfterReset(true);
+    try {
+      const freshHistory = await getWordLearningHistory(targetWordId, {
+        recall: FIRST_HISTORY_PAGE,
+        spelling: FIRST_HISTORY_PAGE,
+      });
+      if (aliveRef.current && currentWordIdRef.current === targetWordId) {
+        setHistory(freshHistory);
+        setHistoryError(null);
+        setSpellingFsrsExpanded(false);
+        setSpellingResetReloadFailed(null);
+        showToast('已重新核对最新拼写状态');
+      }
+      void loadMemberships(targetWordId, { silent: true, coalesce: true });
+    } catch (err: unknown) {
+      if (aliveRef.current && currentWordIdRef.current === targetWordId) {
+        setSpellingResetReloadFailed(describeError(err));
+      }
+    } finally {
+      if (aliveRef.current) {
+        setRecheckingSpellingAfterReset(false);
+      }
+    }
+  };
 
   const startEditNote = () => {
     if (!details || noteActionRef.current || deletingCustomRef.current) return;
@@ -1786,13 +2087,63 @@ export function WordDetail({
                             <FsrsDetailsGrid fsrs={spellingCard.fsrs} includeLapses />
                           )}
                         </div>
+
+                        {spellingResetReloadFailed ? (
+                          <InlineMessage tone="warning">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                重置已提交，当前状态暂时无法重新读取（{spellingResetReloadFailed}
+                                ）。请勿重复重置，点击右侧重新核对。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                busy={recheckingSpellingAfterReset}
+                                onClick={() => void handleRecheckSpellingAfterReset()}
+                              >
+                                重新核对状态
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        ) : (
+                          <div className={styles.spellingResetRow}>
+                            <Button
+                              variant="dangerTint"
+                              compact
+                              disabled={spellingResetBusy}
+                              onClick={openDialog(handleOpenSpellingReset)}
+                            >
+                              重置拼写状态
+                            </Button>
+                          </div>
+                        )}
                       </>
                     ) : (
-                      <p className={styles.emptyHint}>
-                        {history.spelling.total > 0
-                          ? `当前无有效拼写卡片状态（未拼写），保留 ${formatCount(history.spelling.total)} 条历史拼写记录。`
-                          : `该词尚未进行拼写练习。连续 ${spellingMasteryStreak} 次无提示一次拼对后达成拼写熟练。`}
-                      </p>
+                      <>
+                        {spellingResetReloadFailed && (
+                          <InlineMessage tone="warning">
+                            <div className={styles.inlineRetryRow}>
+                              <span>
+                                重置已提交，当前状态暂时无法重新读取（{spellingResetReloadFailed}
+                                ）。请勿重复重置，点击右侧重新核对。
+                              </span>
+                              <Button
+                                variant="secondary"
+                                compact
+                                busy={recheckingSpellingAfterReset}
+                                onClick={() => void handleRecheckSpellingAfterReset()}
+                              >
+                                重新核对状态
+                              </Button>
+                            </div>
+                          </InlineMessage>
+                        )}
+                        <p className={styles.emptyHint}>
+                          {history.spelling.total > 0
+                            ? `当前无有效拼写卡片状态（未拼写，当前进度已重置），仍保留 ${formatCount(history.spelling.total)} 条历史拼写记录。`
+                            : `该词尚未进行拼写练习。连续 ${spellingMasteryStreak} 次无提示一次拼对后达成拼写熟练。`}
+                        </p>
+                      </>
                     )}
                   </section>
                 </div>
@@ -1951,6 +2302,26 @@ export function WordDetail({
         busy={deletingNote}
         onConfirm={() => void handleDeleteNote()}
         onCancel={() => setNoteToDelete(null)}
+      />
+
+      <SpellingResetSheet
+        open={spellingResetOpen}
+        mode="single"
+        wordLabel={details.word}
+        loadingPreview={spellingResetLoading}
+        preview={spellingResetPreview}
+        previewError={spellingResetError}
+        generationExpired={spellingResetGenExpired}
+        generationUnavailableMessage={spellingResetGenUnavailable}
+        notice={spellingResetNotice}
+        busy={spellingResetBusy}
+        onRetryPreview={() => {
+          if (details) {
+            void loadSingleSpellingResetPreview(details.wordId);
+          }
+        }}
+        onConfirm={() => void handleConfirmSpellingReset()}
+        onClose={handleCloseSpellingReset}
       />
     </>
   );

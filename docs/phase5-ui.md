@@ -648,6 +648,68 @@
 - **P3-1**：`ConsolidationPage.module.css` 与 `ConsolidationRoundPage.tsx`/`ConsolidationSummary.tsx` 优化双标签换行布局，确保 `abandon` 等英文单词在 320/390/820/1180/1440px 与深色模式下均保持完整单行不折断，已更新受影响的巩固已练习词表截图并保留其余已通过截图。
 - **P3-2（NB-10）**：`ConsolidationRoundPage.tsx` 与 `ConsolidationSummary.tsx` 区分 `generation-changed`（终态清除旧计数/详情入口/旧列表/无效重试，迟到回调不可覆盖）、`generation-unavailable` 与普通失败（保留只读重试）。
 - **复验结果**：新增 `src/pages/__tests__/study-readonly-review-fixes.test.tsx`（10 项）；3 次专项（21/21）、`TZ=UTC`（15/15）、`TZ=Asia/Shanghai`（15/15）、**连续 5 次全量并行 `npm test`（66 文件 525/525）全部通过**，`npm run build` 通过；双端生产 PWA **62/62 通过**（`study-readonly-interfaces` 6/6、`study-experience-refinement` 8/8、`word-note-conflict` 6/6、`search-word-detail-refinement` 10/10、`settings-data-management-refinement` 10/10、`phase5-ui` `UI-P1-1` 8/8、`spelling-ui` + `consolidation-ui` 直接回归 14/14）。
+- **合并状态**：PR #26 已合并至 `main`（`7822f7f7e23a4dc031e65d4823be3c25fdf66a17`，main CI `51315641588` 与 Pages `51315641515` 均成功），`SPELLING-P3-1` 已正式关闭。
+
+---
+
+## 阶段五第八批 C-1：拼写学习状态重置与安全交互验收
+
+- **分支与基线**：`ag/spelling-state-reset`，基于已核实 `main` `7822f7f7e23a4dc031e65d4823be3c25fdf66a17`（PR #26 已合并，main CI `51315641588` 与 Pages `51315641515` 均成功）。
+- **不可突破边界遵守**：保留 FSRS-6、Dexie v3（原生版本 30）、13 张用户逻辑表与索引、完整备份格式 v4 与恢复事务安全、`runDataWrite` 与持久代次机制、8A 笔记乐观锁、8B 四个只读服务、第七批独立导出快照与授权保护及现有运行时依赖；前端零 Dexie 直接导入；未提前实施 8C-2（放弃/删除轮次）、8D 历史债务清理或主题重构。
+
+### 核心能力、活跃轮次限制与界面交互
+
+1. **只读预览与原子重置服务（`src/services/spelling-reset.ts`、`src/types/spelling.ts`）**：
+   - 新增 `previewSpellingReset`、`resetSpellingState`、`createSpellingResetService` 与 `SpellingResetError`，支持词本批量来源 `{ kind: 'wordbook', wordbookId }` 与全局词条详情来源 `{ kind: 'word' }`。
+   - 单一只读事务预览真实影响范围（选择总数、可重置数、无卡数、缺失成员、全部真实受影响与共享词本、阻断活跃拼写轮次、持久代次及 64 位结构化快照摘要 `confirmation`），零初始化、零表写入、零时间戳修改。
+   - 原子写事务接入 `trackAppWrite` 与 `runDataWrite`，顺序校验持久代次（最高优先级）→ 来源词本 → 活跃轮次阻断 → 完整业务快照（涵盖 `SpellingCard` 全字段、目标词 `spellingReviews` 计数防同毫秒重置再练 ABA 竞态、共享成员与阻断轮次；不受无关词条、切换当前词本或跨学习日干扰）→ 有效目标，按 1,000 条分块仅删除明确目标 `spellingCards`，异常整笔回滚。
+   - 合法重置完整保留 `spellingReviews`、正确率与有效学习时长、当日已完成拼写计数、已完成与历史会话、8B 错词/已答记录、背诵与巩固全部数据、词本成员、自定义词条、个人笔记、`dailyPlans`、`settings` 与 `runtimeState3.generation`；下次评分从新拼写卡重新累计连续无提示拼对次数，且与备份 v4 导出/校验/恢复完全兼容。
+2. **活跃拼写轮次安全限制策略与 8C-2 衔接**：
+   - 因既有拼写会话采用固定非空 `queue`、`operationId` 稳定映射及备份 v4 对手动子序列与已提交位置的严格校验，本批不对活跃拼写队列做静默裁剪、强制完结或伪造评分；对仍在现存词本活跃拼写轮次待答队列（`queue.slice(position)` 且成员有效）中的可重置目标，提交前明确提示受阻轮次与单词（区分当前待答词与未作答待办词），写事务拒绝提交（`active-session-conflict`，零写入），引导用户先完成练习或留待 8C-2 轮次管理功能处理。
+   - 已完成轮次、已删除起始词本的失效轮次、以及活跃轮次中已评分且不再待答的词条均正常放行。
+3. **正式界面接入（`SpellingResetSheet.tsx`、`WordbookDetailPage.tsx`、`WordDetailPage.tsx`）**：
+   - 单词本完整词表批量操作栏新增「重置拼写」（与「重置背诵」明确区分，保留仅作用于当前已加载成员规则与 320px 响应式布局）。
+   - 共用 `WordDetail` 拼写学习状态区新增「重置拼写状态」，覆盖查词详情、单词本窄屏/宽屏双栏、背诵翻面弹层、拼写已答词表弹层及深链接，不扰动背景答题输入、提示、翻面或断点；重置后明确区分当前未拼写状态与保留的历史拼写记录（绝不宣称「从未拼写过该单词」）。
+   - 危险确认弹层默认聚焦安全「取消/关闭」按钮（且在预览状态切换期间持久挂载不丢焦点），遵守 `useModalLayer` 嵌套模态隔离与 `busy` 保护，阻断同事件循环双击重复提交；区分「重置已提交，当前状态暂时无法重新读取」与写失败，仅提供只读「重新核对状态」按钮，绝不诱导重复执行危险操作；前台返回自动同步最新拼写状态且不触碰 8A 笔记草稿。
+
+### 性能实测（Windows / Node + fake-indexeddb）
+
+在 `src/services/spelling-reset.test.ts`（CE-25，5,000 词主本 + 500 词共享本）中无截断实测：
+- **100 个目标**：预览 `10.8–18.5 ms`，原子重置 `11.1–22.6 ms`（实际重置 100）。
+- **1,000 个目标**：预览 `22.4–58.2 ms`，原子重置 `30.3–67.7 ms`（实际重置 1,000）。
+- **5,000 个目标**：预览 `77.5–190.0 ms`，原子重置 `131.3–293.8 ms`（实际重置 5,000）。
+
+### 生产构建截图（23 张）
+
+执行 `npm run build` 后运行 `node e2e/spelling-state-reset-screenshots.mjs`（全视口 0 横向溢出、0 页面异常、0 遮挡），截图保存于 `docs/screenshots/spelling-state-reset/`：
+
+| 场景 | 320 × 568 | 390 × 844 | 820 × 1180 | 1180 × 820 | 1440 × 900 | 深色（390 × 844） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 单词本批量重置入口 | [320x568](screenshots/spelling-state-reset/320x568-batch-entry.png) | [390x844](screenshots/spelling-state-reset/390x844-batch-entry.png) | [820x1180](screenshots/spelling-state-reset/820x1180-batch-entry.png) | [1180x820](screenshots/spelling-state-reset/1180x820-batch-entry.png) | [1440x900](screenshots/spelling-state-reset/1440x900-batch-entry.png) | [深色](screenshots/spelling-state-reset/390x844-batch-entry-dark.png) |
+| 多词批量确认与跨词本共享提示 | [320x568](screenshots/spelling-state-reset/320x568-batch-shared-confirm.png) | [390x844](screenshots/spelling-state-reset/390x844-batch-shared-confirm.png) | [820x1180](screenshots/spelling-state-reset/820x1180-batch-shared-confirm.png) | [1180x820](screenshots/spelling-state-reset/1180x820-batch-shared-confirm.png) | [1440x900](screenshots/spelling-state-reset/1440x900-batch-shared-confirm.png) | [深色](screenshots/spelling-state-reset/390x844-batch-shared-confirm-dark.png) |
+| 无有效目标提示 | — | [390x844](screenshots/spelling-state-reset/390x844-no-target.png) | — | — | — | — |
+| 词条详情重置入口 | — | [390x844](screenshots/spelling-state-reset/390x844-detail-entry.png) | — | [1180x820](screenshots/spelling-state-reset/1180x820-detail-entry.png) | — | [深色](screenshots/spelling-state-reset/390x844-detail-entry-dark.png) |
+| 单词确认弹层 | — | [390x844](screenshots/spelling-state-reset/390x844-single-confirm.png) | — | — | — | [深色](screenshots/spelling-state-reset/390x844-single-confirm-dark.png) |
+| 活跃轮次安全阻断提示 | — | [390x844](screenshots/spelling-state-reset/390x844-active-session-blocked.png) | — | — | — | [深色](screenshots/spelling-state-reset/390x844-active-session-blocked-dark.png) |
+| 冲突后重新确认 | — | [390x844](screenshots/spelling-state-reset/390x844-conflict-reconfirm.png) | — | — | — | — |
+| 重置后未拼写态及保留历史 | — | [390x844](screenshots/spelling-state-reset/390x844-after-reset-history.png) | — | — | — | [深色](screenshots/spelling-state-reset/390x844-after-reset-history-dark.png) |
+
+### 自动化验证结果
+
+- **Vitest 单元与界面集成**：保留原有 525 项并新增 14 项（`spelling-reset.test.ts` 9 项 + `spelling-state-reset.test.tsx` 5 项，覆盖 CE-1 至 CE-25），默认并发**连续 3 次全量 `npm test` 全部通过（均 68 文件 539/539 通过，0 失败、0 跳过）**。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + Service Worker precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量词典）**6/6 通过**。
+- **双端生产 PWA 回归（Chromium + WebKit 串行，合计 124 通过 / 0 失败 / 12 历史归档跳过）**：
+  - `e2e/spelling-state-reset.spec.ts`（已注册至 `playwright.pwa.config.ts`）：**6/6 通过**（Chromium 3/3、WebKit 3/3）。
+  - `e2e/spelling-ui.spec.ts`：**40/40 通过**。
+  - `e2e/wordbook-refinement.spec.ts`：**16/16 通过**。
+  - `e2e/study-readonly-interfaces.spec.ts`：**6/6 通过**。
+  - `e2e/independent-data-export.spec.ts`：**10/10 通过**。
+  - `e2e/word-note-conflict.spec.ts`：**6/6 通过**。
+  - `e2e/search-word-detail-refinement.spec.ts`：**10/10 通过**。
+  - `e2e/backup.spec.ts`：**22 通过 / 0 失败 / 12 跳过**（缺历史产物环境变量的 6 项双端历史归档迁移用例按既有条件跳过）。
+  - `e2e/phase5-ui.spec.ts`（`UI-P1-1` 危险确认与嵌套模态隔离路径）：**8/8 通过**。
+
 
 
 
