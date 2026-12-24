@@ -71,6 +71,8 @@ export interface SpellingResetActiveSessionImpact {
   position: number;
   queueLength: number;
   blockedWordIds: WordId[];
+  /** Subset of blockedWordIds that are no longer members of this session's wordbook (still blocked while session.position has not advanced past them). */
+  removedFromSessionWordbookIds: WordId[];
   includesCurrentWord: boolean;
 }
 

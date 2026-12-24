@@ -288,4 +288,91 @@ test.describe('阶段五第八批 C-1：拼写学习状态重置与安全交互�
       expect(overflow, `Overflow at ${width}x${height}`).toBeLessThanOrEqual(0);
     }
   });
+
+  test('4. NB-1 实景回归：成员临时移出原词本仍受活跃轮次阻断，持久游标推进后安全解除并保持备份 v4 合法', async ({
+    page,
+    context,
+    pages,
+  }) => {
+    await setupFixtureAndInitialBook(page, pages, '来源词本A', ['abandon', 'ability']);
+    await setupBook(page, pages, '共享词本B', ['abandon']);
+    await go(page, pages, '/books');
+    await page.getByRole('button', { name: /切换浏览单词本/ }).click();
+    await page.getByRole('dialog', { name: '选择浏览单词本' }).getByRole('option', { name: /来源词本A/ }).click();
+
+    // 完成一轮拼写让 abandon 和 ability 都建立拼写卡
+    await go(page, pages, '/spelling');
+    await page.getByRole('button', { name: '编辑每日拼写目标' }).click();
+    await page.getByRole('spinbutton', { name: '每日拼写目标' }).fill('2');
+    await page.getByRole('button', { name: '保存计划' }).click();
+    await page.getByRole('button', { name: '开始练习', exact: true }).click();
+    await page.getByRole('textbox', { name: '拼写答案' }).fill('abandon');
+    await page.getByRole('button', { name: '提交答案' }).click();
+    await page.getByRole('button', { name: '继续下一题' }).click();
+    await page.getByRole('textbox', { name: '拼写答案' }).fill('ability');
+    await page.getByRole('button', { name: '提交答案' }).click();
+    await page.getByRole('button', { name: '查看总结' }).click();
+
+    // 在来源词本A启动手动拼写轮次，停留在 abandon（position=0）并点击首字母提示
+    await go(page, pages, '/books');
+    await page.getByRole('button', { name: '选择' }).click();
+    await page.getByRole('checkbox', { name: /abandon/ }).check();
+    await page.getByRole('checkbox', { name: /ability/ }).check();
+    await page.getByRole('button', { name: '拼写所选' }).click();
+    await expect(page.getByText(/可练习 2 词/)).toBeVisible();
+    await page.getByRole('button', { name: '开始练习', exact: true }).click();
+    await expect(page.getByText('1 / 2 题')).toBeVisible();
+    await page.getByRole('button', { name: '首字母', exact: true }).click();
+
+    // 他页将 abandon 移出来源词本A（不推进活跃轮次持久游标）
+    const page2 = await context.newPage();
+    await go(page2, pages, '/books');
+    await page2.getByRole('button', { name: '选择' }).click();
+    await page2.getByRole('checkbox', { name: /abandon/ }).check();
+    await page2.getByRole('button', { name: '移出' }).click();
+    await page2.getByRole('dialog', { name: /移出/ }).getByRole('button', { name: '移出' }).click();
+    await expect(page2.getByText('abandon')).toHaveCount(0);
+
+    // 切到词条详情尝试重置 abandon -> 必须仍被未推进的活跃轮次阻断，且准确提示已移出原词本，13 表零写入
+    await go(page2, pages, '/word/word%3Av1%3Aabandon');
+    const beforeBlocked = await readLearningData(page2);
+    await page2.getByRole('button', { name: '重置拼写状态' }).click();
+    const blockedDialog = page2.getByRole('dialog', { name: '重置拼写状态' });
+    await expect(blockedDialog.getByText(/即使该单词已经移出原词本，也需要先处理该轮次/)).toBeVisible();
+    await expect(blockedDialog.getByText(/来源词本：来源词本A/)).toBeVisible();
+    await expect(blockedDialog.getByText(/abandon.*已移出「来源词本A」/)).toBeVisible();
+    await expect(blockedDialog.getByRole('button', { name: '确认重置拼写状态' })).toHaveCount(0);
+    await assertUnchanged(page2, beforeBlocked);
+
+    // 回到第 1 页重新进入拼写并点击继续未完成轮次 -> 持久游标推进跳过已移出的 abandon，到达 ability (2 / 2 题)
+    await go(page, pages, '/spelling');
+    await page.getByRole('button', { name: /继续拼写/ }).first().click();
+    await expect(page.getByText('2 / 2 题')).toBeVisible();
+
+    // 现在第 2 页点击重新核对 -> 阻断解除，合法重置仅删除 abandon 的 spellingCard
+    await blockedDialog.getByRole('button', { name: '重新核对影响范围' }).click();
+    await expect(blockedDialog.getByText('确定重置「abandon」的拼写状态？')).toBeVisible();
+    const beforeLegalReset = await readLearningData(page2);
+    await blockedDialog.getByRole('button', { name: '确认重置拼写状态' }).click();
+    await expect(blockedDialog).toHaveCount(0);
+    await expect(page2.getByText(/未拼写.*仍保留 1 条历史拼写记录/)).toBeVisible();
+
+    const afterLegalReset = await readLearningData(page2);
+    expect(afterLegalReset.generation).toBe(beforeLegalReset.generation);
+    for (const [storeName, rows] of Object.entries(beforeLegalReset.stores)) {
+      if (storeName === 'spellingCards') {
+        expect(afterLegalReset.stores.spellingCards).toEqual(
+          (rows as Array<{ wordId: string }>).filter((row) => row.wordId !== 'word:v1:abandon'),
+        );
+      } else {
+        expect(afterLegalReset.stores[storeName as keyof State['stores']]).toEqual(rows);
+      }
+    }
+    await page2.close();
+
+    // 验证重置后完整备份 v4 仍可正常导出
+    await go(page, pages, '/settings?panel=backup');
+    await page.getByRole('button', { name: '完整备份' }).click();
+    await expect(page.getByRole('button', { name: /保存备份文件|下载备份文件/ })).toBeVisible();
+  });
 });

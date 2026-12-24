@@ -693,8 +693,14 @@ describe('spelling-reset core service (CE-1 to CE-18, CE-22 to CE-25)', () => {
     ]);
 
     // CE-15: overlapping sets [apple, banana] vs [banana, cherry] simultaneously!
-    const p1 = await resets1.previewSpellingReset({ source: { kind: 'word' }, wordIds: [apple, banana] });
-    const p2 = await resets2.previewSpellingReset({ source: { kind: 'word' }, wordIds: [banana, cherry] });
+    const p1 = await resets1.previewSpellingReset({
+      source: { kind: 'wordbook', wordbookId: bookA.id },
+      wordIds: [apple, banana],
+    });
+    const p2 = await resets2.previewSpellingReset({
+      source: { kind: 'wordbook', wordbookId: bookA.id },
+      wordIds: [banana, cherry],
+    });
     const [r1, r2] = await Promise.allSettled([
       resets1.resetSpellingState({ source: p1.source, wordIds: p1.wordIds, confirmation: p1.confirmation, confirmed: true }),
       resets2.resetSpellingState({ source: p2.source, wordIds: p2.wordIds, confirmation: p2.confirmation, confirmed: true }),
@@ -724,9 +730,13 @@ describe('spelling-reset core service (CE-1 to CE-18, CE-22 to CE-25)', () => {
     const cardsToSeed: SpellingCard[] = bulkIds.map((wordId) =>
       scoredSpellingCard(wordId, undefined, 'Good', adapter.review(wordId, adapter.newCard(wordId, currentAt), 'Good', currentAt)),
     );
+    await appendWordbookMembers(database, bookA.id, bulkIds);
     await database.spellingCards.bulkPut(cardsToSeed);
     const beforeRollback = await snapshotAllTables(database);
-    const pRollback = await resets1.previewSpellingReset({ source: { kind: 'word' }, wordIds: bulkIds });
+    const pRollback = await resets1.previewSpellingReset({
+      source: { kind: 'wordbook', wordbookId: bookA.id },
+      wordIds: bulkIds,
+    });
     expect(pRollback.resettableCount).toBe(1_200);
 
     const origBulkDelete = database.spellingCards.bulkDelete.bind(database.spellingCards);

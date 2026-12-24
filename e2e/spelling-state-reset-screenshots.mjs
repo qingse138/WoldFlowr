@@ -198,6 +198,25 @@ try {
   await expect(page.getByRole('dialog', { name: '重置拼写状态' }).getByText('存在进行中的拼写轮次，暂不能重置')).toBeVisible();
   await capture('active-session-blocked', 390, 844);
   await capture('active-session-blocked-dark', 390, 844, { colorScheme: 'dark' });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.keyboard.press('Escape');
+
+  // 10. Remove academic from origin book without advancing active session cursor -> capture NB-1 removed-member blocked state
+  await go('books');
+  await page.getByRole('button', { name: '选择' }).click();
+  await page.getByRole('checkbox', { name: /academic/ }).check();
+  await page.getByRole('button', { name: '移出' }).click();
+  await page.getByRole('dialog', { name: /移出/ }).getByRole('button', { name: '移出' }).click();
+  await expect(page.getByText('academic')).toHaveCount(0);
+
+  await go('word/word%3Av1%3Aacademic');
+  await page.getByRole('button', { name: '重置拼写状态' }).click();
+  await expect(
+    page.getByRole('dialog', { name: '重置拼写状态' }).getByText(/即使该单词已经移出原词本，也需要先处理该轮次/),
+  ).toBeVisible();
+  await capture('active-session-removed-member-blocked', 390, 844);
+  await capture('active-session-removed-member-blocked-dark', 390, 844, { colorScheme: 'dark' });
+  await page.emulateMedia({ colorScheme: 'light' });
 
   expect(errors, `Unexpected page errors: ${errors.join('; ')}`).toEqual([]);
   console.log('ALL SPELLING STATE RESET SCREENSHOTS CAPTURED SUCCESSFULLY');

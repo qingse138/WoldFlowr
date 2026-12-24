@@ -73,7 +73,7 @@ function normalizeSource(source: unknown): SpellingResetSource {
   throw new SpellingResetError('invalid-input', '重置来源词本参数无效。');
 }
 
-function normalizeWordIds(wordIds: unknown): WordId[] {
+function normalizeWordIdsForSource(source: SpellingResetSource, wordIds: unknown): WordId[] {
   if (!Array.isArray(wordIds)) {
     throw new SpellingResetError('invalid-input', '所选单词列表参数无效。');
   }
@@ -88,11 +88,18 @@ function normalizeWordIds(wordIds: unknown): WordId[] {
       unique.push(raw);
     }
   }
+  if (source.kind === 'word' && unique.length !== 1) {
+    throw new SpellingResetError('invalid-input', '词条详情来源仅允许重置单个规范化单词。');
+  }
   return unique;
 }
 
-function normalizeExpectedGeneration(value: unknown): DataGeneration | undefined {
-  if (value === undefined) return undefined;
+function normalizeGenerationParam(value: unknown, required: false): DataGeneration | undefined;
+function normalizeGenerationParam(value: unknown, required: true): DataGeneration;
+function normalizeGenerationParam(value: unknown, required: boolean): DataGeneration | undefined {
+  if (value === undefined) {
+    return required ? 0 : undefined;
+  }
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     throw new SpellingResetError('invalid-input', '数据代次参数无效。');
   }
@@ -171,6 +178,7 @@ function hashConfirmation(params: {
     hasher.fieldNumber(session.queueLength);
     hasher.fieldBoolean(session.includesCurrentWord);
     hasher.fieldStringArray(session.blockedWordIds);
+    hasher.fieldStringArray(session.removedFromSessionWordbookIds);
   }
 
   return hasher.digest();
@@ -339,24 +347,29 @@ async function readSpellingResetSnapshot(
 
       const blockedSet = new Set<WordId>();
       const blockedWordIds: WordId[] = [];
+      const removedFromSessionWordbookIds: WordId[] = [];
       let includesCurrentWord = false;
       const startPos = Math.max(0, session.position);
 
+      // Conservative safety rule (P0-1 / NB-1):
+      // As long as an active spelling session's origin wordbook still exists and a resettable target
+      // remains in the persisted pending queue slice queue.slice(Math.max(0, session.position)),
+      // block reset regardless of temporary membership removal, wordbook switch, quota exhaustion,
+      // dueAt status, or read-only inspect skip, because re-adding the member or changing conditions
+      // can reactivate the old persisted operationId and recreate the reset card.
       for (let idx = startPos; idx < session.queue.length; idx++) {
         const wordId = session.queue[idx];
         if (!resettableSet.has(wordId)) continue;
-        const wordBooks = wordBookSetByWord.get(wordId);
-        const isLiveInSession =
-          session.scope === 'wordbook'
-            ? Boolean(wordBooks?.has(session.wordbookId))
-            : Boolean(wordBooks && wordBooks.size > 0);
-        if (!isLiveInSession) continue;
         if (idx === startPos) {
           includesCurrentWord = true;
         }
         if (!blockedSet.has(wordId)) {
           blockedSet.add(wordId);
           blockedWordIds.push(wordId);
+          const wordBooks = wordBookSetByWord.get(wordId);
+          if (!wordBooks?.has(session.wordbookId)) {
+            removedFromSessionWordbookIds.push(wordId);
+          }
         }
       }
 
@@ -376,6 +389,7 @@ async function readSpellingResetSnapshot(
             position: session.position,
             queueLength: session.queue.length,
             blockedWordIds,
+            removedFromSessionWordbookIds,
             includesCurrentWord,
           },
         });
@@ -441,8 +455,8 @@ export function createSpellingResetService(database: WordFlowDatabase) {
       throw new SpellingResetError('invalid-input', '预览请求参数无效。');
     }
     const source = normalizeSource(request.source);
-    const wordIds = normalizeWordIds(request.wordIds);
-    const expectedGeneration = normalizeExpectedGeneration(request.expectedGeneration);
+    const wordIds = normalizeWordIdsForSource(source, request.wordIds);
+    const expectedGeneration = normalizeGenerationParam(request.expectedGeneration, false);
 
     return database.transaction('r', [database.runtimeState, ...tables], async () => {
       const generation = await readDataGeneration(database);
@@ -457,8 +471,9 @@ export function createSpellingResetService(database: WordFlowDatabase) {
   const resetSpellingState = trackAppWrite(
     async (
       input: ConfirmSpellingResetInput,
-      generation: DataGeneration = 0,
+      generation?: DataGeneration,
     ): Promise<SpellingResetResult> => {
+      const normalizedGeneration = normalizeGenerationParam(generation, true);
       if (
         !input ||
         typeof input !== 'object' ||
@@ -469,11 +484,11 @@ export function createSpellingResetService(database: WordFlowDatabase) {
         throw new SpellingResetError('confirmation-required', '请先核对影响范围并明确确认重置拼写状态。');
       }
       const source = normalizeSource(input.source);
-      const wordIds = normalizeWordIds(input.wordIds);
+      const wordIds = normalizeWordIdsForSource(source, input.wordIds);
       const expectedConfirmation = input.confirmation;
 
-      return runDataWrite(database, generation, tables, async () => {
-        const { preview } = await readSpellingResetSnapshot(database, source, wordIds, generation);
+      return runDataWrite(database, normalizedGeneration, tables, async () => {
+        const { preview } = await readSpellingResetSnapshot(database, source, wordIds, normalizedGeneration);
         if (preview.blockingActiveSessions.length > 0) {
           throw new SpellingResetError(
             'active-session-conflict',
@@ -499,7 +514,7 @@ export function createSpellingResetService(database: WordFlowDatabase) {
           resetCount: preview.resettableWordIds.length,
           resetWordIds: [...preview.resettableWordIds],
           affectedWordbookIds: preview.affectedWordbooks.map((book) => book.wordbookId),
-          generation,
+          generation: normalizedGeneration,
         };
       });
     },

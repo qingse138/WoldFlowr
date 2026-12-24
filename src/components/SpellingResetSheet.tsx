@@ -89,6 +89,10 @@ export function SpellingResetSheet({
 
   const safeButtonLabel = canRenderConfirm || (loadingPreview && !preview) ? '取消' : '关闭';
 
+  const hasRemovedMembersInBlocking = Boolean(
+    preview?.blockingActiveSessions.some((session) => session.removedFromSessionWordbookIds.length > 0),
+  );
+
   const previewWords = preview ? preview.resettableWordIds.slice(0, MAX_PREVIEW_WORDS) : [];
   const hiddenWordCount = preview ? Math.max(0, preview.resettableWordIds.length - previewWords.length) : 0;
 
@@ -176,7 +180,11 @@ export function SpellingResetSheet({
                 </div>
 
                 <InlineMessage tone="warning">
-                  为保护进行中拼写轮次的作答进度、操作标识及备份一致性，当前暂不支持重置仍在未完成拼写待答队列中的单词。请先完成以下拼写练习（或在后续轮次管理功能中处理）后再重试。
+                  {hasRemovedMembersInBlocking
+                    ? mode === 'single'
+                      ? '该单词仍存在于未完成的拼写轮次中。即使该单词已经移出原词本，也需要先处理该轮次，才能安全重置拼写状态。'
+                      : '部分单词仍存在于未完成的拼写轮次中。即使单词已经移出原词本，也需要先处理该轮次，才能安全重置拼写状态。'
+                    : '为保护进行中拼写轮次的作答进度、操作标识及备份一致性，当前暂不支持重置仍在未完成拼写待答队列中的单词。请先完成以下拼写练习（或在后续轮次管理功能中处理）后再重试。'}
                 </InlineMessage>
 
                 <ul className={styles.sessionList} aria-label="受影响的进行中拼写轮次">
@@ -185,10 +193,13 @@ export function SpellingResetSheet({
                     const moreBlocked = session.blockedWordIds.length - shownWords.length;
                     const promptLabel = session.prompt === 'dictation' ? '发音听写' : '中文释义拼写';
                     const selectionLabel = session.selection ? SELECTION_LABELS[session.selection] : '拼写练习';
+                    const removedCount = session.removedFromSessionWordbookIds.length;
                     return (
                       <li key={session.sessionId} className={styles.sessionCard}>
                         <div className={styles.sessionHead}>
-                          <span className={styles.sessionBook}>{session.wordbookName}</span>
+                          <span className={styles.sessionBook}>
+                            来源词本：{session.wordbookName}
+                          </span>
                           <Tag tone="warning">
                             {session.includesCurrentWord ? '包含当前待答词' : '包含未作答待办词'}
                           </Tag>
@@ -201,6 +212,19 @@ export function SpellingResetSheet({
                           受阻单词：{shownWords.map((id) => getWordSpelling(id)).join('、')}
                           {moreBlocked > 0 ? ` 等共 ${formatCount(session.blockedWordIds.length)} 词` : ''}
                         </p>
+                        {removedCount > 0 && (
+                          <p className={styles.sessionMeta}>
+                            注：其中{' '}
+                            {session.removedFromSessionWordbookIds
+                              .slice(0, MAX_BLOCKED_WORDS_PER_SESSION)
+                              .map((id) => getWordSpelling(id))
+                              .join('、')}
+                            {removedCount > MAX_BLOCKED_WORDS_PER_SESSION
+                              ? ` 等 ${formatCount(removedCount)} 词`
+                              : ''}
+                            已移出「{session.wordbookName}」，但该轮次持久断点尚未推进，仍需先处理该轮次。
+                          </p>
+                        )}
                       </li>
                     );
                   })}
