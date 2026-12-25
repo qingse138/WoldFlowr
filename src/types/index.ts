@@ -141,11 +141,15 @@ interface SessionDetails {
 }
 
 export type LearningSession = SessionDetails & (
-  | { status: 'active'; completedAt: null }
-  | { status: 'completed'; completedAt: Timestamp }
-) & (
-  | { mode: 'recall'; queue: Array<{ wordId: WordId; task: RecallTask }> }
-  | { mode: 'spelling'; spellingMode: SpellingMode; queue: WordId[]; spelling?: SpellingCheckpoint }
+  | ({ mode: 'recall'; queue: Array<{ wordId: WordId; task: RecallTask }> } & (
+      | { status: 'active'; completedAt: null }
+      | { status: 'completed'; completedAt: Timestamp }
+    ))
+  | ({ mode: 'spelling'; spellingMode: SpellingMode; queue: WordId[]; spelling?: SpellingCheckpoint } & (
+      | { status: 'active'; completedAt: null }
+      | { status: 'completed'; completedAt: Timestamp }
+      | { status: 'abandoned'; completedAt: null; abandonedAt: Timestamp }
+    ))
 );
 
 export interface AppSettings {

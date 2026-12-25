@@ -1,5 +1,5 @@
 export const databaseName = 'WordFlow';
-export const databaseVersion = 3;
+export const databaseVersion = 4;
 // Dexie multiplies its schema version by ten for IndexedDB.
 export const nativeDatabaseVersion = databaseVersion * 10;
 

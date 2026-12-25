@@ -100,11 +100,12 @@ async function prepare() {
   return receiver.prepareRestore(await receiver.validateBackup(file.text));
 }
 
-async function legacyFile(text: string, version: 1 | 2 | 3) {
+async function legacyFile(text: string, version: 1 | 2 | 3 | 4) {
   const { integrity, counts, tables, ...header } = JSON.parse(text) as Document;
-  const oldNames = version === 3 ? backupTableNames
+  const oldNames = version >= 3 ? backupTableNames
     : backupTableNames.filter(name => name !== 'consolidationSessions' && name !== 'consolidationRatings');
-  const payload = { ...header, formatVersion: version, databaseVersion: version,
+  const dbVersion = version === 4 ? 3 : version;
+  const payload = { ...header, formatVersion: version, databaseVersion: dbVersion,
     counts: Object.fromEntries(oldNames.map(name => [name, counts[name]])),
     tables: Object.fromEntries(oldNames.map(name => [name, tables[name]])) };
   return JSON.stringify({ ...payload, integrity: { ...integrity, sha256: await backupDigest(payload) } });
@@ -273,7 +274,7 @@ describe('complete backup and atomic restore', () => {
     await spelling.getSpellingHint(input, 'first-letter', 0);
     const file = await origin.exportBackup();
     const validated = await receiver.validateBackup(file.text);
-    expect(validated.preview).toMatchObject({ formatVersion: 4, databaseVersion: 3 });
+    expect(validated.preview).toMatchObject({ formatVersion: 5, databaseVersion: 4 });
     await expect(receiver.restoreBackup(await receiver.prepareRestore(validated), true)).resolves.toEqual({ status: 'restored' });
     expect(await readStores(target)).toEqual(await readStores(source));
     expect(await target.spellingCards.get(wordId)).toMatchObject({ status: 'mastered', consecutiveFirstTryWithoutHints: 3,
@@ -291,7 +292,7 @@ describe('complete backup and atomic restore', () => {
       (payload: Omit<Document, 'integrity'>) => { payload.tables.spellingReviews.find(row => row.submission)!.rating = 'Hard'; },
       (payload: Omit<Document, 'integrity'>) => { payload.tables.spellingReviews.find(row => row.submission)!.submission!.activeDurationMs++; },
       (payload: Omit<Document, 'integrity'>) => { payload.tables.spellingReviews.find(row => row.submission)!.submission!.source = 'daily'; },
-      (payload: Omit<Document, 'integrity'>) => { payload.formatVersion = 3; },
+      (payload: Omit<Document, 'integrity'>) => { payload.formatVersion = 3; payload.databaseVersion = 3; },
     ]) {
       const { integrity, ...payload } = JSON.parse(file.text) as Document;
       corrupt(payload);
@@ -705,6 +706,217 @@ describe('backup format validation', () => {
     await expect(receiver.validateBackup(JSON.stringify({
       ...changed, integrity: { ...integrity, sha256: await backupDigest(changed) },
     }))).rejects.toMatchObject({ code: 'invalid-data' });
+  });
+
+  it('BK-1, BK-12, BK-13: restores historical v4/v3 backup including 8C-1 reset card history and supports subsequent learning', async () => {
+    const { id } = await seedLearning(source, 'V4历史');
+    await seedConsolidation(source, id);
+    const { service: sp, view, operation } = await startSpelling(source, id, [wordId, 'word:v1:Beta']);
+    await sp.submitSpellingAnswer({ ...operation, answer: 'Alpha', activeDurationMs: 500 }, 0);
+    // Simulate 8C-1 reset: spellingCards cleared while preserving spellingReviews
+    await source.spellingCards.delete(wordId);
+    const before = await readStores(source);
+    const v4Text = await legacyFile((await origin.exportBackup()).text, 4);
+    const verified = await receiver.validateBackup(v4Text);
+    expect(verified.preview).toMatchObject({ formatVersion: 4, databaseVersion: 3, includesConsolidation: true });
+    await expect(receiver.restoreBackup(await receiver.prepareRestore(verified), true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(before);
+    expect(await target.spellingCards.get(wordId)).toBeUndefined();
+    expect((await target.spellingReviews.toArray()).length).toBeGreaterThanOrEqual(2);
+
+    // Subsequent scoring works cleanly after v4 -> v5 restore
+    const resumedSp = createSpellingSessionService(target, clock);
+    const next = await resumedSp.resumeSpellingSession(view.session.id, 1);
+    if (next.state !== 'ready') throw new Error('Expected restored active spelling session');
+    await expect(resumedSp.submitSpellingAnswer({
+      sessionId: next.session.id, operationId: next.current.operationId, answer: 'Beta', activeDurationMs: 250,
+    }, 1)).resolves.toMatchObject({ review: { rating: 'Good' } });
+    // Re-exporting uses v5/v4
+    const reexported = await receiver.exportBackup();
+    expect(JSON.parse(reexported.text)).toMatchObject({ formatVersion: 5, databaseVersion: 4 });
+  });
+
+  it('BK-2..6, BK-17: round-trips v5 backups containing scored/zero-score abandoned & completed spelling/consolidation sessions', async () => {
+    const { id } = await seedLearning(source, 'V5混合');
+    // Omitted vs explicit undefined custom field preserved (BK-17)
+    const explicitWord = createWordId('Explicit');
+    await source.customWords.add({
+      id: explicitWord, word: 'Explicit', normalizedWord: 'explicit', translation: '显式',
+      definition: undefined, phonetic: '', partOfSpeech: '',
+    });
+
+    // 1. Scored abandoned spelling session (BK-3)
+    const s1 = await startSpelling(source, id, [wordId, 'word:v1:Beta']);
+    await s1.service.submitSpellingAnswer({ ...s1.operation, answer: 'Alpha', activeDurationMs: 420 }, 0);
+    const s1Row = (await source.learningSessions.get(s1.view.session.id))!;
+    if (s1Row.mode !== 'spelling') throw new Error('expected spelling');
+    const abandonedS1: LearningSession = {
+      ...s1Row, status: 'abandoned', completedAt: null, abandonedAt: +at + 100, updatedAt: +at + 100,
+      spelling: { request: s1Row.spelling!.request, hintsUsed: [] },
+    };
+    await source.learningSessions.put(abandonedS1);
+
+    // 2. Zero-score abandoned spelling session (BK-5)
+    const s2 = await startSpelling(source, id, [wordId, 'word:v1:Beta']);
+    const s2Row = (await source.learningSessions.get(s2.view.session.id))!;
+    if (s2Row.mode !== 'spelling') throw new Error('expected spelling');
+    const abandonedS2: LearningSession = {
+      ...s2Row, status: 'abandoned', completedAt: null, abandonedAt: +at + 200, updatedAt: +at + 200,
+      spelling: { request: s2Row.spelling!.request, hintsUsed: [] },
+    };
+    await source.learningSessions.put(abandonedS2);
+
+    // 3. Naturally completed spelling session alongside abandoned (BK-6)
+    const s3 = await startSpelling(source, id, [wordId]);
+    await s3.service.submitSpellingAnswer({ ...s3.operation, answer: 'Alpha', activeDurationMs: 300 }, 0);
+
+    // 4. Scored abandoned consolidation session with Again & repeating (BK-4)
+    const c1 = await seedConsolidation(source, id);
+    const c1Row = (await source.consolidationSessions.get(c1.id))!;
+    await source.consolidationSessions.put({
+      ...c1Row, continuedWordId: null, completedAt: null, abandonedAt: +at + 300, updatedAt: +at + 300,
+    });
+
+    // 5. Zero-score abandoned consolidation session (BK-5)
+    const c2View = await c1.service.startConsolidationSession({ wordbookId: id, studyDate: studyDateAt(at) }, 0, crypto.randomUUID());
+    if (c2View?.state !== 'ready') throw new Error('expected consolidation ready');
+    await source.consolidationSessions.put({
+      ...c2View.session, continuedWordId: null, completedAt: null, abandonedAt: +at + 400, updatedAt: +at + 400,
+    });
+
+    const expected = await readStores(source);
+    const file1 = await origin.exportBackup();
+    const validated = await receiver.validateBackup(file1.text);
+    expect(validated.preview).toMatchObject({ formatVersion: 5, databaseVersion: 4, includesConsolidation: true });
+    await expect(receiver.restoreBackup(await receiver.prepareRestore(validated), true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(expected);
+    const reexported = await receiver.exportBackup();
+    expect((JSON.parse(reexported.text) as Document).tables).toEqual((JSON.parse(file1.text) as Document).tables);
+    expect(Object.hasOwn((await target.customWords.get(explicitWord))!, 'definition')).toBe(true);
+    expect(Object.hasOwn((await target.customWords.get(wordId))!, 'definition')).toBe(false);
+  });
+
+  it.each<[string, (payload: Omit<Document, 'integrity'>) => void]>([
+    ['BK-7a: 拼写 completedAt 与 abandonedAt 共存', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'abandoned', completedAt: s.updatedAt, abandonedAt: s.updatedAt });
+    }],
+    ['BK-7b: 巩固 completedAt 与 abandonedAt 共存', payload => {
+      const c = payload.tables.consolidationSessions[0];
+      Object.assign(c, { pending: [], repeating: [], completedAt: c.updatedAt, abandonedAt: c.updatedAt });
+    }],
+    ['BK-8a: active 拼写轮次携带 abandonedAt', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'active', completedAt: null, abandonedAt: s.updatedAt });
+    }],
+    ['BK-8b: completed 拼写轮次携带 abandonedAt', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'completed', position: s.queue.length, completedAt: s.updatedAt, abandonedAt: s.updatedAt });
+    }],
+    ['BK-9a: 拼写 abandoned 但缺少 abandonedAt', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'abandoned', completedAt: null });
+    }],
+    ['BK-9b: 拼写 abandoned 但 abandonedAt !== updatedAt', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'abandoned', completedAt: null, abandonedAt: s.updatedAt - 1 });
+    }],
+    ['BK-9c: 拼写 abandoned 但 position 已到队尾', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'abandoned', completedAt: null, abandonedAt: s.updatedAt, position: s.queue.length });
+    }],
+    ['BK-9d: 拼写 abandoned 但残留 hintsUsed', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling' && row.spelling)!;
+      if (s.mode === 'spelling' && s.spelling) {
+        Object.assign(s, { status: 'abandoned', completedAt: null, abandonedAt: s.updatedAt,
+          spelling: { ...s.spelling, hintsUsed: ['length'] } });
+      }
+    }],
+    ['BK-9e: 背诵轮次禁止 status=abandoned', payload => {
+      const r = payload.tables.learningSessions.find(row => row.mode === 'recall')!;
+      Object.assign(r, { status: 'abandoned', completedAt: null, abandonedAt: r.updatedAt });
+    }],
+    ['BK-9f: 巩固 abandoned 但 abandonedAt !== updatedAt', payload => {
+      const c = payload.tables.consolidationSessions[0];
+      Object.assign(c, { continuedWordId: null, completedAt: null, abandonedAt: c.updatedAt + 1 });
+    }],
+    ['BK-9g: 巩固 abandoned 但 pending 为空', payload => {
+      const c = payload.tables.consolidationSessions[0];
+      Object.assign(c, { pending: [], repeating: [], continuedWordId: null, completedAt: null, abandonedAt: c.updatedAt });
+    }],
+    ['BK-9h: 巩固 abandoned 但 continuedWordId 非空', payload => {
+      const c = payload.tables.consolidationSessions[0];
+      Object.assign(c, { continuedWordId: c.pending[0], lastWordId: c.pending[0], completedAt: null, abandonedAt: c.updatedAt });
+    }],
+    ['BK-9i: 巩固 abandonedAt 为非法非整数时间戳', payload => {
+      const c = payload.tables.consolidationSessions[0];
+      Object.assign(c, { continuedWordId: null, completedAt: null, abandonedAt: 123.45 });
+    }],
+    ['BK-9j (FIX-2a): 拼写 abandonedAt === updatedAt < startedAt', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'abandoned', completedAt: null, startedAt: 1000, updatedAt: 999, abandonedAt: 999 });
+    }],
+    ['BK-9k (FIX-2a): 巩固 abandonedAt === updatedAt < startedAt', payload => {
+      const c = payload.tables.consolidationSessions[0];
+      Object.assign(c, { continuedWordId: null, completedAt: null, startedAt: 1000, updatedAt: 999, abandonedAt: 999 });
+    }],
+    ['BK-11a: 容器标为 v4/v3 却携带拼写 abandoned 字段', payload => {
+      payload.formatVersion = 4;
+      payload.databaseVersion = 3;
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'abandoned', completedAt: null, abandonedAt: s.updatedAt });
+    }],
+    ['BK-11b: 容器标为 v4/v3 却携带巩固 abandonedAt 字段', payload => {
+      payload.formatVersion = 4;
+      payload.databaseVersion = 3;
+      const c = payload.tables.consolidationSessions[0];
+      Object.assign(c, { continuedWordId: null, completedAt: null, abandonedAt: c.updatedAt });
+    }],
+  ])('v5 严格校验拒绝非法终态组合：%s', async (_name, corrupt) => {
+    const { id } = await seedLearning(source, '反例校验');
+    await seedConsolidation(source, id);
+    await startSpelling(source, id, [wordId, 'word:v1:Beta']);
+    const { integrity, ...payload } = JSON.parse((await origin.exportBackup()).text) as Document;
+    corrupt(payload);
+    payload.counts = Object.fromEntries(backupTableNames.map(name => [name, payload.tables[name].length])) as Document['counts'];
+    const invalid = JSON.stringify({ ...payload, integrity: { ...integrity, sha256: await backupDigest(payload) } });
+    await expect(receiver.validateBackup(invalid)).rejects.toMatchObject({ code: 'invalid-data' });
+  });
+
+  it('FIX-2b: accepts v5 backup when abandonedAt === updatedAt === startedAt for both spelling and consolidation', async () => {
+    const { id } = await seedLearning(source, '同刻放弃');
+    const c1 = await seedConsolidation(source, id);
+    const s1 = await startSpelling(source, id, [wordId, 'word:v1:Beta']);
+
+    const spRow = (await source.learningSessions.get(s1.view.session.id))!;
+    if (spRow.mode !== 'spelling') throw new Error('expected spelling');
+    const eqSp: LearningSession = {
+      ...spRow,
+      status: 'abandoned',
+      completedAt: null,
+      startedAt: 1000,
+      updatedAt: 1000,
+      abandonedAt: 1000,
+      spelling: { request: spRow.spelling!.request, hintsUsed: [] },
+    };
+    await source.learningSessions.put(eqSp);
+
+    const csRow = (await source.consolidationSessions.get(c1.id))!;
+    await source.consolidationSessions.put({
+      ...csRow,
+      continuedWordId: null,
+      completedAt: null,
+      startedAt: 1000,
+      updatedAt: 1000,
+      abandonedAt: 1000,
+    });
+
+    const expected = await readStores(source);
+    const exported = await origin.exportBackup();
+    const validated = await receiver.validateBackup(exported.text);
+    expect(validated.preview).toMatchObject({ formatVersion: 5, databaseVersion: 4 });
+    await expect(receiver.restoreBackup(await receiver.prepareRestore(validated), true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(expected);
   });
 
   it('builds a migration path across independent version numbers and rejects missing or cyclic steps', () => {

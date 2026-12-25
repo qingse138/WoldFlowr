@@ -35,7 +35,7 @@ export async function installStatisticsReadControl(page: Page) {
     };
     IDBDatabase.prototype.transaction = function (names, mode, options) {
       const stores = new Set(typeof names === 'string' ? [names] : names);
-      if (mode !== 'readonly' || !stores.has('user3_recallReviews') || !stores.has('user3_consolidationRatings') || stores.size !== 10) {
+      if (mode !== 'readonly' || !stores.has('user4_recallReviews') || !stores.has('user4_consolidationRatings') || stores.size !== 10) {
         return transaction.call(this, names, mode, options);
       }
       const read: Read = {
@@ -59,8 +59,8 @@ export async function installStatisticsReadControl(page: Page) {
         held.set(read.id, queue);
       }
       const holdEvent = injected === 'hold-complete' ? 'complete' : injected === 'hold-abort' ? 'abort' : undefined;
-      const generation = holdEvent === 'complete' ? tx.objectStore('runtimeState3').get('generation') : undefined;
-      const scoreCount = holdEvent === 'complete' ? tx.objectStore('user3_recallReviews').count() : undefined;
+      const generation = holdEvent === 'complete' ? tx.objectStore('runtimeState4').get('generation') : undefined;
+      const scoreCount = holdEvent === 'complete' ? tx.objectStore('user4_recallReviews').count() : undefined;
       tx.addEventListener('complete', () => {
         read.outcome = 'complete';
         read.generation = generation?.result?.value;

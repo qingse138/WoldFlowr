@@ -138,7 +138,7 @@ test('日计划、逐字符反馈、提示刷新与退出、离线续练及全�
   await expect(offline.getByText(/正确率 50%/)).toBeVisible();
   expect(await offline.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(offline.viewportSize()!.width);
   const end = await readLearningData(offline);
-  expect(end.version).toBe(30);
+  expect(end.version).toBe(40);
   expect(end.generation).toBe(baseline.generation);
   expect(Object.keys(end.stores)).toHaveLength(13);
   for (const name of Object.keys(end.stores)) {
@@ -291,7 +291,7 @@ test('普通保存失败可以重试，已保存后的断点读取失败只重�
     await page.evaluate(() => {
       const put = IDBObjectStore.prototype.put;
       IDBObjectStore.prototype.put = function (value, key) {
-        if (this.name !== 'user3_learningSessions') return put.call(this, value, key);
+        if (this.name !== 'user4_learningSessions') return put.call(this, value, key);
         IDBObjectStore.prototype.put = put;
         throw new DOMException('Injected spelling checkpoint write failure', 'QuotaExceededError');
       };
@@ -315,11 +315,11 @@ test('普通保存失败可以重试，已保存后的断点读取失败只重�
     const { put, get } = IDBObjectStore.prototype;
     let failed = false;
     IDBObjectStore.prototype.put = function (value, key) {
-      if (this.name === 'user3_learningSessions') failed = true;
+      if (this.name === 'user4_learningSessions') failed = true;
       return put.call(this, value, key);
     };
     IDBObjectStore.prototype.get = function (key) {
-      if (failed && this.name === 'user3_learningSessions' && this.transaction.mode === 'readonly') {
+      if (failed && this.name === 'user4_learningSessions' && this.transaction.mode === 'readonly') {
         throw new DOMException('Injected spelling checkpoint read failure', 'UnknownError');
       }
       return get.call(this, key);
@@ -352,7 +352,7 @@ test('新建失败后以同一请求重试，连点、退出和续练均只保�
   await page.evaluate(() => {
     const add = IDBObjectStore.prototype.add;
     IDBObjectStore.prototype.add = function (value, key) {
-      if (this.name !== 'user3_learningSessions') return add.call(this, value, key);
+      if (this.name !== 'user4_learningSessions') return add.call(this, value, key);
       IDBObjectStore.prototype.add = add;
       Reflect.set(window, 'failedSpellingCreationId', value.id);
       throw new DOMException('Injected spelling creation failure', 'UnknownError');
@@ -712,10 +712,10 @@ test('已完成轮次切本或删本仅清除反馈，切回时原页面只显�
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction('user3_settings', 'readwrite');
+      const tx = db.transaction('user4_settings', 'readwrite');
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onabort = () => { db.close(); reject(tx.error); };
-      const settings = tx.objectStore('user3_settings');
+      const settings = tx.objectStore('user4_settings');
       const get = settings.get('app');
       get.onsuccess = () => settings.put({ ...get.result, activeWordbookId: id });
     };
@@ -812,10 +812,10 @@ for (const mutation of ['delete', 'change-session'] as const) {
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
         const db = open.result;
-        const tx = db.transaction('user3_spellingReviews', 'readwrite');
+        const tx = db.transaction('user4_spellingReviews', 'readwrite');
         tx.oncomplete = () => { db.close(); resolve(); };
         tx.onabort = () => { db.close(); reject(tx.error); };
-        const store = tx.objectStore('user3_spellingReviews');
+        const store = tx.objectStore('user4_spellingReviews');
         const request = store.get(id);
         request.onsuccess = () => {
           if (!request.result) { tx.abort(); return; }
@@ -879,7 +879,7 @@ test('冲突已同步后再次前台读取失败撤销同步文案，仅重读�
     await peer.evaluate(() => {
       const get = IDBObjectStore.prototype.get;
       IDBObjectStore.prototype.get = function (key) {
-        if (this.name === 'user3_learningSessions' && this.transaction.mode === 'readonly') {
+        if (this.name === 'user4_learningSessions' && this.transaction.mode === 'readonly') {
           throw new DOMException('Cannot read the new checkpoint', 'UnknownError');
         }
         return get.call(this, key);

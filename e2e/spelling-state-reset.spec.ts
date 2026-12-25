@@ -11,7 +11,7 @@ const go = (page: Page, pages: PagesFixture, path = '/') => page.goto(`${pages.u
 
 async function assertUnchanged(page: Page, before: State) {
   const after = await readLearningData(page);
-  expect(after.version).toBe(30);
+  expect(after.version).toBe(40);
   expect(Object.keys(after.stores)).toHaveLength(13);
   expect(after).toEqual(before);
 }
@@ -127,7 +127,7 @@ test.describe('阶段五第八批 C-1：拼写学习状态重置与安全交互�
     await expect(confirmDialog2).toHaveCount(0);
 
     const afterReset = await readLearningData(page);
-    expect(afterReset.version).toBe(30);
+    expect(afterReset.version).toBe(40);
     expect(afterReset.generation).toBe(beforeZero.generation);
     for (const [storeName, rows] of Object.entries(beforeZero.stores)) {
       if (storeName === 'spellingCards') {
@@ -247,15 +247,15 @@ test.describe('阶段五第八批 C-1：拼写学习状态重置与安全交互�
     const dialog = page.getByRole('dialog', { name: '重置拼写状态' });
     await expect(dialog.getByText('确定重置「abandon」的拼写状态？')).toBeVisible();
 
-    // 直接推进 IndexedDB runtimeState3.generation 模拟无广播完整恢复
+    // 直接推进 IndexedDB runtimeState4.generation 模拟无广播完整恢复
     await page.evaluate(async () => {
       await new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open('WordFlow', 30);
+        const req = indexedDB.open('WordFlow', 40);
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
           const db = req.result;
-          const tx = db.transaction('runtimeState3', 'readwrite');
-          tx.objectStore('runtimeState3').put({ id: 'generation', value: 1 });
+          const tx = db.transaction('runtimeState4', 'readwrite');
+          tx.objectStore('runtimeState4').put({ id: 'generation', value: 1 });
           tx.oncomplete = () => {
             db.close();
             resolve();

@@ -19,7 +19,8 @@ export const backupTableNames = [...v2TableNames, 'consolidationSessions', 'cons
 type BackupVersion = Pick<BackupPreview, 'formatVersion' | 'databaseVersion'>;
 const v2BackupVersion = { formatVersion: 2, databaseVersion: 2 };
 const v3BackupVersion = { formatVersion: 3, databaseVersion: 3 };
-export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 4, databaseVersion });
+const v4BackupVersion = { formatVersion: 4, databaseVersion: 3 };
+export const currentBackupVersion: Readonly<BackupVersion> = Object.freeze({ formatVersion: 5, databaseVersion });
 const format = 'wordflow-backup';
 const algorithm = 'SHA-256';
 
@@ -115,23 +116,40 @@ function spellingCard(value: unknown) {
 }
 
 const reviewFields = { id: isNonblank, wordId, sessionId: isNonblank, studyDate, reviewedAt: timestamp };
-const sessionFields = {
+const sessionBaseFields = {
   id: isNonblank, studyDate, wordbookId: isNonblank, scope: oneOf('wordbook', 'allWordbooks'),
   position: whole, startedAt: timestamp, updatedAt: timestamp, activeDurationMs: whole,
-  status: oneOf('active', 'completed'), completedAt: nullable(timestamp),
+  completedAt: nullable(timestamp),
 };
-const recallSession = record({ ...sessionFields, mode: oneOf('recall'), queue: arrayOf(record({ wordId, task })) });
+const recallSession = record({
+  ...sessionBaseFields, status: oneOf('active', 'completed'), mode: oneOf('recall'),
+  queue: arrayOf(record({ wordId, task })),
+});
 const hintsUsed: Check = value => Array.isArray(value) && new Set(value).size === value.length &&
   value.every(oneOf(...spellingHintKinds));
 const spellingRequest = record({ prompt: oneOf(...spellingPrompts), selection: oneOf(...spellingSelections),
   limit: nullable(value => whole(value) && value !== 0), wordIds: arrayOf(wordId) });
 const spellingSession = record({
-  ...sessionFields, mode: oneOf('spelling'), queue: arrayOf(wordId),
+  ...sessionBaseFields, status: oneOf('active', 'completed', 'abandoned'), mode: oneOf('spelling'), queue: arrayOf(wordId),
   spellingMode: oneOf('translation', 'dictation', 'randomLearned', 'unpracticed', 'incorrect', 'manual'),
-}, { spelling: record({ request: nullable(spellingRequest), hintsUsed }) });
+}, {
+  spelling: record({ request: nullable(spellingRequest), hintsUsed }),
+  abandonedAt: timestamp,
+});
 function session(value: unknown) {
   if (!recallSession(value) && !spellingSession(value)) return false;
   const row = value as LearningSession;
+  if (row.mode === 'recall') {
+    return row.status === 'active'
+      ? row.completedAt === null && row.position < row.queue.length
+      : row.completedAt === row.updatedAt && row.position === row.queue.length;
+  }
+  if (row.status === 'abandoned') {
+    return row.completedAt === null && Object.hasOwn(row, 'abandonedAt') &&
+      row.abandonedAt === row.updatedAt && row.abandonedAt >= row.startedAt &&
+      row.position < row.queue.length;
+  }
+  if (Object.hasOwn(row, 'abandonedAt')) return false;
   return row.status === 'active'
     ? row.completedAt === null && row.position < row.queue.length
     : row.completedAt === row.updatedAt && row.position === row.queue.length;
@@ -167,7 +185,7 @@ const rowChecks = {
     pending: arrayOf(wordId), repeating: arrayOf(wordId), position: whole,
     lastWordId: nullable(wordId), continuedWordId: nullable(wordId),
     startedAt: timestamp, updatedAt: timestamp, completedAt: nullable(timestamp), activeDurationMs: whole,
-  }),
+  }, { abandonedAt: timestamp }),
   consolidationRatings: record({ id: isNonblank, wordId, sessionId: isNonblank, position: whole,
     studyDate, ratedAt: timestamp, rating: oneOf('Again', 'Hard', 'Good', 'Easy'),
     activeDurationMs: value => whole(value) && Number(value) <= maxRecallPresentationMs,
@@ -214,7 +232,7 @@ function validateSpelling(tables: BackupTables) {
     if (!session.spelling) continue;
     const { request, hintsUsed: used } = session.spelling;
     const { legacy, submitted, duration } = totals.get(session.id) ?? { legacy: 0, submitted: 0, duration: 0 };
-    if ((session.status === 'completed' && used.length) || submitted > session.position || duration > session.activeDurationMs) {
+    if ((session.status !== 'active' && used.length) || submitted > session.position || duration > session.activeDurationMs) {
       invalidData('拼写断点、提示或累计时长无效。');
     }
     if (!request) continue;
@@ -241,11 +259,22 @@ function validateConsolidation(tables: BackupTables) {
     const snapshot = new Set(session.snapshot.map(item => item.wordId));
     const pending = new Set(session.pending);
     const repeating = new Set(session.repeating);
+    const isAbandoned = Object.hasOwn(session, 'abandonedAt');
+    const invalidTerminal = isAbandoned
+      ? session.completedAt !== null ||
+        session.abandonedAt === undefined ||
+        session.abandonedAt !== session.updatedAt ||
+        session.abandonedAt < session.startedAt ||
+        !pending.size ||
+        session.continuedWordId !== null
+      : session.completedAt === null
+        ? !pending.size
+        : pending.size > 0 || session.completedAt !== session.updatedAt;
     if (!snapshot.size || snapshot.size !== session.snapshot.length || pending.size !== session.pending.length ||
         repeating.size !== session.repeating.length || session.pending.some(id => !snapshot.has(id)) ||
         session.repeating.some(id => !pending.has(id)) || session.snapshot.some(({ tasks }) =>
           !tasks.length || new Set(tasks).size !== tasks.length || (session.selection !== 'all' && !tasks.includes(session.selection))) ||
-        (session.completedAt === null ? !pending.size : pending.size || session.completedAt !== session.updatedAt) ||
+        invalidTerminal ||
         (session.continuedWordId !== null &&
           (session.continuedWordId !== session.pending[0] || session.continuedWordId !== session.lastWordId))) {
       invalidData('今日巩固快照、队列或断点无效。');
@@ -391,12 +420,25 @@ const backupMigrations: readonly BackupMigration[] = [{
   },
 }, {
   from: v3BackupVersion,
-  to: currentBackupVersion,
+  to: v4BackupVersion,
   migrate: tables => {
     const hasField = (rows: unknown, field: string) =>
       Array.isArray(rows) && rows.some(row => isObject(row) && Object.hasOwn(row, field));
     if (isObject(tables) && (hasField(tables.learningSessions, 'spelling') || hasField(tables.spellingReviews, 'submission'))) {
       invalidData('旧版备份含有新版拼写字段。');
+    }
+    return tables;
+  },
+}, {
+  from: v4BackupVersion,
+  to: currentBackupVersion,
+  migrate: tables => {
+    const hasAbandonedLearning = (rows: unknown) =>
+      Array.isArray(rows) && rows.some(row => isObject(row) && (row.status === 'abandoned' || Object.hasOwn(row, 'abandonedAt')));
+    const hasAbandonedConsolidation = (rows: unknown) =>
+      Array.isArray(rows) && rows.some(row => isObject(row) && Object.hasOwn(row, 'abandonedAt'));
+    if (isObject(tables) && (hasAbandonedLearning(tables.learningSessions) || hasAbandonedConsolidation(tables.consolidationSessions))) {
+      invalidData('旧版备份含有新版放弃状态字段。');
     }
     return tables;
   },

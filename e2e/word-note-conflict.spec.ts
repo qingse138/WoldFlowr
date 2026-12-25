@@ -38,7 +38,7 @@ function changedTables(before: State, after: State): string[] {
 
 async function assertUnchanged(page: Page, before: State) {
   const after = await readLearningData(page);
-  expect(after.version).toBe(30);
+  expect(after.version).toBe(40);
   expect(Object.keys(after.stores)).toHaveLength(13);
   expect(after).toEqual(before);
 }
@@ -85,7 +85,7 @@ async function installRaceHook(page: Page) {
       if (
         holdNextDetailRead &&
         mode === 'readonly' &&
-        stores.has('user3_wordNotes') &&
+        stores.has('user4_wordNotes') &&
         stores.has('dictionary')
       ) {
         holdNextDetailRead = false;
@@ -93,7 +93,7 @@ async function installRaceHook(page: Page) {
         return tx;
       }
 
-      if (mode === 'readwrite' && stores.has('runtimeState3') && stores.has('user3_wordNotes')) {
+      if (mode === 'readwrite' && stores.has('runtimeState4') && stores.has('user4_wordNotes')) {
         const record: { outcome?: 'committed' | 'aborted'; putCalls: number } = { putCalls: 0 };
         ctrl.noteWriteTxs.push(record);
         tx.addEventListener(
@@ -114,7 +114,7 @@ async function installRaceHook(page: Page) {
         Object.defineProperty(tx, 'objectStore', {
           value(storeName: string) {
             const store = openStore(storeName);
-            if (storeName === 'user3_wordNotes') {
+            if (storeName === 'user4_wordNotes') {
               const nativePut = store.put.bind(store);
               store.put = (...args) => {
                 record.putCalls += 1;

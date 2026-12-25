@@ -361,15 +361,15 @@ test('4. PR #24 真实浏览器核验：100 词本第 80 词笔记更新使旧�
     try {
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(
-          ['user3_wordbooks', 'user3_wordbookMembers', 'user3_customWords', 'user3_wordNotes'],
+          ['user4_wordbooks', 'user4_wordbookMembers', 'user4_customWords', 'user4_wordNotes'],
           'readwrite',
         );
         tx.oncomplete = () => resolve();
         tx.onabort = () => reject(tx.error);
-        tx.objectStore('user3_wordbooks').add({ id: 'wb-100-e2e', name: '百词复核本', createdAt: at });
-        const members = tx.objectStore('user3_wordbookMembers');
-        const custom = tx.objectStore('user3_customWords');
-        const notes = tx.objectStore('user3_wordNotes');
+        tx.objectStore('user4_wordbooks').add({ id: 'wb-100-e2e', name: '百词复核本', createdAt: at });
+        const members = tx.objectStore('user4_wordbookMembers');
+        const custom = tx.objectStore('user4_customWords');
+        const notes = tx.objectStore('user4_wordNotes');
         for (let i = 0; i < 100; i++) {
           const idx = String(i + 1).padStart(3, '0');
           const word = `e2eword${idx}`;
@@ -430,10 +430,10 @@ test('4. PR #24 真实浏览器核验：100 词本第 80 词笔记更新使旧�
     });
     try {
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(['user3_wordNotes'], 'readwrite');
+        const tx = db.transaction(['user4_wordNotes'], 'readwrite');
         tx.oncomplete = () => resolve();
         tx.onabort = () => reject(tx.error);
-        tx.objectStore('user3_wordNotes').put({
+        tx.objectStore('user4_wordNotes').put({
           wordId: 'word:v1:e2eword080',
           text: '笔记N2-80',
           examples: ['例句E1-80'],
@@ -504,14 +504,14 @@ test('5. PR #24 真实浏览器核验：部分导出缺失成员变更需重新�
     try {
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(
-          ['user3_wordbooks', 'user3_wordbookMembers', 'user3_customWords'],
+          ['user4_wordbooks', 'user4_wordbookMembers', 'user4_customWords'],
           'readwrite',
         );
         tx.oncomplete = () => resolve();
         tx.onabort = () => reject(tx.error);
-        tx.objectStore('user3_wordbooks').add({ id: 'wb-part-e2e', name: '缺失授权本', createdAt: at });
-        const members = tx.objectStore('user3_wordbookMembers');
-        const custom = tx.objectStore('user3_customWords');
+        tx.objectStore('user4_wordbooks').add({ id: 'wb-part-e2e', name: '缺失授权本', createdAt: at });
+        const members = tx.objectStore('user4_wordbookMembers');
+        const custom = tx.objectStore('user4_customWords');
         for (const [idx, w] of ['keepone', 'keeptwo', 'keepthree'].entries()) {
           const id = `word:v1:${w}`;
           custom.add({
@@ -557,11 +557,11 @@ test('5. PR #24 真实浏览器核验：部分导出缺失成员变更需重新�
     });
     try {
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(['user3_customWords'], 'readwrite');
+        const tx = db.transaction(['user4_customWords'], 'readwrite');
         tx.oncomplete = () => resolve();
         tx.onabort = () => reject(tx.error);
-        tx.objectStore('user3_customWords').delete('word:v1:keeptwo');
-        tx.objectStore('user3_customWords').delete('word:v1:keepthree');
+        tx.objectStore('user4_customWords').delete('word:v1:keeptwo');
+        tx.objectStore('user4_customWords').delete('word:v1:keepthree');
       });
     } finally {
       db.close();

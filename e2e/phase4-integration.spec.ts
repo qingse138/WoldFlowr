@@ -32,7 +32,7 @@ function rows<K extends keyof BackupTables>(snapshot: Snapshot, name: K): Backup
 }
 
 function expectTransition(before: Snapshot, after: Snapshot, tables: Array<keyof BackupTables>, mode?: 'recall' | 'spelling') {
-  expect(after.version).toBe(30);
+  expect(after.version).toBe(40);
   expect(after.generation).toBe(before.generation);
   expect(Object.keys(after.stores)).toHaveLength(13);
   const changed = Object.keys(after.stores).filter(name => !isDeepStrictEqual(after.stores[name], before.stores[name]));
@@ -99,7 +99,7 @@ const confirmRestore = (page: Page) =>
 
 function expectBackup(file: Buffer, expected: Snapshot) {
   const { integrity, ...payload } = JSON.parse(file.toString('utf8'));
-  expect(payload).toMatchObject({ format: 'wordflow-backup', formatVersion: 4, databaseVersion: 3 });
+  expect(payload).toMatchObject({ format: 'wordflow-backup', formatVersion: 5, databaseVersion: 4 });
   expect(Object.keys(payload.tables).sort()).toEqual(Object.keys(expected.stores).sort());
   expect(payload.counts).toEqual(Object.fromEntries(Object.entries(expected.stores).map(([key, value]) => [key, value.length])));
   expect(payload.tables).toEqual(JSON.parse(JSON.stringify(expected.stores, (key, value) =>
@@ -466,7 +466,7 @@ test('4B 同库两页：异种评分、真实失败回滚、已保存仅重读�
   await page.evaluate(() => {
     const { put } = IDBObjectStore.prototype;
     IDBObjectStore.prototype.put = function (value, key) {
-      if (this.name === 'user3_learningSessions') {
+      if (this.name === 'user4_learningSessions') {
         IDBObjectStore.prototype.put = put;
         throw new DOMException('4B injected recall write failure', 'QuotaExceededError');
       }
@@ -484,11 +484,11 @@ test('4B 同库两页：异种评分、真实失败回滚、已保存仅重读�
     const { put, get } = IDBObjectStore.prototype;
     let scored = false;
     IDBObjectStore.prototype.put = function (value, key) {
-      if (this.name === 'user3_learningSessions' && value.id === sessionId) scored = true;
+      if (this.name === 'user4_learningSessions' && value.id === sessionId) scored = true;
       return put.call(this, value, key);
     };
     IDBObjectStore.prototype.get = function (key) {
-      if (scored && this.name === 'user3_learningSessions' && key === sessionId) {
+      if (scored && this.name === 'user4_learningSessions' && key === sessionId) {
         Object.assign(IDBObjectStore.prototype, { put, get });
         throw new DOMException('4B injected post-commit recall read failure', 'UnknownError');
       }
@@ -591,33 +591,41 @@ test('4B 实际 3B 与 4A Pages 产物经同库兼容更新，保留仍在学习
   const updater = await context.newPage();
   await setTime(updater, firstDay);
   await go(updater, pages, '/settings?panel=all');
-  for (const [release, build] of [
-    ['deployed-4a', '8f23eb4d51bf62e5035c4e598bf8c051aacaeb3f'],
-    ['pwa-new', 'pwa-new'],
-  ] as const) {
-    pages.release = release;
-    await checkUpdate(updater).click();
-    await expect(applyUpdate(updater)).toBeEnabled();
-    await confirmUpdate(updater);
-    await expect(software(updater).getByText(new RegExp(`构建 ${build}`))).toBeVisible({ timeout: 30_000 });
-    expect(await readLearningData(updater)).toEqual(oldData);
-    await go(updater, pages, '/statistics');
-    await expect(
-      release === 'deployed-4a'
-        ? heading(updater, '未来 30 天待复习')
-        : updater.getByRole('region', { name: '区间摘要' }),
-    ).toBeVisible();
-    expect(await readLearningData(updater)).toEqual(oldData);
-    await go(updater, pages, '/settings?panel=all');
-  }
+  // 3B -> 4A is a compatible v3 -> v3 update: the old 3B tab stays live and can continue offline.
+  pages.release = 'deployed-4a';
+  await checkUpdate(updater).click();
+  await expect(applyUpdate(updater)).toBeEnabled();
+  await confirmUpdate(updater);
+  await expect(software(updater).getByText(/构建 8f23eb4d51bf62e5035c4e598bf8c051aacaeb3f/)).toBeVisible({ timeout: 30_000 });
+  expect(await readLearningData(updater)).toEqual(oldData);
+  await go(updater, pages, '/statistics');
+  await expect(heading(updater, '未来 30 天待复习')).toBeVisible();
+  expect(await readLearningData(updater)).toEqual(oldData);
+
   await context.setOffline(true);
   expect(await page.evaluate(async src => (await fetch(src!)).ok, oldScript)).toBe(true);
   await button(page, /^熟练/).click();
   await expect(heading(page, '学习总结')).toBeVisible();
-  const scored = await readLearningData(page);
-  expectTransition(oldData, scored, ['recallCards', 'recallReviews', 'learningSessions'], 'recall');
-  expect(rows(scored, 'recallReviews')).toHaveLength(2);
+  const scoredV3 = await readLearningData(page);
+  expect(scoredV3).toMatchObject({ version: 30, generation: 0 });
+  expect(rows(scoredV3, 'recallReviews')).toHaveLength(2);
+  await go(updater, pages, '/statistics');
+  await expect(heading(updater, '未来 30 天待复习')).toBeVisible();
+  expect(await readLearningData(updater)).toEqual(scoredV3);
+
+  // 4A (v3) -> pwa-new (v4) requires cutover: waits while old 3B page is open, migrates cleanly once closed.
+  await context.setOffline(false);
+  await go(updater, pages, '/settings?panel=all');
+  pages.release = 'pwa-new';
+  await checkUpdate(updater).click();
+  await expect(applyUpdate(updater)).toBeEnabled();
+  await confirmUpdate(updater);
+  await expect(updater.getByRole('alert')).toContainText('关闭其他 WordFlow 页面', { timeout: 30_000 });
+  await page.close();
+  await expect(software(updater).getByText(/构建 pwa-new/)).toBeVisible({ timeout: 30_000 });
+  const migrated = await readLearningData(updater);
+  expect(migrated).toEqual({ ...scoredV3, version: 40 });
   await go(updater, pages, '/statistics');
   await expect(updater.getByRole('region', { name: '区间摘要' })).toBeVisible();
-  expect(await readLearningData(updater)).toEqual(scored);
+  expect(await readLearningData(updater)).toEqual(migrated);
 });

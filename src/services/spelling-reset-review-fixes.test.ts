@@ -218,10 +218,10 @@ describe('spelling-reset review fixes (NB-1a..h, P3-1, P3-2, 13-table & Backup v
     // Strict 13-table + generation zero extra writes!
     expect(await snapshotAllTables(database)).toEqual(beforeBlocked);
 
-    // 5. NB-1c: Verify Backup v4 remains completely valid while blocked (temp-removed member in active session).
+    // 5. NB-1c: Verify current Backup v5 remains completely valid while blocked (temp-removed member in active session).
     const blockedExport = await backup.exportBackup();
     const blockedValidation = await backup.validateBackup(blockedExport.text);
-    expect(blockedValidation.preview.formatVersion).toBe(4);
+    expect(blockedValidation.preview.formatVersion).toBe(5);
 
     // Also verify if apple is re-added to A, the card was NOT deleted while blocked!
     expect(await database.spellingCards.get(apple)).toBeDefined();
@@ -286,7 +286,7 @@ describe('spelling-reset review fixes (NB-1a..h, P3-1, P3-2, 13-table & Backup v
     // Backup v4 export -> validate -> restore into isolated DB succeeds cleanly!
     const afterExport = await backup.exportBackup();
     const afterValidation = await backup.validateBackup(afterExport.text);
-    expect(afterValidation.preview.formatVersion).toBe(4);
+    expect(afterValidation.preview.formatVersion).toBe(5);
 
     const isolatedDb = new WordFlowDatabase(crypto.randomUUID());
     try {

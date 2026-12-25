@@ -6,6 +6,8 @@ export const db = new WordFlowDatabase(undefined, import.meta.env.MODE === 'test
 export async function openWorkspace(allowMigration: boolean, onBlocked: () => void, installedVersion: number | null) {
   if (installedVersion === 20) {
     db.matchInstalledV2Schema();
+  } else if (installedVersion === 30) {
+    db.matchInstalledV3Schema();
   }
   migrationAllowed = allowMigration;
   db.on('blocked', onBlocked);

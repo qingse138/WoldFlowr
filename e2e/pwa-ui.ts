@@ -69,8 +69,8 @@ export async function readLearningData(page: Page, legacy = false) {
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const prefix = legacy || db.version < 20 ? '' : db.version < 30 ? 'user2_' : 'user3_';
-      const runtime = db.version < 20 ? null : db.version < 30 ? 'runtimeState' : 'runtimeState3';
+      const prefix = legacy || db.version < 20 ? '' : db.version < 30 ? 'user2_' : db.version < 40 ? 'user3_' : 'user4_';
+      const runtime = db.version < 20 ? null : db.version < 30 ? 'runtimeState' : db.version < 40 ? 'runtimeState3' : 'runtimeState4';
       const stores = names.map(name => prefix + name).filter(name => db.objectStoreNames.contains(name));
       const transaction = db.transaction(runtime ? [...stores, runtime] : stores, 'readonly');
       const requests = new Map(stores.map(name => [name, transaction.objectStore(name).getAll()]));
@@ -94,7 +94,7 @@ export function lockStore(page: Page, name: 'wordNotes' | 'wordbooks' | 'wordboo
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const prefix = db.version < 20 ? '' : db.version < 30 ? 'user2_' : 'user3_';
+      const prefix = db.version < 20 ? '' : db.version < 30 ? 'user2_' : db.version < 40 ? 'user3_' : 'user4_';
       const name = prefix + storeName;
       const transaction = db.transaction(name, 'readwrite');
       const store = transaction.objectStore(name);

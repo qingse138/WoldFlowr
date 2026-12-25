@@ -53,7 +53,7 @@ async function seedManyBooksAndWords(
         open.onsuccess = () => {
           const db = open.result;
           const tx = db.transaction(
-            ['user3_wordbooks', 'user3_wordbookMembers', 'user3_recallCards', 'user3_spellingCards'],
+            ['user4_wordbooks', 'user4_wordbookMembers', 'user4_recallCards', 'user4_spellingCards'],
             'readwrite',
           );
           tx.onabort = () => reject(tx.error);
@@ -61,10 +61,10 @@ async function seedManyBooksAndWords(
             db.close();
             resolve();
           };
-          const booksStore = tx.objectStore('user3_wordbooks');
-          const membersStore = tx.objectStore('user3_wordbookMembers');
-          const recallStore = tx.objectStore('user3_recallCards');
-          const spellingStore = tx.objectStore('user3_spellingCards');
+          const booksStore = tx.objectStore('user4_wordbooks');
+          const membersStore = tx.objectStore('user4_wordbookMembers');
+          const recallStore = tx.objectStore('user4_recallCards');
+          const spellingStore = tx.objectStore('user4_spellingCards');
 
           const req = booksStore.getAll();
           req.onsuccess = () => {
@@ -465,17 +465,17 @@ test('P1-1 生产 PWA：分页锁定期间禁止选区与批量提交、选区�
   await page.getByRole('checkbox', { name: /^item04/ }).click();
   await expect(page.getByText('已选 2', { exact: true })).toBeVisible();
 
-  // Simulate another tab learning item03 in user3_recallCards before page 2 reads,
+  // Simulate another tab learning item03 in user4_recallCards before page 2 reads,
   // then hold wordbookMembers store lock so pagination read stays deterministically in flight
   await page.evaluate((baseTime) => new Promise<void>((resolve, reject) => {
     const open = indexedDB.open('WordFlow');
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction(['user3_recallCards'], 'readwrite');
+      const tx = db.transaction(['user4_recallCards'], 'readwrite');
       tx.onabort = () => reject(tx.error);
       tx.oncomplete = () => { db.close(); resolve(); };
-      tx.objectStore('user3_recallCards').put({
+      tx.objectStore('user4_recallCards').put({
         wordId: 'word:v1:item03',
         firstLearnedAt: baseTime,
         learningCount: 1,
@@ -546,10 +546,10 @@ test('P1-1 生产 PWA：分页锁定期间禁止选区与批量提交、选区�
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction(['user3_wordbookMembers'], 'readwrite');
+      const tx = db.transaction(['user4_wordbookMembers'], 'readwrite');
       tx.onabort = () => reject(tx.error);
       tx.oncomplete = () => { db.close(); resolve(); };
-      tx.objectStore('user3_wordbookMembers').delete([bookId, 'word:v1:item05']);
+      tx.objectStore('user4_wordbookMembers').delete([bookId, 'word:v1:item05']);
     };
   }), mainBookId);
 
@@ -688,12 +688,12 @@ test('P3-1、P3-3 & P3-4 生产 PWA：WordbookPicker 提交中防关闭、在途
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction(['user3_wordbooks', 'user3_wordbookMembers', 'user3_settings'], 'readwrite');
+      const tx = db.transaction(['user4_wordbooks', 'user4_wordbookMembers', 'user4_settings'], 'readwrite');
       tx.onabort = () => reject(tx.error);
       tx.oncomplete = () => { db.close(); resolve(); };
-      tx.objectStore('user3_wordbooks').clear();
-      tx.objectStore('user3_wordbookMembers').clear();
-      const settingsStore = tx.objectStore('user3_settings');
+      tx.objectStore('user4_wordbooks').clear();
+      tx.objectStore('user4_wordbookMembers').clear();
+      const settingsStore = tx.objectStore('user4_settings');
       const req = settingsStore.getAll();
       req.onsuccess = () => {
         for (const s of req.result) {

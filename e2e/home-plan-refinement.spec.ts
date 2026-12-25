@@ -302,8 +302,8 @@ test('PR #20 审查回归：草稿恢复原值不覆盖他页更新 + 同词本�
       open.onsuccess = () => resolve(open.result);
       open.onerror = () => reject(open.error);
     });
-    const tx = db.transaction('runtimeState3', 'readwrite');
-    tx.objectStore('runtimeState3').put({ id: 'generation', value: 1 });
+    const tx = db.transaction('runtimeState4', 'readwrite');
+    tx.objectStore('runtimeState4').put({ id: 'generation', value: 1 });
     await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);

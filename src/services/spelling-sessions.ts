@@ -9,6 +9,7 @@ import {
   compareSpelling, describeSpellingHint, isSpellingRequestId, matchesSpellingSubmission, normalizeSpellingAnswer,
   scoredSpellingCard, spellingOperationId, spellingRating, spellingSessionPrefix,
 } from '../lib/spelling';
+import { isSpellingSessionAbandoned, isSpellingSessionCompleted } from '../lib/session-state';
 import { studyDateAt } from '../lib/study-day';
 import { getWordSpelling } from '../lib/word-identity';
 import type { AppSettings, SpellingRating, SpellingReview, StudyDate, Timestamp, WordbookId, WordId } from '../types';
@@ -64,7 +65,7 @@ export type SpellingSessionView = {
   generation: DataGeneration;
 } & (
   | { state: 'ready'; current: SpellingQuestion }
-  | { state: 'completed' | 'book-changed' | 'book-deleted' | 'quota-reached'; current: null }
+  | { state: 'completed' | 'abandoned' | 'book-changed' | 'book-deleted' | 'quota-reached'; current: null }
 );
 
 export interface SpellingRoundSnapshot {
@@ -191,7 +192,8 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
       generation: DataGeneration): Promise<SpellingSessionView> {
     const { settings, at, studyDate } = ctx;
     const base = { session: saved, currentStudyDate: studyDate, generation, current: null };
-    if (saved.status === 'completed') return { ...base, state: 'completed' };
+    if (isSpellingSessionCompleted(saved)) return { ...base, state: 'completed' };
+    if (isSpellingSessionAbandoned(saved)) return { ...base, state: 'abandoned' };
     if (!await database.wordbooks.get(saved.wordbookId)) return { ...base, state: 'book-deleted' };
     if (settings.activeWordbookId !== saved.wordbookId) return { ...base, state: 'book-changed' };
 
@@ -259,11 +261,13 @@ export function createSpellingSessionService(database: WordFlowDatabase, clock =
       const session = await requireSession(id);
       const ctx = await context();
       const view = await inspect(session, ctx, generation);
-      const summaryReviews = view.state === 'completed' || view.state === 'book-deleted'
+      const summaryReviews = view.state === 'completed' || view.state === 'abandoned' || view.state === 'book-deleted'
         ? await reviewsInSession(id).toArray() : null;
       const summary = summaryReviews ? summarizeSession(session, summaryReviews) : null;
       const snapshot = { view, summary, feedback: null };
-      if (!feedbackOperationId || view.state === 'book-changed' || view.state === 'book-deleted') return snapshot;
+      if (!feedbackOperationId || view.state === 'abandoned' || view.state === 'book-changed' || view.state === 'book-deleted') {
+        return snapshot;
+      }
       // inspect preserves completed sessions before checking the wordbook.
       if (session.status === 'completed' &&
           (ctx.settings.activeWordbookId !== session.wordbookId || !await database.wordbooks.get(session.wordbookId))) return snapshot;
