@@ -51,6 +51,7 @@ import {
   SpellingResetError,
   type SpellingResetPreview,
 } from '../services/spelling-reset';
+import type { AbandonSessionResult } from '../services/session-abandon';
 import {
   getWordLearningHistory,
   type WordLearningHistory,
@@ -429,11 +430,13 @@ export function WordDetail({
   onClose,
   hideNavBar = false,
   onSpellingReset,
+  onSessionAbandoned,
 }: {
   validWordId: WordId | null;
   onClose?: () => void;
   hideNavBar?: boolean;
   onSpellingReset?: () => void;
+  onSessionAbandoned?: (result: AbandonSessionResult) => void;
 }) {
   const generation = useDataGeneration();
   const navigate = useNavigate();
@@ -1039,7 +1042,10 @@ export function WordDetail({
   }, []);
 
   const loadSingleSpellingResetPreview = useCallback(
-    async (targetWordId: WordId, options?: { keepExistingPreview?: boolean }) => {
+    async (
+      targetWordId: WordId,
+      options?: { keepExistingPreview?: boolean; throwOnError?: boolean },
+    ) => {
       if (spellingResetRestoredModeRef.current !== null) return null;
       const visitSeq = wordVisitSeqRef.current;
       const sessionSeq = spellingResetSessionSeqRef.current;
@@ -1085,10 +1091,13 @@ export function WordDetail({
           currentWordIdRef.current !== targetWordId ||
           spellingResetRestoredModeRef.current !== null
         ) {
+          if (options?.throwOnError) throw err;
           return null;
         }
         if (err instanceof DataGenerationError && err.code === 'generation-changed') {
-          enterSpellingRestoredTerminal('pre-commit');
+          if (!options?.throwOnError) {
+            enterSpellingRestoredTerminal('pre-commit');
+          }
         } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
           spellingResetPreviewRef.current = null;
           spellingResetGenUnavailableRef.current = err.message;
@@ -1100,6 +1109,9 @@ export function WordDetail({
           spellingResetPreviewRef.current = null;
           setSpellingResetPreview(null);
           setSpellingResetError(describeError(err));
+        }
+        if (options?.throwOnError) {
+          throw err;
         }
         return null;
       } finally {
@@ -2722,6 +2734,42 @@ export function WordDetail({
           if (details) {
             void loadSingleSpellingResetPreview(details.wordId);
           }
+        }}
+        onReloadPreviewAfterAbandon={async (result) => {
+          onSessionAbandoned?.(result);
+          const prevResettableCount = spellingResetPreview?.resettableCount ?? null;
+          const updated = await loadSingleSpellingResetPreview(details.wordId, {
+            keepExistingPreview: false,
+            throwOnError: true,
+          });
+          if (!updated) return;
+          if (updated.blockingActiveSessions.length > 0) {
+            setSpellingResetNotice(
+              '已放弃所选拼写轮次，但仍有其他未完成的拼写轮次包含该词，需全部处理后才能重置。',
+            );
+          } else if (updated.resettableCount === 0) {
+            setSpellingResetNotice('已放弃所选拼写轮次。重新核对后，该词已无需要重置的拼写状态。');
+            void loadHistory(details.wordId, { silent: true });
+          } else if (
+            prevResettableCount !== null &&
+            updated.resettableCount !== prevResettableCount
+          ) {
+            setSpellingResetNotice(
+              '已放弃所选拼写轮次，重新核对发现目标状态已变化，请核对最新影响范围后再次确认是否重置拼写状态。',
+            );
+          } else {
+            setSpellingResetNotice(
+              '已放弃所选拼写轮次，并已重新核对影响范围。请再次确认是否重置拼写状态。',
+            );
+          }
+        }}
+        onBlockingSessionResolvedExternally={() => {
+          void loadSingleSpellingResetPreview(details.wordId);
+        }}
+        onAbandonGenerationChanged={() => {
+          // Lock outer reset sheet without unmounting it so nested AbandonSessionSheet
+          // remains visible to present its exact pre-commit/post-commit restore notice.
+          enterSpellingRestoredTerminal('pre-commit');
         }}
         onConfirm={() => void handleConfirmSpellingReset()}
         onClose={handleCloseSpellingReset}

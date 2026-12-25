@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
+import { AbandonSessionSheet } from '../components/AbandonSessionSheet';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { formatCount, formatDuration } from '../components/format';
@@ -166,6 +167,8 @@ function SpellingRound({ id }: { id: string }) {
   const [reading, setReading] = useState(true);
   const [writing, setWriting] = useState(false);
   const [listOpen, setListOpen] = useState(false);
+  const [abandonOpen, setAbandonOpen] = useState(false);
+  const [answeredSheetOpen, setAnsweredSheetOpen] = useState(false);
   const [mistakesSheetOpen, setMistakesSheetOpen] = useState(false);
   const [detailWordId, setDetailWordId] = useState<WordId | null>(null);
   const [roundReview, setRoundReview] = useState<SpellingRoundReview | null>(null);
@@ -365,9 +368,9 @@ function SpellingRound({ id }: { id: string }) {
   }, [read, expired]);
 
   const refreshState: StudyRefreshState = view
-    ? view.state === 'ready' || view.state === 'quota-reached' || view.state === 'completed'
+    ? view.state === 'ready' || view.state === 'quota-reached' || view.state === 'completed' || view.state === 'abandoned'
       ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
-      : view.state === 'book-deleted' || view.state === 'abandoned'
+      : view.state === 'book-deleted'
         ? { status: 'ready', studyDate: view.currentStudyDate }
         : { status: 'unmatched' }
     : readError
@@ -482,8 +485,27 @@ function SpellingRound({ id }: { id: string }) {
   const isAbandoned = view?.state === 'abandoned';
   const pendingReconciliation = view?.state === 'completed' && summary?.session.status === 'active';
   const isSummaryVisible = Boolean(!shownFeedback && summary && !pendingReconciliation && !isAbandoned);
+  const canAbandonActiveRound = Boolean(
+    view && view.session.status === 'active' && !isAbandoned && !expired && !readError,
+  );
   const completionLabel = view?.state === 'completed' ? '查看总结' : '继续下一题';
   const staleNotice = notice?.kind === 'conflict';
+
+  const stopActiveSpeech = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore speech synthesis cancellation errors on unsupported environments.
+      }
+    }
+  };
+
+  const openAbandonSheet = (event?: React.MouseEvent<HTMLButtonElement>) => {
+    event?.currentTarget.focus({ preventScroll: true });
+    if (!canAbandonActiveRound || writing || locked.current) return;
+    setAbandonOpen(true);
+  };
 
   const closeList = () => setListOpen(false);
   const openList = () => {
@@ -633,7 +655,7 @@ function SpellingRound({ id }: { id: string }) {
       <header className={practice.lessonHeader}>
         <Button compact variant="plain" aria-label="退出练习" disabled={busy || savedAwaitingRead || notice?.kind === 'retry'} onClick={exit}>‹ 退出</Button>
         <span className={practice.lessonHeaderProgress}>{progressText}</span>
-        {view && !isSummaryVisible ? (
+        {view && !isSummaryVisible && !isAbandoned ? (
           <button
             ref={listTrigger}
             type="button"
@@ -669,26 +691,149 @@ function SpellingRound({ id }: { id: string }) {
       {!shownFeedback && isAbandoned && summary && <Card className={styles.stack}>
         <h2 className={styles.heading}>本轮拼写已放弃</h2>
         <InlineMessage tone="info">
-          该拼写轮次已结束，无法继续作答。放弃前已提交的评分与历史记录均已完整保留。
+          该拼写轮次已结束，无法继续原轮次作答。放弃前已提交的评分与历史记录均已完整保留。
         </InlineMessage>
         {summary.scoredCount > 0 ? (
           <>
             <p>已真实评分 {summary.scoredCount} 题 · {summary.uniqueWordCount} 个不同单词</p>
             <p>正确率 {formatSpellingAccuracy(summary.accuracy, summary.correctCount, summary.scoredCount)}
               {' · '}有效用时 {formatDuration(summary.activeDurationMs)}</p>
+            <ul className={styles.ratings}>
+              {Object.entries(summary.ratings).map(([rating, count]) => <li key={rating}>
+                {spellingRatingLabels[rating as keyof typeof spellingRatingLabels]}：{count}
+              </li>)}
+            </ul>
+
+            <section className={styles.reviewSection} aria-label="本轮已答与错词记录">
+              <h3 className={styles.subHeading}>本轮已答与错词</h3>
+              {reviewError ? (
+                <div className={styles.stack}>
+                  <InlineMessage tone="error">本轮记录读取失败：{reviewError}</InlineMessage>
+                  <Button variant="secondary" compact disabled={reviewLoading} onClick={() => void loadRoundReview()}>
+                    重新读取本轮记录
+                  </Button>
+                </div>
+              ) : reviewLoading && !roundReview ? (
+                <p role="status" className={styles.reviewHint}>正在读取本轮已答与错词记录…</p>
+              ) : roundReview ? (
+                <div className={styles.stack}>
+                  {roundReview.uniqueMistakeWordCount === 0 ? (
+                    <p className={styles.reviewHint}>本轮已答题目均未拼错。</p>
+                  ) : (
+                    <>
+                      <p className={styles.reviewSummaryText}>
+                        本轮拼错 {formatCount(roundReview.uniqueMistakeWordCount)} 个单词
+                        {roundReview.totalMistakeReviewCount > roundReview.uniqueMistakeWordCount
+                          ? `（共 ${formatCount(roundReview.totalMistakeReviewCount)} 次拼错）`
+                          : ''}
+                      </p>
+
+                      {!roundReview.wordbookExists ? (
+                        <InlineMessage tone="warning">
+                          原单词本已删除，可继续查看本轮历史记录，无法直接重练错词。
+                        </InlineMessage>
+                      ) : !roundReview.isActiveWordbook ? (
+                        <InlineMessage tone="warning">
+                          当前学习词本已切换（原词本：{roundReview.wordbookName ?? '原词本'}）。可继续查看本轮历史，如需重练错词请先切回原词本。
+                        </InlineMessage>
+                      ) : defaultPracticeableIds.length < roundReview.uniqueMistakeWordCount ? (
+                        <InlineMessage tone="info">
+                          本轮错词共 {formatCount(roundReview.uniqueMistakeWordCount)} 个，当前可按
+                          {promptLabels[defaultRetryPrompt]}重练 {formatCount(defaultPracticeableIds.length)} 个
+                          （{[
+                            removedMistakeCount > 0 ? `${formatCount(removedMistakeCount)} 个已移出原词本` : '',
+                            unresolvedMistakeCount > 0 ? `${formatCount(unresolvedMistakeCount)} 个词条无法解析` : '',
+                            missingTranslationMistakeCount > 0 ? `${formatCount(missingTranslationMistakeCount)} 个缺少中文释义` : '',
+                          ].filter(Boolean).join('、')}，已排除）。
+                        </InlineMessage>
+                      ) : null}
+
+                      {mistakeRetryError && (
+                        <InlineMessage tone="error">{mistakeRetryError}</InlineMessage>
+                      )}
+                    </>
+                  )}
+
+                  <div className={styles.actions}>
+                    {roundReview.answered.length > 0 && (
+                      <Button
+                        variant="secondary"
+                        disabled={blocked || mistakeRetryBusy}
+                        onClick={() => setAnsweredSheetOpen(true)}
+                      >
+                        查看已答单词（{formatCount(roundReview.totalReviewCount)}）
+                      </Button>
+                    )}
+
+                    {roundReview.uniqueMistakeWordCount > 0 && (
+                      <Button
+                        variant="secondary"
+                        disabled={blocked || mistakeRetryBusy}
+                        onClick={() => setMistakesSheetOpen(true)}
+                      >
+                        查看本轮错词（{formatCount(roundReview.uniqueMistakeWordCount)}）
+                      </Button>
+                    )}
+
+                    {roundReview.uniqueMistakeWordCount > 0 &&
+                      roundReview.wordbookExists &&
+                      roundReview.isActiveWordbook &&
+                      defaultPracticeableIds.length > 0 && (
+                        <Button
+                          busy={mistakeRetryBusy}
+                          disabled={blocked || reading || reviewLoading || Boolean(reviewError) || mistakeRetryBusy}
+                          onClick={() => void startMistakeRetry(defaultRetryPrompt, defaultPracticeableIds)}
+                        >
+                          {sameMistakeIntent(mistakeRetryPending, id, roundReview, defaultRetryPrompt, defaultPracticeableIds)
+                            ? `重试重练本轮错词（${formatCount(defaultPracticeableIds.length)} 词）`
+                            : `重练本轮错词（${formatCount(defaultPracticeableIds.length)} 词）`}
+                        </Button>
+                      )}
+
+                    {roundReview.uniqueMistakeWordCount > 0 &&
+                      roundReview.wordbookExists &&
+                      roundReview.isActiveWordbook &&
+                      defaultRetryPrompt === 'translation' &&
+                      dictationPracticeableIds.length > defaultPracticeableIds.length && (
+                        <Button
+                          variant="secondary"
+                          busy={mistakeRetryBusy}
+                          disabled={blocked || reading || reviewLoading || Boolean(reviewError) || mistakeRetryBusy}
+                          onClick={() => void startMistakeRetry('dictation', dictationPracticeableIds)}
+                        >
+                          改用英文听写重练（{formatCount(dictationPracticeableIds.length)} 词）
+                        </Button>
+                      )}
+
+                    {mistakeRetryPending && (
+                      <Button
+                        variant="plain"
+                        disabled={mistakeRetryBusy}
+                        onClick={() => {
+                          invalidateMistakeRetry();
+                          void loadRoundReview();
+                        }}
+                      >
+                        取消重试
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </section>
           </>
         ) : (
           <p>本轮在放弃前尚未提交任何评分记录。</p>
         )}
         <div className={styles.actions}>
-          <Button variant="secondary" disabled={blocked} onClick={() => backToSetup()}>返回拼写</Button>
-          <Button variant="plain" disabled={blocked} onClick={() => void navigate('/')}>返回首页</Button>
+          <Button variant="secondary" disabled={blocked || mistakeRetryBusy} onClick={() => backToSetup()}>返回拼写</Button>
+          <Button variant="plain" disabled={blocked || mistakeRetryBusy} onClick={() => void navigate('/')}>返回首页</Button>
         </div>
       </Card>}
       {shownFeedback ? <SpellingAnswerFeedback key={shownFeedback.review.id}
         result={shownFeedback} disabled={blocked} nextLabel={completionLabel} onNext={continueAfterFeedback} />
         : !(notice?.kind === 'saved' && notice.submitsAnswer) && view?.state === 'ready' && <SpellingQuestionCard key={view.current.operationId}
-          question={view.current} disabled={blocked || notice?.kind === 'retry'}
+          question={view.current} disabled={blocked || notice?.kind === 'retry'} timerPaused={abandonOpen}
           onHint={kind => {
             const operation = { sessionId: id, operationId: view.current.operationId };
             void write({ key: checkpoint(view), run: async () => {
@@ -707,18 +852,43 @@ function SpellingRound({ id }: { id: string }) {
               });
             } });
           }} />}
-      {!shownFeedback && view?.state === 'book-changed' && <InlineMessage tone="warning">
-        当前单词本已切换。原断点已保留，请到<Link to="/">首页</Link>切回原词本后继续。
-      </InlineMessage>}
-      {!shownFeedback && view?.state === 'quota-reached' && <InlineMessage tone="warning">
-        今日拼写额度已用完。可调整目标，或在新的学习日继续此轮。
-      </InlineMessage>}
+      {!shownFeedback && view?.state === 'book-changed' && <Card className={styles.stack}>
+        <InlineMessage tone="warning">
+          当前单词本已切换。原断点已保留，请到<Link to="/">首页</Link>切回原词本后继续。
+        </InlineMessage>
+        {canAbandonActiveRound && (
+          <div className={styles.actions}>
+            <Button variant="dangerTint" disabled={blocked} onClick={openAbandonSheet}>
+              放弃此轮练习
+            </Button>
+          </div>
+        )}
+      </Card>}
+      {!shownFeedback && view?.state === 'quota-reached' && <Card className={styles.stack}>
+        <InlineMessage tone="warning">
+          今日拼写额度已用完。可调整目标，或在新的学习日继续此轮。
+        </InlineMessage>
+        {canAbandonActiveRound && (
+          <div className={styles.actions}>
+            <Button variant="dangerTint" disabled={blocked} onClick={openAbandonSheet}>
+              放弃此轮练习
+            </Button>
+          </div>
+        )}
+      </Card>}
       {!shownFeedback && pendingReconciliation && <Card className={styles.stack}>
         <h2 className={styles.heading}>本轮已无可练习的单词</h2>
         <p>剩余词已移出词本，或已超出当前轮次可用范围。已保存的评分会计入总结。</p>
-        <Button disabled={blocked || notice?.kind === 'retry'} onClick={() => void write({
-          key: checkpoint(view), run: async () => { await resumeSpellingSession(id, view.generation); },
-        })}>结束本轮并查看总结</Button>
+        <div className={styles.actions}>
+          <Button disabled={blocked || notice?.kind === 'retry'} onClick={() => void write({
+            key: checkpoint(view), run: async () => { await resumeSpellingSession(id, view.generation); },
+          })}>结束本轮并查看总结</Button>
+          {canAbandonActiveRound && (
+            <Button variant="dangerTint" disabled={blocked || notice?.kind === 'retry'} onClick={openAbandonSheet}>
+              放弃此轮练习
+            </Button>
+          )}
+        </div>
       </Card>}
       {isSummaryVisible && summary && <Card className={styles.stack}>
         <h2 className={styles.heading}>拼写总结</h2>
@@ -833,12 +1003,17 @@ function SpellingRound({ id }: { id: string }) {
         <div className={styles.actions}>
           <Button disabled={blocked || mistakeRetryBusy} onClick={() => backToSetup(true)}>开始新一轮</Button>
           <Button variant="secondary" disabled={blocked || mistakeRetryBusy} onClick={() => backToSetup()}>返回拼写</Button>
+          {view?.state === 'book-deleted' && canAbandonActiveRound && (
+            <Button variant="dangerTint" disabled={blocked || mistakeRetryBusy} onClick={openAbandonSheet}>
+              放弃此轮练习
+            </Button>
+          )}
         </div>
       </Card>}
       </div>
     </div>
 
-    {view && !isSummaryVisible && listOpen && (
+    {view && !isSummaryVisible && !isAbandoned && listOpen && (
       <>
         <div data-panel-scrim="" className={practice.scrim} onClick={closeList} />
         <ResponsivePanel
@@ -923,9 +1098,77 @@ function SpellingRound({ id }: { id: string }) {
             </>
           )}
           <p className={practice.roundListHint}>未作答题目不会在此提前展示。</p>
+          {canAbandonActiveRound && (
+            <div className={practice.roundListDangerZone}>
+              <Button
+                variant="dangerTint"
+                fullWidth
+                disabled={writing || expired}
+                onClick={openAbandonSheet}
+              >
+                放弃此轮练习
+              </Button>
+              <p className={practice.roundListHint}>
+                普通退出会保留断点；仅在不再继续此轮时选择放弃，已提交评分会保留。
+              </p>
+            </div>
+          )}
         </ResponsivePanel>
       </>
     )}
+
+    <Sheet
+      open={answeredSheetOpen}
+      title="本轮已答单词"
+      onClose={() => setAnsweredSheetOpen(false)}
+    >
+      {roundReview && roundReview.answered.length > 0 ? (
+        <div className={styles.stack}>
+          <p className={styles.reviewHint}>
+            共真实提交 {formatCount(roundReview.totalReviewCount)} 次 ·{' '}
+            {formatCount(roundReview.uniqueAnsweredCount)} 个不同单词。不展示错误拼写输入原文。
+          </p>
+          <ul className={practice.answeredList} aria-label="已放弃轮次已答单词列表">
+            {roundReview.answered.map(item => (
+              <li key={item.reviewId} className={practice.answeredItem}>
+                <div className={practice.answeredItemHead}>
+                  <span className={practice.answeredWord}>
+                    {item.word ?? '词条内容暂不可用'}
+                  </span>
+                  <div className={practice.badges}>
+                    <Tag tone={item.rating === 'Again' ? 'warning' : 'primary'}>
+                      {item.rating === 'Again' ? '拼错' : item.rating === 'Hard' ? '提示后对' : '无提示对'}
+                    </Tag>
+                    <Button
+                      variant="plain"
+                      compact
+                      onClick={() => setDetailWordId(item.wordId)}
+                    >
+                      查看词条
+                    </Button>
+                  </div>
+                </div>
+                <p className={practice.roundListHint}>
+                  {[
+                    item.prompt ? promptLabels[item.prompt] : '',
+                    item.hintsUsed.length > 0
+                      ? `使用提示：${item.hintsUsed.map(h => hintLabels[h]).join('、')}`
+                      : '未使用提示',
+                    !item.inWordbook ? '已移出原词本（保留历史）' : '',
+                    !item.resolved ? '词条缺失（保留评分历史）' : '',
+                  ].filter(Boolean).join(' · ')}
+                </p>
+                {item.translation && (
+                  <p className={practice.briefMeaning}>{item.translation}</p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p className={styles.reviewHint}>本轮没有已提交的答题记录。</p>
+      )}
+    </Sheet>
 
     <Sheet
       open={mistakesSheetOpen}
@@ -990,9 +1233,60 @@ function SpellingRound({ id }: { id: string }) {
         <WordDetail
           validWordId={detailWordId}
           hideNavBar
+          onSessionAbandoned={(result) => {
+            if (result.kind === 'spelling' && result.sessionId === id) {
+              stopActiveSpeech();
+              feedbackReference.current = null;
+              storeFeedbackReference(id, null);
+              setListOpen(false);
+              void read();
+            }
+          }}
           onClose={() => setDetailWordId(null)}
         />
       )}
     </Sheet>
+
+    <AbandonSessionSheet
+      target={abandonOpen ? { kind: 'spelling', sessionId: id } : null}
+      expectedGeneration={view?.generation ?? generation}
+      canSubmitNow={() => !locked.current}
+      inFlightWriteMessage="当前有评分或提示操作正在保存，请稍候完成后再放弃。"
+      onAbandoned={async () => {
+        stopActiveSpeech();
+        feedbackReference.current = null;
+        storeFeedbackReference(id, null);
+        setListOpen(false);
+        const next = await getSpellingRoundSnapshot(id, generation);
+        if (!active.current) return;
+        setSnapshot(next);
+        readErrorRef.current = null;
+        setReadError(null);
+        setNotice(null);
+        const reviewSeq = ++reviewSequence.current;
+        reviewLoadingRef.current = true;
+        reviewErrorRef.current = null;
+        setReviewLoading(true);
+        setReviewError(null);
+        void loadRoundReview(reviewSeq);
+      }}
+      onSessionResolvedExternally={() => {
+        void read();
+      }}
+      onGenerationChanged={() => {
+        expiredRef.current = true;
+        pendingRefresh.current = false;
+        invalidateMistakeRetry();
+        setNotice({ kind: 'expired', message: new DataGenerationError('generation-changed').message });
+        setSnapshot(null);
+        roundReviewRef.current = null;
+        setRoundReview(null);
+        feedbackReference.current = null;
+        storeFeedbackReference(id, null);
+        readErrorRef.current = null;
+        setReadError(null);
+      }}
+      onClose={() => setAbandonOpen(false)}
+    />
   </div>;
 }

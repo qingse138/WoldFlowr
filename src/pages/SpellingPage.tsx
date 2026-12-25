@@ -10,6 +10,7 @@ import { DailyPlanEditor } from '../components/DailyPlanEditor';
 import { LargeTitle } from '../components/LargeTitle';
 import { ProgressBar } from '../components/ProgressBar';
 import { TextField } from '../components/TextField';
+import { UnfinishedSessionsSheet } from '../components/UnfinishedSessionsSheet';
 import { WordbookPicker } from '../components/WordbookPicker';
 import {
   describeSpellingError, promptLabels, reopenSpellingHome, selectionLabels, spellingRoundPath, type SpellingSetupLocation,
@@ -95,6 +96,7 @@ export function SpellingPage() {
   const [retry, setRetry] = useState<PendingAction | null>(null);
   const [expired, setExpired] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
   const running = useRef(false);
   const alive = useRef(true);
   const sequence = useRef(0);
@@ -282,7 +284,24 @@ export function SpellingPage() {
     <>
       <div className={practice.page}>
         <LargeTitle title="单词拼写" trailing={<PageTools />} />
-        {entry?.from === 'wordbook' && <Button variant="plain" aria-label="返回" onClick={() => void navigate(-1)}>返回词表</Button>}
+        <div className={styles.session}>
+          {entry?.from === 'wordbook' ? (
+            <Button variant="plain" aria-label="返回" onClick={() => void navigate(-1)}>返回词表</Button>
+          ) : (
+            <span />
+          )}
+          <Button
+            variant="secondary"
+            compact
+            disabled={expired || busy}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              setManageOpen(true);
+            }}
+          >
+            管理未完成练习
+          </Button>
+        </div>
         {readError && <InlineMessage tone="error">
           {readAfterSave ? `操作已保存，拼写计划读取失败。 ${readError}` : readError}
         </InlineMessage>}
@@ -433,6 +452,49 @@ export function SpellingPage() {
           await selectActive(book.id);
           if (alive.current) void refresh();
         }} />
+      <UnfinishedSessionsSheet
+        open={manageOpen}
+        kind="spelling"
+        expectedGeneration={generation}
+        onResumeSpelling={async (item) => {
+          const view = await resumeSpellingSession(item.sessionId, generation);
+          if (!alive.current) return;
+          if (view.state === 'ready') {
+            setManageOpen(false);
+            void navigate(spellingRoundPath(view.session.id), { replace: true, state: { entry } });
+            return;
+          }
+          void refresh();
+          if (view.state === 'abandoned') {
+            throw new Error('该拼写轮次已在其他页面放弃，列表已刷新。');
+          }
+          if (view.state === 'completed') {
+            throw new Error('该拼写轮次已自然完成或已无可继续单词，列表已刷新。');
+          }
+          if (view.state === 'quota-reached') {
+            throw new Error('今日拼写额度已用完，当前无法继续此轮。');
+          }
+          if (view.state === 'book-changed') {
+            throw new Error('当前单词本已变化，请先核对后再继续。');
+          }
+          throw new Error('原单词本已删除，无法继续原轮次。');
+        }}
+        onSwitchWordbook={async (wordbookId) => {
+          await selectActive(wordbookId);
+          if (alive.current) void refresh();
+        }}
+        onChanged={() => {
+          if (alive.current) return refresh();
+        }}
+        onGenerationChanged={() => {
+          actionEpochRef.current++;
+          retryRef.current = null;
+          setRetry(null);
+          setActionError(null);
+          setExpired(true);
+        }}
+        onClose={() => setManageOpen(false)}
+      />
     </>
   );
 }

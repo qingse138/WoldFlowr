@@ -1691,7 +1691,10 @@ export function WordbookDetail({
   });
 
   const loadSpellingResetPreview = useCallback(
-    async (intent: BatchIntentBase, options?: { keepExistingPreview?: boolean }) => {
+    async (
+      intent: BatchIntentBase,
+      options?: { keepExistingPreview?: boolean; throwOnError?: boolean },
+    ) => {
       if (spellingResetRestoredModeRef.current !== null) return null;
       const seq = ++spellingResetPreviewSeqRef.current;
       const startBookVisit = bookVisitSeqRef.current;
@@ -1734,10 +1737,13 @@ export function WordbookDetail({
           spellingResetRestoredModeRef.current !== null ||
           !isIntentCurrent(intent, { allowInFlight: true })
         ) {
+          if (options?.throwOnError) throw err;
           return null;
         }
         if (err instanceof DataGenerationError && err.code === 'generation-changed') {
-          enterSpellingRestoredTerminal('pre-commit');
+          if (!options?.throwOnError) {
+            enterSpellingRestoredTerminal('pre-commit');
+          }
         } else if (err instanceof DataGenerationError && err.code === 'generation-unavailable') {
           spellingResetPreviewRef.current = null;
           spellingResetGenUnavailableRef.current = err.message;
@@ -1757,6 +1763,9 @@ export function WordbookDetail({
           spellingResetPreviewRef.current = null;
           setSpellingResetPreview(null);
           setSpellingResetPreviewError(describeError(err));
+        }
+        if (options?.throwOnError) {
+          throw err;
         }
         return null;
       } finally {
@@ -3132,6 +3141,48 @@ export function WordbookDetail({
           if (spellingResetIntent) {
             void loadSpellingResetPreview(spellingResetIntent);
           }
+        }}
+        onReloadPreviewAfterAbandon={async () => {
+          if (!spellingResetIntent) return;
+          const prevResettableIds = spellingResetPreview?.resettableWordIds ?? null;
+          const prevMissingCount = spellingResetPreview?.missingCount ?? null;
+          const updated = await loadSpellingResetPreview(spellingResetIntent, {
+            keepExistingPreview: false,
+            throwOnError: true,
+          });
+          if (!updated) return;
+          const scopeChanged =
+            prevResettableIds !== null &&
+            (updated.resettableWordIds.length !== prevResettableIds.length ||
+              updated.resettableWordIds.some((id, idx) => id !== prevResettableIds[idx]) ||
+              updated.missingCount !== prevMissingCount);
+          if (updated.blockingActiveSessions.length > 0) {
+            setSpellingResetNotice(
+              '已放弃所选拼写轮次，但仍有其他未完成的拼写轮次包含目标单词，需全部处理后才能重置。',
+            );
+          } else if (updated.resettableCount === 0) {
+            setSpellingResetNotice(
+              '已放弃所选拼写轮次。重新核对后，所选单词当前已无需要重置的拼写状态。',
+            );
+          } else if (scopeChanged) {
+            setSpellingResetNotice(
+              '已放弃所选拼写轮次。重新核对发现目标单词或词本成员已发生变化，请仔细核对最新影响范围后再次确认是否重置拼写状态。',
+            );
+          } else {
+            setSpellingResetNotice(
+              '已放弃所选拼写轮次，并已重新核对影响范围。请再次确认是否重置拼写状态。',
+            );
+          }
+        }}
+        onBlockingSessionResolvedExternally={() => {
+          if (spellingResetIntent) {
+            void loadSpellingResetPreview(spellingResetIntent);
+          }
+        }}
+        onAbandonGenerationChanged={() => {
+          // Lock outer reset sheet without unmounting it so nested AbandonSessionSheet
+          // stays visible to show its exact restore notice.
+          enterSpellingRestoredTerminal('pre-commit');
         }}
         onConfirm={() => void handleConfirmSpellingReset()}
         onClose={handleCloseSpellingReset}
