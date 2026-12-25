@@ -36,7 +36,7 @@ function changedTables(before: State, after: State) {
 
 async function assertUnchanged(page: Page, before: State) {
   const after = await readLearningData(page);
-  expect(after.version).toBe(30);
+  expect(after.version).toBe(40);
   expect(Object.keys(after.stores)).toHaveLength(13);
   expect(after).toEqual(before);
 }
@@ -215,12 +215,12 @@ test('自定义词条选其他词本不改当前学习本，部分成功仅重�
     IDBDatabase.prototype.transaction = function (names, mode, options) {
       const stores = new Set(typeof names === 'string' ? [names] : names);
       const tx = transaction.call(this, names, mode, options);
-      if (this.name !== 'WordFlow' || mode !== 'readwrite' || !stores.has('runtimeState3')) {
+      if (this.name !== 'WordFlow' || mode !== 'readwrite' || !stores.has('runtimeState4')) {
         return tx;
       }
-      const store = stores.has('user3_wordbookMembers')
+      const store = stores.has('user4_wordbookMembers')
         ? 'wordbookMembers'
-        : stores.has('user3_customWords')
+        : stores.has('user4_customWords')
           ? 'customWords'
           : null;
       if (!store) return tx;
@@ -234,7 +234,7 @@ test('自定义词条选其他词本不改当前学习本，部分成功仅重�
         Object.defineProperty(tx, 'objectStore', {
           value(name: string) {
             const objectStore = openStore(name);
-            if (name === 'user3_wordbookMembers') {
+            if (name === 'user4_wordbookMembers') {
               const nativeAdd = IDBObjectStore.prototype.add;
               objectStore.add = (row, key) => {
                 const req = nativeAdd.call(objectStore, row, key);
@@ -440,16 +440,16 @@ test('PR #22 审查缺陷真实 PWA 复验：查词前进后退零旧值覆写�
     IDBDatabase.prototype.transaction = function (names, mode, options) {
       const stores = new Set(typeof names === 'string' ? [names] : names);
       const tx = transaction.call(this, names, mode, options);
-      if (this.name !== 'WordFlow' || mode !== 'readwrite' || !stores.has('runtimeState3')) {
+      if (this.name !== 'WordFlow' || mode !== 'readwrite' || !stores.has('runtimeState4')) {
         return tx;
       }
-      if (stores.has('user3_wordbookMembers') && ctrl.abortNextMemberWrite) {
+      if (stores.has('user4_wordbookMembers') && ctrl.abortNextMemberWrite) {
         ctrl.abortNextMemberWrite = false;
         const openStore = tx.objectStore.bind(tx);
         Object.defineProperty(tx, 'objectStore', {
           value(name: string) {
             const objectStore = openStore(name);
-            if (name === 'user3_wordbookMembers') {
+            if (name === 'user4_wordbookMembers') {
               const nativeAdd = IDBObjectStore.prototype.add;
               objectStore.add = (row, key) => {
                 const req = nativeAdd.call(objectStore, row, key);

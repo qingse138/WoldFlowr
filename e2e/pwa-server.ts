@@ -11,13 +11,14 @@ import type { E2EDictFixture } from './dict-fixture';
 const build = promisify(execFile);
 const basePath = '/WoldFlowr/';
 export type Release = 'pwa-old' | 'pwa-new' | 'pwa-latest' | 'pwa-branded' | 'legacy-8ef536f' | 'deployed-c68e674' |
-  'deployed-2fc2a99' | 'deployed-d790364' | 'deployed-3b' | 'deployed-4a';
+  'deployed-2fc2a99' | 'deployed-d790364' | 'deployed-3b' | 'deployed-4a' | 'deployed-7906c4a';
 export const legacyDist = process.env.WORDFLOW_8EF536F_DIST;
 export const deployedDist = process.env.WORDFLOW_C68E674_DIST;
 export const deployedBackupDist = process.env.WORDFLOW_2FC2A99_DIST;
 export const deployedConsolidationDist = process.env.WORDFLOW_D790364_DIST;
 export const deployedSpellingUiDist = process.env.WORDFLOW_3B_DIST;
 export const deployedStatisticsDist = process.env.WORDFLOW_4A_DIST;
+export const deployedV3BaselineDist = process.env.WORDFLOW_7906C4A_DIST;
 const deployedArtifacts: Partial<Record<Release, string>> = {
   'legacy-8ef536f': legacyDist,
   'deployed-c68e674': deployedDist,
@@ -25,6 +26,7 @@ const deployedArtifacts: Partial<Record<Release, string>> = {
   'deployed-d790364': deployedConsolidationDist,
   'deployed-3b': deployedSpellingUiDist,
   'deployed-4a': deployedStatisticsDist,
+  'deployed-7906c4a': deployedV3BaselineDist,
 };
 const contentTypes: Record<string, string> = {
   '.css': 'text/css',

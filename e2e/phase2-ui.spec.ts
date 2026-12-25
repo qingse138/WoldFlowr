@@ -107,8 +107,8 @@ test('首页从原指定词断点继续，评分流水绑定实际展示的单�
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const transaction = db.transaction('user3_recallReviews', 'readonly');
-      const records = transaction.objectStore('user3_recallReviews').getAll();
+      const transaction = db.transaction('user4_recallReviews', 'readonly');
+      const records = transaction.objectStore('user4_recallReviews').getAll();
       transaction.oncomplete = () => {
         db.close();
         resolve(records.result);

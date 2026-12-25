@@ -12,7 +12,8 @@
 | FSRS 状态 | `FsrsMemoryState`、`FsrsCardState` |
 | 背诵 | `RecallRating`、`RecallCard`、`RecallTask`、`RecallReview` |
 | 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview`、`SpellingTrainingOptions`、`SpellingCheckpoint`、`SpellingSubmission`、`SpellingRoundReview`、`SpellingRoundAnsweredItem`、`SpellingRoundMistakeItem`、`SpellingResetSource`、`SpellingResetRequest`、`SpellingResetAffectedWordbook`、`SpellingResetActiveSessionImpact`、`SpellingResetPreview`、`ConfirmSpellingResetInput`、`SpellingResetResult` |
-| 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`、`LearningScope`、`SpellingMode` |
+| 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`（拼写分支支持 `status: 'abandoned'` 与 `abandonedAt`）、`LearningScope`、`SpellingMode` |
+| 未完成轮次管理 | `SessionAbandonKind`、`SessionAbandonErrorCode`、`UnfinishedSpellingAvailability`、`UnfinishedConsolidationAvailability`、`UnfinishedSpellingSessionItem`、`UnfinishedSpellingSessionList`、`UnfinishedConsolidationSessionItem`、`UnfinishedConsolidationSessionList`、`AbandonSessionPreviewRequest`、`AbandonSessionPreview`、`ConfirmAbandonSessionInput`、`AbandonSessionResult`（`src/types/session-abandon.ts`） |
 | 设置 | `AppSettings` |
 | 完整备份与恢复 | `BackupTables`、`BackupPreview`、`BackupFile`、`ValidatedBackup`、`RestorePreparation`、`RestoreResult`（`src/types/backup.ts`） |
 | 今日巩固 | `ConsolidationSelection`、`ConsolidationOrder`、`ConsolidationQueueItem`、`ConsolidationSession`、`ConsolidationRating`、`ConsolidationRoundReview`、`ConsolidationRoundWordItem`、`ConsolidationRoundRatingItem`（`src/types/consolidation.ts` / `src/services/consolidation-sessions.ts`） |
@@ -32,6 +33,7 @@
 - 核心层使用 `runDataWrite(database, generation, tables, work)` 建立写事务，将元数据表与业务表锁在同一事务内，并在任何业务写入前核对代次。旧代次返回 `DataGenerationError` 的 `generation-changed`，不得用新代次重试旧意图。今日巩固、拼写和统计沿用此契约。
 - Dexie v2 在同一升级事务内迁移 11 张用户表、初始化代次和封闭旧存储。数据库对象的逻辑表属性指向 `user2_*`。旧名称的空表保留索引并改用保留主键路径，旧构建重开数据库时使用原主键写入会失败。元数据 `runtimeState` 从各版本备份中排除。恢复成功时推进代次，写入失败时用户表及代次同时回滚。
 - Dexie v3 的逻辑表指向 `user3_*`。升级原样复制 v2 的 11 张用户表和代次至当前存储，增加两个巩固表，同一事务封闭 `user2_*` 与旧 `runtimeState` 的业务键。词典表与既有 v1 隔离数据留在原处。当前 `runtimeState` 逻辑表指向 `runtimeState3`，仍从备份排除。Service Worker 沿用原锁和客户端绑定，持久封闭记录包含数据库版本。
+- Dexie v4（原生 IndexedDB 版本 40）继续保持 13 张用户逻辑表与全部既有索引，当前物理表指向 `user4_*`，数据代次逻辑表 `runtimeState` 指向 `runtimeState4`（仍从备份排除）。升级在同一事务内按 2,000 条分批复制 `user3_*` 至 `user4_*`，逐表核对源/复制/目标行数与非零 `generation` 保真（绝不额外递增代次），并封闭 `user3_*` 与 `runtimeState3` 的业务主键，同时保留词典表、词典导入状态及既有 v1/v2 隔离存储。`initializeData` 检测到原生版本高于 `nativeDatabaseVersion`（40）或无法识别的物理结构时安全拒绝（返回 `'unavailable'`），绝不自动清库；兼容路径支持全新安装直建 v4 以及真实 v1/v2/v3 → v4 升级，Service Worker 沿用 `WORDFLOW_DATA_CUTOVER`（`sealedVersion: 4`）阻止旧版 v3 客户端并发写入或旧壳回退绕过。
 - 旧库升级或数据库枚举失败时，页面先取得 Worker 切换许可，再通过不指定目标版本的连接核实原生版本、表、主键与索引。探测空库时会在创建事务中回滚，并在确认回滚后初始化。无法识别结构时暂停；探测不会写入用户数据。
 - `initializeData` 在挂载业务界面前检查原生 IndexedDB 版本，实际 v1 须取得活动 Service Worker 的 `WORDFLOW_DATA_CUTOVER` 许可后才能发起升级。Worker 以 Web Lock 串行化旧版导航准入与切换许可，持久记录封闭状态及尚未解决的旧版导航。仍有旧构建或不能证明兼容的本站客户端时延后迁移。普通兼容更新沿用 `WORDFLOW_ACTIVATE_UPDATE`，不等待其他兼容构建关闭。`WordFlowSchemaCutover` 是 Worker 的内部元数据，不属于用户备份。
 
@@ -213,7 +215,7 @@ copyWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: read
 moveWordbookWords(sourceId: WordbookId, destinationId: WordbookId, wordIds: readonly WordId[], generation?: DataGeneration): Promise<WordbookTransferResult>
 ```
 
-- `listWordbooksForWord(wordId, expectedGeneration?)` 在单一只读事务（`runtimeState3`、`settings`、`wordbooks`、`wordbookMembers`）中直接使用 `wordbookMembers.wordId` 索引精确查询该 `WordId` 所属的全部真实单词本（不遍历词本、不依赖背诵卡/拼写卡/历史记录反推、不合并仅大小写不同的独立 `WordId`、不自动创建词本或成员）。返回 `{ wordId, generation, wordbooks: WordWordbookMembership[] }`（每项含 `wordbookId`、`name`、`createdAt`、`position`、`isActive`），按当前学习词本优先、其余按 `createdAt` 升序及 `wordbookId` 稳定排序。非法 `WordId` 抛出 `WordbookError('invalid-input')`；传入 `expectedGeneration` 且持久代次不匹配时抛出 `DataGenerationError('generation-changed')`，代次不可读抛出 `generation-unavailable`。纯只读零写入。
+- `listWordbooksForWord(wordId, expectedGeneration?)` 在单一只读事务（`runtimeState4`、`settings`、`wordbooks`、`wordbookMembers`）中直接使用 `wordbookMembers.wordId` 索引精确查询该 `WordId` 所属的全部真实单词本（不遍历词本、不依赖背诵卡/拼写卡/历史记录反推、不合并仅大小写不同的独立 `WordId`、不自动创建词本或成员）。返回 `{ wordId, generation, wordbooks: WordWordbookMembership[] }`（每项含 `wordbookId`、`name`、`createdAt`、`position`、`isActive`），按当前学习词本优先、其余按 `createdAt` 升序及 `wordbookId` 稳定排序。非法 `WordId` 抛出 `WordbookError('invalid-input')`；传入 `expectedGeneration` 且持久代次不匹配时抛出 `DataGenerationError('generation-changed')`，代次不可读抛出 `generation-unavailable`。纯只读零写入。
 - 名称去除首尾空白后保存，非空即可，可重名。复制默认追加「（副本）」并保持词序。单词本列表按创建时间排序。首次创建时自动选中，删除当前本时选中最早创建的剩余本，最后一本删除后返回 `null`。
 - 列表按成员加入顺序分页，默认从 0 取 100 条，`limit` 为 1–500。即使词典更新移除了某个词条，成员仍可显示准确的原始拼写。无背诵或拼写卡时，相应字段为 `null`。本阶段用 `firstLearnedAt !== null` 统计已学习，已有拼写卡且状态非 `unpracticed` 时计入已拼写。
 - 增加成员接受已经存在的 `WordId`，同一本重复加入计为 `duplicate`。词条尚未保存时可使用文字导入。继续使用同一标识可跨本共享全局学习记录和个人内容。
@@ -335,12 +337,16 @@ subscribeDataRestore(listener: () => void): () => void
 - `BackupError.code` 区分 `invalid-json`、`invalid-format`、`incompatible-version`、`invalid-data`、`integrity-mismatch`、`integrity-unavailable` 和 `confirmation-required`。存储错误通过 Promise 拒绝传递。完整性依赖 HTTPS 或本机安全上下文提供的 Web Crypto。
 - 单例服务在恢复事务提交后通过 `subscribeDataRestore` 通知本页，并通过 BroadcastChannel 通知同源、同存储分区内支持该协议的标签页。界面将内容和设置重新载入，已打开的背诵路由返回首页，可由用户继续恢复后的会话。恢复与确认备份时间的写入接入应用更新保护。
 
-### 文件格式 v4 及 v1–v3 兼容
+### 文件格式 v5 及 v1–v4 兼容
 
-- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 4`、`databaseVersion: 3`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。v1/v1、v2/v2 和 v3/v3 文件均按原始信封校验后恢复。
-- v4 保存拼写会话的可选 `spelling` 及拼写流水的可选 `submission`。校验新答案、提示、评分、累计用时、来源与游标位置的一致性。旧格式保留卡片、流水和会话原值，并沿用缺省行为。源版本 v1–v3 只接受原格式的字段。
-- 带 `submission` 的拼写流水必须关联有效拼写会话，位置必须已通过游标，单词、操作 ID、答案、评分和训练来源须相符。缺少 `submission` 的合法历史流水可以缺少原会话。拼写卡按状态、连续次数和 FSRS 累计评分次数校验，历史流水可以缺失。
-- 3A 与正式 2H 共用 Dexie v3。2H 的背诵、词本和设置可继续使用同一库。2H 的备份校验发现新版拼写字段时会拒绝导出或生成保护备份，已生成旧保护备份的恢复也会在事务内拒绝替换。已有 3A 记录时，用 3A 或更新构建导出和恢复。源文件为 v4 时，旧备份服务报告版本不兼容。
+- JSON 根对象包含 `format: "wordflow-backup"`、`formatVersion: 5`、`databaseVersion: 4`、`appVersion`、`exportedAt`、`counts`、`tables` 和 `integrity: { algorithm: "SHA-256", sha256 }`。支持历史 `v1/v1`、`v2/v2`、`v3/v3` 与 `v4/v3` 文件按各自原始信封与摘要严格校验后，沿 `v1 → v2 → v3 → v4 → v5` 迁移链恢复至当前结构。
+- v4 与更早格式（v1–v4）严禁携带 v5 放弃终态字段（`learningSessions.status === 'abandoned'`、`learningSessions.abandonedAt` 或 `consolidationSessions.abandonedAt`），否则按 `invalid-data` 拒绝；未来未知版本按 `incompatible-version` 拒绝。
+- v5 完整保存并严格校验已放弃轮次终态不变量：
+  - **已放弃拼写轮次**：仅允许 `mode === 'spelling'`（背诵轮次严禁 `abandoned` 或 `abandonedAt`），要求 `status === 'abandoned'`、`completedAt === null`、`abandonedAt === updatedAt`、`abandonedAt >= startedAt`、`position < queue.length`；存在 `spelling` 字段时要求 `spelling.hintsUsed` 为空数组，无 `spelling` 字段的旧轮次保持省略；原 `queue`、`position`、`spelling.request`、`activeDurationMs` 及已提交 `spellingReviews`（含 `submission`）完整保留且继续接受跨表关联校验。
+  - **已放弃巩固轮次**：要求 `completedAt === null`、`abandonedAt === updatedAt`、`abandonedAt >= startedAt`、`pending.length > 0`、`continuedWordId === null`；原 `snapshot`、`pending`、`repeating`、`position`、`lastWordId`、`activeDurationMs` 及全部 `consolidationRatings` 完整保留；`completedAt !== null` 与 `abandonedAt !== undefined` 严格互斥，活跃轮次不得携带 `abandonedAt`。
+- v4 及以上保存拼写会话的可选 `spelling` 及拼写流水的可选 `submission`。校验新答案、提示、评分、累计用时、来源与游标位置的一致性。旧格式保留卡片、流水和会话原值，并沿用缺省行为。源版本 v1–v3 只接受原格式的字段。
+- 带 `submission` 的拼写流水必须关联有效拼写会话，位置必须已通过游标，单词、操作 ID、答案、评分和训练来源须相符。缺少 `submission` 的合法历史流水可以缺少原会话。拼写卡按状态、连续次数和 FSRS 累计评分次数校验，历史流水可以缺失（兼容 8C-1 重置后无拼写卡但保留评分历史的状态）。
+- 3A 与正式 2H 共用 Dexie v3；8C-2a 升级至 Dexie v4 与备份格式 v5 后，旧版 v3 客户端在迁移后被物理存储封闭与 `WORDFLOW_DATA_CUTOVER` 隔离，无法访问、复活评分或恢复新版数据。源文件为 v5 时，旧备份服务报告版本不兼容。
 - 新文件包含 `consolidationSessions` 和 `consolidationRatings`。校验包含队列、断点、操作 ID、逐次评分和用时一致性。零评分断点的待办队列必须是已保存快照的有序子序列，允许移除失效项，随机模式也沿用快照原顺序。`BackupPreview.includesConsolidation` 表示源文件是否包含两张表。旧文件预览显示两项均为零，实际全量恢复会清空本机对应表。保护快照保留本机两张表。
 - `tables` 与 `counts` 均使用 13 个表名。记录按 IndexedDB 主键顺序导出，表可为空。现有词本约束仅适用于成员和当前词本设置，历史会话可引用已删除的词本，评分可引用已重置卡片的单词。词条标识可来自另一版本的词典。
   `customWords`、`wordNotes`、`wordbooks`、`wordbookMembers`、`recallCards`、`recallReviews`、`spellingCards`、`spellingReviews`、`dailyPlans`、`learningSessions`、`settings`、`consolidationSessions`、`consolidationRatings`。
@@ -403,7 +409,8 @@ if (view?.state === 'ready') {
 - 断点视图保留 `session.studyDate`，并另有 `currentStudyDate`。往日练习可按原 ID 继续，最新评分按实际评分日统计。重新开当天练习须重新取得候选上下文；旧上下文失败为 `study-date-changed`。切换词本返回 `book-changed`，删除词本返回 `book-deleted`，原历史可读。
 - 后台背诵新增记录不会加入现有轮次。待办词已移除或背诵卡首次学习时间发生变化时跳过。若待办全部失效，读取显示 `no-pending-words`，显式恢复会保存完成状态。Again 后优先间隔三个其他词，待办不足时允许提前。独剩重复项要明确继续。重复中的 Hard 继续排队，Good 和 Easy 退出重现。
 - 所有巩固写入必须使用形成意图时的 `generation`。迁移保持代次，恢复推进代次，旧写入返回 `generation-changed`。巩固不调用 FSRS 调度器，也不写入原背诵或拼写数据。
-- 两种创建操作均接受可选的小写 UUID 请求 ID。调用方为一次明确的创建意图生成一个 ID，连同原代次和参数保留至成功或放弃。同一请求已创建会话时，重试返回原会话的最新断点，即使已经推进或跨日。重用 ID 但更改参数、入口或来源轮次会返回 `request-conflict`。新意图使用新 ID。空候选没有创建会话，也不占用 ID。省略 ID 沿用每次调用独立创建的兼容行为。标识保存在现有会话主键中，不增加数据库字段或备份版本。
+- 两种创建操作均接受可选的小写 UUID 请求 ID。调用方为一次明确的创建意图生成一个 ID，连同原代次和参数保留至成功或放弃。同一请求已创建会话时，重试返回原会话的最新断点，即使已经推进、跨日或已主动放弃（返回 `state: 'abandoned'`，绝不重新创建或复活）。重用 ID 但更改参数、入口或来源轮次会返回 `request-conflict`。新意图使用新 ID。空候选没有创建会话，也不占用 ID。省略 ID 沿用每次调用独立创建的兼容行为。标识保存在现有会话主键中，不增加数据库字段或备份版本。
+- **已放弃巩固轮次语义（8C-2a）**：统一通过 `src/lib/session-state.ts` 判定活跃/自然完成/已放弃（`abandonedAt !== undefined`）。已放弃轮次从 `listResumableConsolidationSessions` 排除；`getConsolidationSession` 返回 `state: 'abandoned'`（`current: null`）；`resumeConsolidationSession` 返回只读 `state: 'abandoned'` 零写入；`startNewConsolidationRound` 抛出 `ConsolidationError('round-abandoned')`；`rateConsolidation` 对已提交的合法 `operationId` 同评分保留原有幂等返回（异评分抛 `stale-operation`），对未提交的新/旧 `operationId` 统一拒绝；`getConsolidationSummary` 与 `getConsolidationRoundReview` 继续只读返回已保存评分与时长，且已放弃轮次词表中 `inPending`、`isRepeating`、`isCurrent` 恒为 `false`。
 
 ## 独立拼写
 
@@ -435,11 +442,39 @@ getSpellingStatistics(options?: SpellingStatisticsOptions): Promise<SpellingStat
 - 题目带不透明的 `operationId`，提交与提示都传该 ID、`sessionId` 和原代次。提示 `first-letter`、`length`、`partial-letters` 在返回前持久化，同类提示重复请求无额外写入。答案比较仅忽略首尾空白和大小写，错误对比使用规范化后字符串的 Unicode 码点下标。显式提交空答案会得到全遗漏和 Again。提示后答对映射 Hard，未提示答对映射 Good。Again 和 Hard 将连续次数归零，第三次连续 Good 后状态为 `mastered`。
 - 同一队列项仅接受一次答案。重复提交相同规范化答案返回最初的结果，改答返回 `stale-operation`，时长采用首次成功提交值。核心校验代次、提示和游标并写入卡片、流水和断点。FSRS 在事务外初始化，事务内确认记忆保持率后计算调度。初始化期间保持率变动返回 `settings-changed`，可用同一代次重新发起同一提交。
 - `getSpellingRoundSnapshot` 在同一个只读事务内验证指定代次，读取实际断点、结束状态下的总结和可选的指定反馈，返回 `{ view, summary, feedback }`。反馈复用提交结果的 `{ review, expected, comparison }` 形状。只有指定流水与会话、操作 ID、已通过的队列位置和单词匹配，而且没有更后位置评分时才返回反馈。跳过未评分项可以推进游标。流水缺失或不匹配、已有更后评分、词本已切换或删除时，反馈为 `null`。旧代次仍返回 `generation-changed`，旧会话和流水沿用原读取兼容性。
-- `getSpellingRoundReview(id, expectedGeneration?)` 在单一只读事务（`runtimeState3`、`settings`、`wordbooks`、`wordbookMembers`、`learningSessions`、`spellingReviews` 及词条内容表）中通过 `[sessionId+reviewedAt]` 复合索引读取该拼写轮次的真实持久化 `spellingReviews` 记录（严禁使用 `queue.slice(0, position)`、当前 `spellingCards` 最新状态或全局错词集合代替）。返回 `SpellingRoundReview`：包含会话与词本状态（`wordbookExists`、`isActiveWordbook`、`studyDate`、`currentStudyDate`、`generation`、`prompt`）、`totalReviewCount`、`uniqueAnsweredCount`、`totalMistakeReviewCount`、`uniqueMistakeWordCount`、按 `(position, reviewedAt, id)` 排序的 `answered` 列表（不含用户错误输入 `submission.answer`，缺失词典或无法解析词条返回 `resolved: false, word: null` 而不猜测拼写，保留合法评分历史与 `inWordbook` 标记），以及按首次 `Again` 顺序去重的 `mistakes` 列表（仅 `Again` 纳入，含显式空答案；`Hard` 提示后拼对与 `Good` 无提示拼对不纳入；同词多次 `Again` 或先 `Again` 后答对均保留在本轮错词中，并区分 `againCount` 与 `latestRating`，附带 `canPracticeWithTranslation` / `canPracticeWithDictation`）。传入 `expectedGeneration` 时校验持久代次。纯只读零写入；用户主动点击「重练本轮错词」时复用既有 `startSpellingSession`（`selection: 'manual'`、不传 `limit`、绑定 `requestId`/`wordbookId`/`currentStudyDate`/`generation`），绝不自动切本或修改历史轮次。
+- `getSpellingRoundReview(id, expectedGeneration?)` 在单一只读事务（`runtimeState4`、`settings`、`wordbooks`、`wordbookMembers`、`learningSessions`、`spellingReviews` 及词条内容表）中通过 `[sessionId+reviewedAt]` 复合索引读取该拼写轮次的真实持久化 `spellingReviews` 记录（严禁使用 `queue.slice(0, position)`、当前 `spellingCards` 最新状态或全局错词集合代替）。返回 `SpellingRoundReview`：包含会话与词本状态（`wordbookExists`、`isActiveWordbook`、`studyDate`、`currentStudyDate`、`generation`、`prompt`）、`totalReviewCount`、`uniqueAnsweredCount`、`totalMistakeReviewCount`、`uniqueMistakeWordCount`、按 `(position, reviewedAt, id)` 排序的 `answered` 列表（不含用户错误输入 `submission.answer`，缺失词典或无法解析词条返回 `resolved: false, word: null` 而不猜测拼写，保留合法评分历史与 `inWordbook` 标记），以及按首次 `Again` 顺序去重的 `mistakes` 列表（仅 `Again` 纳入，含显式空答案；`Hard` 提示后拼对与 `Good` 无提示拼对不纳入；同词多次 `Again` 或先 `Again` 后答对均保留在本轮错词中，并区分 `againCount` 与 `latestRating`，附带 `canPracticeWithTranslation` / `canPracticeWithDictation`）。传入 `expectedGeneration` 时校验持久代次。纯只读零写入；用户主动点击「重练本轮错词」时复用既有 `startSpellingSession`（`selection: 'manual'`、不传 `limit`、绑定 `requestId`/`wordbookId`/`currentStudyDate`/`generation`），绝不自动切本或修改历史轮次。
 - 调用方提交单题累计有效前台毫秒数，按每题最多 60,000 ms 记入已评分流水与会话，未评分停留不入账。会话总结提供评分分布、次数、去重词数、正确率和累计有效用时。独立统计支持 `from`、`through` 两端包含及可选 `wordbookId`，返回当前卡片状态计数、区间评分汇总和逐日汇总。按本统计取当前成员的全局拼写状态及历史，全局统计保留已删除成员或词本的卡片和历史。
 - 保留 `SpellingMode` 六个旧值。新会话在旧字段写入与题型相同的 `translation` 或 `dictation`，选词范围另存在 `spelling.request`。旧会话没有提示信息，继续时起始提示为空、旧听写方式保留，其他旧模式使用释义或听写回退。既有流水保留评分，缺少来源时不计入每日额度，缺少逐题用时的历史只在原会话中保留累计时长。
 - 非空 `spelling.request` 使用正式入口生成的 `spelling:<requestId>` 会话标识，手动队列必须是规范化请求词表的有序子序列。孤立流水占用的会话 ID 返回 `request-conflict`，缺少已推进断点的重放返回 `stale-operation`。统计与备份共用日历日期校验，单日区间有效。
 - **3B 临时前端接入事项。** 把 `operationId` 和形成操作意图时的数据代次成对保留。恢复后禁止把旧操作 ID 与新代次重组，须重新读取题目、重新形成用户意图。听写界面须处理发音开始之后的异步失败反馈，当前同步返回值仅表示发音请求的即时结果。
+- **已放弃拼写轮次语义（8C-2a）**：仅 `mode === 'spelling'` 支持 `status: 'abandoned'` 终态（背诵轮次绝不允许）。统一通过 `src/lib/session-state.ts` 判定活跃/完成/放弃。已放弃轮次从 `listResumableSpellingSessions` 排除；`getSpellingSession` 与 `getSpellingRoundSnapshot` 返回 `state: 'abandoned'`（`current: null`，附带 `summary` 供只读查看已提交记录，不返回最后答题反馈）；`leaveSpellingSession` 与 `resumeSpellingSession` 不复活也不二次写入，返回 `state: 'abandoned'`；`startSpellingSession` 收到旧 `requestId` 同参数重放返回 `state: 'abandoned'` 不重建，异参数仍抛 `request-conflict`，新 `requestId` 可正常创建独立新轮次；`getSpellingHint` 拒绝继续获取提示（`stale-operation`）；`submitSpellingAnswer` 对已合法提交的 `operationId` 同规范化答案保持幂等重放（零写入、异答案抛 `stale-operation`），对未提交的 `operationId` 一律拒绝（`stale-operation`）；`getSpellingSummary` 与 `getSpellingRoundReview` 继续只读返回放弃前真实评分。
+
+## 未完成轮次管理与主动放弃（8C-2a）
+
+从 `src/services/session-abandon.ts` 导入公共服务与 `SessionAbandonError`，从 `src/types/session-abandon.ts` 导入全部输入输出类型。本批仅交付数据基础设施与核心业务服务，不涉及背诵轮次放弃；正式管理界面与危险确认弹层留待 8C-2b。
+
+```ts
+listUnfinishedSpellingSessions(): Promise<UnfinishedSpellingSessionList>
+listUnfinishedConsolidationSessions(): Promise<UnfinishedConsolidationSessionList>
+previewAbandonSession(request: AbandonSessionPreviewRequest): Promise<AbandonSessionPreview>
+abandonSpellingSession(input: ConfirmAbandonSessionInput, generation?: DataGeneration): Promise<AbandonSessionResult>
+abandonConsolidationSession(input: ConfirmAbandonSessionInput, generation?: DataGeneration): Promise<AbandonSessionResult>
+createSessionAbandonService(database: WordFlowDatabase, clock?: () => Date)
+```
+
+- **未完成轮次只读查询（`listUnfinishedSpellingSessions` / `listUnfinishedConsolidationSessions`）**：在单一只读事务内读取真实持久化活跃轮次（拼写基于 `[mode+scope+status]` 索引排除自然完成与已放弃；巩固读取 `completedAt === null && abandonedAt === undefined`），覆盖当前词本、非当前词本、已删除词本、历史学习日、额度耗尽、临时移出成员及 `awaiting-continuation` / `no-pending-words` 等全部不可直接续练的残留断点。零写入，绝不自动完成、裁剪或修复任何轮次。
+  - 真实已答/已评分计数来自持久化 `spellingReviews`（`[sessionId+reviewedAt]` 索引）与 `consolidationRatings`（`[sessionId+position]` 索引），明确区分 `scoredCount`（真实评分次数）、`uniqueAnsweredCount` / `uniqueScoredWordCount`（唯一词数）、`remainingCount`（持久剩余队列数）与 `actionableRemainingCount`（当前可立即作答剩余数），绝不使用 `position` 冒充真实已答数，绝不暴露用户原始拼写输入 `submission.answer`。
+- **放弃影响只读预览（`previewAbandonSession`）**：在单一只读事务内校验输入、持久代次（支持可选 `expectedGeneration`）及轮次状态，返回完整展示信息、当前 `generation` 与加固的结构化快照签名 `confirmation`（长度前缀 64 位无歧义哈希，完整绑定 `sessionId`、`kind`、来源词本身份/存在状态/名称、完整有序 `queue` 或 `snapshot`/`pending`/`repeating` 目标集合、持久游标 `position`、`lastWordId`、提示状态 `hintsUsed`、继续状态 `continuedWordId`、累计时长 `activeDurationMs` 及实际持久化评分/巩固明细；排除纯展示性的 `activeWordbookId`、时钟/`currentStudyDate` 及无关业务记录，防止无意义冲突）。零写入。
+- **原子放弃写入（`abandonSpellingSession` / `abandonConsolidationSession`）**：包裹在 `trackAppWrite` 与 `runDataWrite` 中，要求显式 `confirmed: true`、匹配的 `kind`、非空 `sessionId`、有效 `confirmation` 与预览绑定的 `generation`。在单一原子写事务内严格按以下错误优先级核验：
+  1. 非法参数（非对象、空白/非法 `sessionId`、`kind` 与函数不匹配、`confirmed !== true`、空白 `confirmation`、非法非负安全整数 `generation`）→ `SessionAbandonError('invalid-input' | 'confirmation-required')`；
+  2. 持久代次变化或不可读 → `DataGenerationError('generation-changed' | 'generation-unavailable')`（绝不把代次不可读误报为已恢复）；
+  3. 轮次不存在或拼写入口命中背诵会话 → `SessionAbandonError('session-not-found')`；
+  4. 已自然完成 → `SessionAbandonError('already-completed')`；
+  5. 已经放弃 → `SessionAbandonError('already-abandoned')`（零写入，保留首次 `abandonedAt`，绝不二次写入或伪造成功结果）；
+  6. 预览后轮次进度/队列/目标身份/评分/提示/来源词本变化或伪造/串用确认快照 → `SessionAbandonError('preview-changed')`；
+  7. 校验通过后仅更新目标轮次单条记录（拼写：`status: 'abandoned', completedAt: null, abandonedAt: now, updatedAt: now`，存在 `spelling` 时清空 `hintsUsed: []`，无 `spelling` 保持省略，保留原 `queue`/`position`/`startedAt`/`activeDurationMs`/`spelling.request`；巩固：`completedAt: null, abandonedAt: now, updatedAt: now, continuedWordId: null`，保留 `snapshot`/`pending`/`repeating`/`position`/`lastWordId`/`activeDurationMs`）。
+- **13 表零副作用隔离**：合法放弃除目标轮次单条记录外，严禁修改 `spellingCards`、`spellingReviews`、`recallCards`、`recallReviews`、`consolidationRatings`、`dailyPlans`、`wordNotes`、`settings`、`wordbooks`、`wordbookMembers`、`customWords`、其他轮次记录及 `runtimeState4.generation`；任何事务故障整笔回滚。
+- **`SessionAbandonError.code`**：`'invalid-input'`、`'confirmation-required'`、`'session-not-found'`、`'already-completed'`、`'already-abandoned'`、`'preview-changed'`。
 
 ## 每日计划与首页
 
@@ -480,7 +515,7 @@ listResumableRecallSessions(): Promise<ResumableRecallSession[]>
 - 以设备本地学习日为单位，计划对所有词本共用。已有当日计划优先，其次使用已配置的默认目标。初始新词 20、复习 100。每次可更新一项或两项，值为非负安全整数。拼写目标保留当日已有值或设置值，均缺省时以 0 填充现有记录结构。
 - `completed.new` 和 `completed.review` 取普通队列在实际评分学习日内、按 `WordId` 和任务去重的流水。`completed.earlyReview` 另计所有提前复习的去重词数。调低目标时实际完成量保留，`remaining` 最小为 0。单词状态重置后历史评分仍参与原学习日的计划完成统计。
 - 编辑界面将草稿绑定打开时的 `studyDate`。学习日变化时返回 `DailyRecallPlanError('study-date-changed')`，应重新读取并要求再次确认。前台刷新先发现换日时同样需要确认。无效输入返回 `invalid-input`。读写均使用当前的日界线。
-- `getHomeReviewForecast` 在一个只读事务内读取 runtimeState3、settings、wordbooks、wordbookMembers、recallCards。取得快照后仅采样一次时钟，返回毫秒时间戳及按当时日界线计算的学习日。无有效当前本时返回空 ID 和两个零。单本取该本成员，跨本取现存词本成员并按 WordId 去重。只计 firstLearnedAt 非空的背诵卡，dueAt ≤ readAt 计入 dueNow，之后同一学习日计入 laterToday。无计划上限，不计拼写、历史流水或已移出全部词本的卡。
+- `getHomeReviewForecast` 在一个只读事务内读取 runtimeState4、settings、wordbooks、wordbookMembers、recallCards。取得快照后仅采样一次时钟，返回毫秒时间戳及按当时日界线计算的学习日。无有效当前本时返回空 ID 和两个零。单本取该本成员，跨本取现存词本成员并按 WordId 去重。只计 firstLearnedAt 非空的背诵卡，dueAt ≤ readAt 计入 dueNow，之后同一学习日计入 laterToday。无计划上限，不计拼写、历史流水或已移出全部词本的卡。
 - 预测独立于首页学习队列，失败不阻塞学习。核对快照词本、学习日及持久代次后展示，generation 只用于识别只读结果。恢复后原写意图仍绑定原代次，不能以预测代次重试。密集卡片按唯一主键在原事务内分批，最坏时间随词本、成员与卡片总量线性增长。
 - 首页返回 `wordbook`、`progress { total, learned, unlearned, mastered, due, percent }`、`plan` 和 `available { new, review }`。`progress` 统计当前本，`percent` 为 0–100，空本为 0。`available` 是当前时刻、范围及额度下新建普通队列的实际候选数，包含可继续巩固或重新学习的已计数词。`plan.remaining` 可为 0，此时仍应根据 `action` 启用学习入口，并使用 `available` 显示可学数量。尚未选中有效词本时返回 `wordbook: null`，进度与可学数量均为 0。
 - `action` 取 `continue`、`start` 或 `none`。`continuation` 为当前本与范围的有效普通断点，包含 `sessionId`、`state` 和按任务去重的 `pending`。选继续时按 ID 打开会话，用户明确继续巩固时调用 `resumeRecallSession`。首页读取会预判断点是否仍有可用任务，实际推进和写入交给会话服务。保持率并发修改时可收到 `RecallError('settings-changed')` 并重读。
@@ -535,10 +570,10 @@ createSpellingResetService(database: WordFlowDatabase)
 
 - **来源与目标规范化**：支持单词本批量来源 `{ kind: 'wordbook', wordbookId }`（校验词本存在并区分当前成员与 `missingWordIds`）与全局词条详情来源 `{ kind: 'word' }`（允许重置已不在任何词本中的全局拼写卡）。请求中的 `wordIds` 按调用顺序去重，严格校验 `WordId` 规范格式，按精确 `WordId` 区分大小写与自定义词条，绝不模糊匹配或静默截断。`source.kind === 'word'` 在规范化、合法性校验与去重后**严格仅允许单一目标**（`wordIds.length === 1`，如 `[apple]`、`[apple, apple]` 允许，`[]`、`[apple, banana]` 在预览与重置两端统一抛出 `SpellingResetError('invalid-input')`）；批量重置必须使用合法 `wordbook` 来源。
 - **代次参数严格校验**：`previewSpellingReset` 的可选 `expectedGeneration` 与 `resetSpellingState` 的可选 `generation`（省略时保留既有默认 `0` 兼容语义）均严格按 `DataGeneration` 契约校验（必须为非负安全整数 `Number.isSafeInteger(v) && v >= 0`）；传入负数、`NaN`、`Infinity`、小数、超安全整数、字符串或 `null` 时统一抛出 `SpellingResetError('invalid-input')`（绝不误报 `DataGenerationError('generation-changed')`，且零写入）；真实旧代次与缺失代次记录继续分别抛出 `DataGenerationError('generation-changed')` 与 `DataGenerationError('generation-unavailable')`。
-- **只读预览（`previewSpellingReset`）**：在单一只读事务内读取 `runtimeState3`、`settings`、`wordbooks`、`wordbookMembers`、`spellingCards`、`spellingReviews`、`learningSessions`，绝不初始化数据、不写入任何表、不更新时间戳。返回选择总数（`selectedCount`）、可重置拼写卡集合与数量（`resettableWordIds` / `resettableCount`，仅 `status !== 'unpracticed'` 的现存卡片）、无卡无需重置集合与数量（`unpracticedWordIds` / `unpracticedCount`）、缺失成员（`missingWordIds` / `missingCount`）、真实受影响词本与共享其他词本（`affectedWordbooks` / `sharedOtherWordbooks`）、阻断的活跃拼写轮次明细（`blockingActiveSessions`，含 `blockedWordIds` 与已临时移出该轮次来源词本但断点未推进的子集 `removedFromSessionWordbookIds`）、是否允许重置（`canReset`）、读取时的持久代次（`generation`）与结构化快照摘要（`confirmation`）。传入合法 `expectedGeneration` 且与持久代次不一致时抛出 `DataGenerationError('generation-changed')`。
+- **只读预览（`previewSpellingReset`）**：在单一只读事务内读取 `runtimeState4`、`settings`、`wordbooks`、`wordbookMembers`、`spellingCards`、`spellingReviews`、`learningSessions`，绝不初始化数据、不写入任何表、不更新时间戳。返回选择总数（`selectedCount`）、可重置拼写卡集合与数量（`resettableWordIds` / `resettableCount`，仅 `status !== 'unpracticed'` 的现存卡片）、无卡无需重置集合与数量（`unpracticedWordIds` / `unpracticedCount`）、缺失成员（`missingWordIds` / `missingCount`）、真实受影响词本与共享其他词本（`affectedWordbooks` / `sharedOtherWordbooks`）、阻断的活跃拼写轮次明细（`blockingActiveSessions`，含 `blockedWordIds` 与已临时移出该轮次来源词本但断点未推进的子集 `removedFromSessionWordbookIds`）、是否允许重置（`canReset`）、读取时的持久代次（`generation`）与结构化快照摘要（`confirmation`）。传入合法 `expectedGeneration` 且与持久代次不一致时抛出 `DataGenerationError('generation-changed')`。
 - **事务原子性与并发校验（`resetSpellingState`）**：包裹在 `trackAppWrite` 与 `runDataWrite` 中，在同一写事务内顺序核对：① 持久数据代次（最高优先级，`generation-changed` / `generation-unavailable`）；② 来源词本有效性（`WordbookError('wordbook-not-found')`）；③ 活跃拼写轮次阻塞上下文（`SpellingResetError('active-session-conflict')`，批量集合含任意受阻目标即整批原子拒绝）；④ 结构化确认快照 `confirmation`（覆盖来源、成员归属、每张目标 `SpellingCard` 全字段、目标词 `spellingReviews` 计数防同毫秒重置再练 ABA 竞态、共享词本集合及阻断轮次上下文含 `removedFromSessionWordbookIds`；不依赖 `activeWordbookId`、时钟/跨日或无关词条，变更时抛出 `SpellingResetError('preview-changed')`）；⑤ 可重置数量非零（`SpellingResetError('no-resettable-words')`）。校验通过后按 1,000 条分块在同一事务内仅删除明确目标 `spellingCards`，任何异常整笔回滚。
-- **数据保留与重置后语义**：合法重置仅清除目标 `WordId` 对应的全局 `spellingCards`，所有共享该词的单词本同步恢复 `unpracticed`。完整保留 `spellingReviews`、历史正确率与有效时长、当日已完成拼写计数、已完成与历史会话、8B 错词/已答记录、`recallCards`/`recallReviews`、`consolidationSessions`/`consolidationRatings`、词本与成员、自定义词条、个人笔记、`dailyPlans`、`settings` 及 `runtimeState3.generation`。下次合法拼写评分按全新拼写卡重新建立排程与连续无提示拼对次数（从 0 重新累计，绝不从历史流水拼接），且无 `spellingCard` 保留真实 `spellingReviews` 的状态与备份格式 v4 完整兼容。
-- **活跃拼写轮次保守安全策略与 8C-2 衔接**：因既有拼写会话采用固定非空 `queue`、`operationId = ['spelling-v1', sessionId, position]` 与严格备份 v4 队列/位置/手动子序列校验，直接裁剪活跃拼写队列或自动推进游标会破坏 `operationId` 稳定性与备份兼容性；同时若某词仅被临时移出来源词本而 `session.position` 尚未持久推进，将其重新加入原词本后旧 `operationId` 仍可复活并重建已重置卡片。因此预览与写事务均采取保守阻断策略：只要 `session.mode === 'spelling'`、`session.status === 'active'`、起始词本仍真实存在，且目标可重置 `WordId` 仍位于持久化 `queue.slice(Math.max(0, session.position))` 中，即必须纳入 `blockingActiveSessions` 并拒绝重置（`active-session-conflict`，零写入），不因临时移出原词本、当前不属于任何词本、已切换当前学习本、今日额度耗尽、当前未到期、已被其他轮次计入今日完成量、只读 `inspect` 临时跳过或跨学习日而放行。已完成轮次、已删除起始词本的失效轮次、持久游标已合法推进越过目标的轮次以及活跃轮次中已评分且不再待答（`index < position` 且未出现在后续待答中）的词条均正常放行。对现有入口难以直接推进的历史轮次阻断，留待 **8C-2 活跃轮次管理**承接。
+- **数据保留与重置后语义**：合法重置仅清除目标 `WordId` 对应的全局 `spellingCards`，所有共享该词的单词本同步恢复 `unpracticed`。完整保留 `spellingReviews`、历史正确率与有效时长、当日已完成拼写计数、已完成与历史会话、8B 错词/已答记录、`recallCards`/`recallReviews`、`consolidationSessions`/`consolidationRatings`、词本与成员、自定义词条、个人笔记、`dailyPlans`、`settings` 及 `runtimeState4.generation`。下次合法拼写评分按全新拼写卡重新建立排程与连续无提示拼对次数（从 0 重新累计，绝不从历史流水拼接），且无 `spellingCard` 保留真实 `spellingReviews` 的状态与备份格式 v5 完整兼容。
+- **活跃拼写轮次保守安全策略与 8C-2 衔接**：因既有拼写会话采用固定非空 `queue`、`operationId = ['spelling-v1', sessionId, position]` 与严格备份队列/位置/手动子序列校验，直接裁剪活跃拼写队列或自动推进游标会破坏 `operationId` 稳定性与备份兼容性；同时若某词仅被临时移出来源词本而 `session.position` 尚未持久推进，将其重新加入原词本后旧 `operationId` 仍可复活并重建已重置卡片。因此预览与写事务均采取保守阻断策略：只要 `isSpellingSessionActive(session)`（即 `session.mode === 'spelling'` 且 `session.status === 'active'`）、起始词本仍真实存在，且目标可重置 `WordId` 仍位于持久化 `queue.slice(Math.max(0, session.position))` 中，即必须纳入 `blockingActiveSessions` 并拒绝重置（`active-session-conflict`，零写入），不因临时移出原词本、当前不属于任何词本、已切换当前学习本、今日额度耗尽、当前未到期、已被其他轮次计入今日完成量、只读 `inspect` 临时跳过或跨学习日而放行。已自然完成轮次、**已主动放弃拼写轮次（8C-2a）**、已删除起始词本的失效轮次、持久游标已合法推进越过目标的轮次以及活跃轮次中已评分且不再待答（`index < position` 且未出现在后续待答中）的词条均正常放行；当同一单词被多个活跃拼写轮次引用时，仅放弃其中一个轮次不会解除其余仍活跃轮次的阻断。管理界面引导入口由 **8C-2b** 承接。
 - **前端提交后代次核实与反馈语义**：`WordDetailPage` 与 `WordbookDetailPage` 在 `resetSpellingState` 成功返回后、向用户展示成功提示、通知父视图或把重读结果写入 React 状态前，均先后两次核实持久 `getDataGeneration()`（读取前与读取后），严格区分五类状态：① 写前恢复（`数据已恢复，旧操作未执行`）；② 写后恢复（终态最高优先级：`数据已恢复，刚才提交的重置可能已被恢复覆盖。请重新打开页面并核对当前数据。`，绝不弹出成功 Toast 或把 `G+1` 数据拼入 `G` 页面，且不可被迟到错误/刷新覆盖）；③ 写后代次暂时不可读（明确提示无法核实代次并提供严格只读重核，绝不误报已恢复或重复触发写事务）；④ 写后普通业务重读失败（保留已提交语义与只读重核，绝不误报写失败）；⑤ 同代次确认成功（准确提示并同步最新状态；若同代次下他页已重新练习建卡则如实展示最新卡片且绝不再次删除）。
 - **`SpellingResetError.code`**：区分 `'invalid-input'`、`'confirmation-required'`、`'no-resettable-words'`、`'active-session-conflict'`、`'preview-changed'`；来源词本不存在抛出 `WordbookError('wordbook-not-found')`，代次异常抛出 `DataGenerationError`。
 
@@ -578,7 +613,7 @@ subscribeLearningStatistics(
 - 最近 N 天包含当前学习日，按流水保存的 `studyDate` 取闭区间，每天均有记录行。全部时间涵盖保存的最早和最晚记录及当前学习日，返回有记录日期和当前日，区间内其余日期按零记录呈现。`streak` 含当前及最长连续天数、有效学习日数与最后有效日期。以有效背诵或拼写评分的学习日并集计算，当前连续段可结束于当前日或昨日。巩固评分独立归属，每日返回评分次数、去重词数、评分分布、有效用时与该日评分覆盖的轮次。
 - `history.time` 区分可日归属用时和缺少可日归属用时的评分次数，时长均为毫秒。背诵只在评分数与会话已完成位置匹配、累计用时符合单题 60 秒上限、起始日及全部评分保存日一致时将会话累计值归入该日。拼写采用保存的逐题时长。`lifetime.unallocatedRecallMs` 和 `unallocatedSpellingMs` 分别保留全库无法按日分配的已知会话时长，拼写按会话累计值扣除该会话已有逐题时长。今日巩固使用单独的逐题有效用时。
 - `forecast` 分背诵、拼写，使用当前成员已学或已练卡片的 `fsrs.dueAt`。`dueNow` 包含 `overdue`，后者的到期学习日早于当前日。`laterToday` 为今天尚未到时刻的数量。`days` 涵盖明日起连续 30 个学习日，包含零到期日期。预测以读取时的排程为准，实际后续训练会改变数量。每日计划额度不参与这些计数。
-- 沿用数据库结构 v3、备份格式 v4 与现有统计服务返回契约。统计仅读取当前逻辑表和持久代次，未加载内置词典。
+- 沿用现有统计服务返回契约，统计仅读取当前数据库结构 v4 逻辑表（兼容备份格式 v5）和持久代次，未加载内置词典；已放弃的拼写与巩固轮次仅保留已实际提交的评分与用时，不伪造未完成评分。
 
 ## 独立数据导出
 
@@ -595,7 +630,7 @@ createExportService(database: WordFlowDatabase, clock?: () => Date, appVersion?:
 ### 单独导出单词本
 
 - 必须显式绑定目标 `wordbookId`，支持导出当前词本与非当前词本，绝不改变 `activeWordbookId`。目标词本不存在时抛出 `ExportError('wordbook-not-found')`，绝不回退到其他词本。
-- 在单一只读事务（`r!`）内读取 `runtimeState3`、`wordbooks`、`wordbookMembers`、`dictionaryImports`、`dictionary`、`customWords` 及按需读取 `wordNotes`、`recallCards`、`spellingCards`，事务结束后在内存中完成格式化。
+- 在单一只读事务（`r!`）内读取 `runtimeState4`、`wordbooks`、`wordbookMembers`、`dictionaryImports`、`dictionary`、`customWords` 及按需读取 `wordNotes`、`recallCards`、`spellingCards`，事务结束后在内存中完成格式化。
 - **TXT 格式（`text/plain;charset=utf-8`，无 BOM）**：按词本成员 `position` 升序每行输出一个真实拼写，保留原始大小写、连字符、空格与合法 Unicode，不附加序号、释义或标题，不合并不同 `WordId` 的大小写变体。
 - **CSV 格式（`text/csv;charset=utf-8`，带 UTF-8 BOM `\uFEFF`，CRLF 换行）**：支持字段 `word`（必选）、`phonetic`、`translation`、`inflections`、`noteText`、`noteExamples`、`recallStatus`、`spellingStatus`、`recallNextReviewAt`、`spellingNextReviewAt`。默认仅勾选 `['word', 'phonetic', 'translation']`；个人笔记、个人例句及私人学习状态默认关闭。音标与中文释义沿用词条详情的自定义优先规则（忽略已被内置词条覆盖的导入空白占位）。背诵状态（`未学习` / `学习中` / `重学中` / `复习阶段`）与拼写状态（`未拼写` / `拼写错误` / `拼写正确` / `拼写熟练`）及各自下次复习时间分别独立读取，无卡、未学、未拼写或无有效时间戳时统一输出空字符串 `""`。
 - **缺失词条与词典不可用**：仅将内置有效词典或 `customWords` 中实际存在拼写的成员视作可解析词条；绝不联网下载词典，绝不从 `WordId` 反向猜测拼写。预览与导出明确返回 `totalCount`、`exportableCount`、`unresolvedCount`、`unresolvedSignature`（覆盖全部无法解析成员的 `(position, wordId)` 确定性结构化签名，无缺失时为 `null`）与 `dictionaryAvailable`。存在无法解析词条且未显式传入 `includeResolvableOnly: true` 时抛出 `ExportError('unresolved-words')`；传入 `includeResolvableOnly: true` 与 `expectedUnresolvedSignature` 时在只读事务内校验当前无法解析集合未发生变化，不匹配则抛出 `ExportError('unresolved-changed')` 并拒绝生成；校验通过后导出有效子集并标记 `partial: true` 与 `skippedUnresolvedCount`。空词本或无可解析词条抛出 `ExportError('empty-export')`。

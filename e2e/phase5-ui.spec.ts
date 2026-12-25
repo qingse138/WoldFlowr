@@ -388,13 +388,13 @@ async function denseFixture(page: Page, count: number, atBoundary = false, start
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction(['user3_recallCards', 'user3_wordbookMembers', 'user3_wordbooks'], 'readwrite');
+      const tx = db.transaction(['user4_recallCards', 'user4_wordbookMembers', 'user4_wordbooks'], 'readwrite');
       tx.onabort = () => reject(tx.error);
       tx.oncomplete = () => resolve();
       db.close();
-      const cards = tx.objectStore('user3_recallCards');
-      const members = tx.objectStore('user3_wordbookMembers');
-      const book = tx.objectStore('user3_wordbooks');
+      const cards = tx.objectStore('user4_recallCards');
+      const members = tx.objectStore('user4_wordbookMembers');
+      const book = tx.objectStore('user4_wordbooks');
       const card = cards.get('word:v1:abandon');
       const first = book.getAll();
       first.onsuccess = () => {
@@ -468,7 +468,7 @@ function installProbe(arm: boolean) {
   const probe: Probe = window.forecastProbe = { elapsed: [], arm };
   const native = IDBDatabase.prototype.transaction;
   const completion = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete')!;
-  const stores = ['runtimeState3', 'user3_settings', 'user3_wordbooks', 'user3_wordbookMembers', 'user3_recallCards'];
+  const stores = ['runtimeState4', 'user4_settings', 'user4_wordbooks', 'user4_wordbookMembers', 'user4_recallCards'];
   IDBDatabase.prototype.transaction = function (...args) {
     const tx = native.apply(this, args);
     if (tx.mode !== 'readonly' || tx.objectStoreNames.length !== stores.length ||
@@ -628,7 +628,7 @@ test('UI-P1-1 嵌套选择器隔离笔记草稿，关闭后只按明确操作保
     let committed = 0;
     Object.defineProperty(window, 'notePuts', { get: () => committed });
     IDBObjectStore.prototype.put = function (...args) {
-      if (this.name === 'user3_wordNotes') this.transaction.addEventListener('complete', () => committed++);
+      if (this.name === 'user4_wordNotes') this.transaction.addEventListener('complete', () => committed++);
       return put.apply(this, args);
     };
   });

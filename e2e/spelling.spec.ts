@@ -71,7 +71,7 @@ test('真实 IndexedDB 离线拼写、关闭后找回提示、双页重试及事
   await final.evaluate(() => {
     const original = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (value, key) {
-      if (this.name !== 'user3_learningSessions') return original.call(this, value, key);
+      if (this.name !== 'user4_learningSessions') return original.call(this, value, key);
       IDBObjectStore.prototype.put = original;
       // Fail the last write on its existing primary key after the other stores have accepted their writes.
       const insertion = this.add(value, key);

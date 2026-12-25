@@ -464,7 +464,7 @@ test('PR #23 审查回归：CE-1 提醒恢复原值零覆盖他页修改、CE-6b
   await expect(applyUpdate(page)).toBeEnabled();
   await locker.close();
 
-  // 3. CE-6b 真实 IndexedDB 复验：缺失 runtimeState3 代次记录触发 generation-unavailable，绝不显示「旧数据代次已失效」且零写入
+  // 3. CE-6b 真实 IndexedDB 复验：缺失 runtimeState4 代次记录触发 generation-unavailable，绝不显示「旧数据代次已失效」且零写入
   await go(page, pages, '/settings?panel=backup');
   await page.evaluate(
     () =>
@@ -473,8 +473,8 @@ test('PR #23 审查回归：CE-1 提醒恢复原值零覆盖他页修改、CE-6b
         open.onerror = () => reject(open.error);
         open.onsuccess = () => {
           const db = open.result;
-          const tx = db.transaction('runtimeState3', 'readwrite');
-          tx.objectStore('runtimeState3').delete('generation');
+          const tx = db.transaction('runtimeState4', 'readwrite');
+          tx.objectStore('runtimeState4').delete('generation');
           tx.oncomplete = () => {
             db.close();
             resolve();

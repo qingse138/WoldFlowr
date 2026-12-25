@@ -11,7 +11,7 @@ const go = (page: Page, pages: PagesFixture, path = '/') => page.goto(`${pages.u
 
 async function assertUnchanged(page: Page, before: State) {
   const after = await readLearningData(page);
-  expect(after.version).toBe(30);
+  expect(after.version).toBe(40);
   expect(Object.keys(after.stores)).toHaveLength(13);
   expect(after).toEqual(before);
 }
@@ -178,8 +178,8 @@ test.describe('阶段五第八批 B：五项核心只读接口生产 PWA 验收'
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
           const db = req.result;
-          const tx = db.transaction(['runtimeState3'], 'readwrite');
-          tx.objectStore('runtimeState3').put({ id: 'generation', value: 1 });
+          const tx = db.transaction(['runtimeState4'], 'readwrite');
+          tx.objectStore('runtimeState4').put({ id: 'generation', value: 1 });
           tx.oncomplete = () => { db.close(); resolve(); };
           tx.onerror = () => { db.close(); reject(tx.error); };
         };
@@ -253,15 +253,15 @@ test.describe('阶段五第八批 B：五项核心只读接口生产 PWA 验收'
     await expect(membershipRegion.getByText('词本乙-已改名')).toBeVisible();
     await expect(noteArea).toHaveValue('跨页刷新期间绝不能丢的笔记草稿');
 
-    // 无广播模拟持久代次推进（直接推进 runtimeState3 generation，模拟无广播恢复后的旧页面）
+    // 无广播模拟持久代次推进（直接推进 runtimeState4 generation，模拟无广播恢复后的旧页面）
     await page.evaluate(async () => {
       await new Promise<void>((resolve, reject) => {
         const req = indexedDB.open('WordFlow');
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
           const db = req.result;
-          const tx = db.transaction(['runtimeState3'], 'readwrite');
-          tx.objectStore('runtimeState3').put({ id: 'generation', value: 1 });
+          const tx = db.transaction(['runtimeState4'], 'readwrite');
+          tx.objectStore('runtimeState4').put({ id: 'generation', value: 1 });
           tx.oncomplete = () => {
             db.close();
             resolve();

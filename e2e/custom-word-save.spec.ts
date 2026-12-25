@@ -60,20 +60,20 @@ async function installWriteControl(page: Page) {
     IDBDatabase.prototype.transaction = function (names, mode, options) {
       const stores = new Set(typeof names === 'string' ? [names] : names);
       if (this.name === 'WordFlow' && failRefresh && mode === 'readonly' &&
-          stores.size === 1 && stores.has('user3_wordbooks')) {
+          stores.size === 1 && stores.has('user4_wordbooks')) {
         failRefresh = false;
         control.refreshFailures++;
         throw new DOMException('Injected post-commit wordbook refresh failure', 'UnknownError');
       }
       const tx = transaction.call(this, names, mode, options);
       if (this.name === 'WordFlow' && mode === 'readonly' && next?.store === 'lookup' &&
-          stores.has('dictionaryImports') && stores.has('user3_learningSessions')) {
+          stores.has('dictionaryImports') && stores.has('user4_learningSessions')) {
         next = undefined;
         holdComplete(tx);
       }
-      if (this.name !== 'WordFlow' || mode !== 'readwrite' || !stores.has('runtimeState3')) return tx;
-      const store: Store | undefined = stores.has('user3_wordbookMembers') ? 'wordbookMembers'
-        : stores.has('user3_customWords') ? 'customWords' : undefined;
+      if (this.name !== 'WordFlow' || mode !== 'readwrite' || !stores.has('runtimeState4')) return tx;
+      const store: Store | undefined = stores.has('user4_wordbookMembers') ? 'wordbookMembers'
+        : stores.has('user4_customWords') ? 'customWords' : undefined;
       if (!store) return tx;
 
       const write: Write = { store };
@@ -90,7 +90,7 @@ async function installWriteControl(page: Page) {
         const openStore = tx.objectStore.bind(tx);
         Object.defineProperty(tx, 'objectStore', { value(name: string) {
           const objectStore = openStore(name);
-          if (name === `user3_${store}`) {
+          if (name === `user4_${store}`) {
             const method = store === 'customWords' ? 'put' : 'add';
             const writeRow = IDBObjectStore.prototype[method];
             objectStore[method] = (row, key) => {
@@ -159,7 +159,7 @@ function withCustom(before: Snapshot, spelling = word, meaning = translation, bo
 }
 
 function expectSnapshot(actual: Snapshot, expected: Snapshot) {
-  expect(actual.version).toBe(30);
+  expect(actual.version).toBe(40);
   expect(Object.keys(actual.stores)).toHaveLength(13);
   expect(actual).toEqual(expected);
 }

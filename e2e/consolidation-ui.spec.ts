@@ -81,7 +81,7 @@ for (const failRead of [false, true]) {
       await peer.evaluate(() => {
         const get = IDBObjectStore.prototype.get;
         IDBObjectStore.prototype.get = function (key) {
-          if (this.name === 'user3_consolidationSessions' && this.transaction.mode === 'readonly') {
+          if (this.name === 'user4_consolidationSessions' && this.transaction.mode === 'readonly') {
             throw new DOMException('Injected checkpoint read failure after conflict', 'UnknownError');
           }
           return get.call(this, key);
@@ -147,10 +147,10 @@ test('同档评分可安全重放，数据代次变化后拒绝旧题评分', as
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction('runtimeState3', 'readwrite');
+      const tx = db.transaction('runtimeState4', 'readwrite');
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onabort = () => { db.close(); reject(tx.error); };
-      tx.objectStore('runtimeState3').put({ id: 'generation', value: generation });
+      tx.objectStore('runtimeState4').put({ id: 'generation', value: generation });
     };
   }), nextGeneration);
   await submitFromOldPresentation(peer, '熟练');
@@ -175,7 +175,7 @@ test('待提交评分遇前台补读与存储失败时保留提示，并由用�
     await page.evaluate(() => {
       const put = IDBObjectStore.prototype.put;
       IDBObjectStore.prototype.put = function (value, key) {
-        if (this.name !== 'user3_consolidationSessions') return put.call(this, value, key);
+        if (this.name !== 'user4_consolidationSessions') return put.call(this, value, key);
         IDBObjectStore.prototype.put = put;
         Reflect.set(window, 'consolidationCheckpointWriteFailed', true);
         throw new DOMException('Injected checkpoint write failure after rating insert', 'QuotaExceededError');
@@ -203,11 +203,11 @@ test('待提交评分遇前台补读与存储失败时保留提示，并由用�
     const { put, get } = IDBObjectStore.prototype;
     let failRead = false;
     IDBObjectStore.prototype.put = function (value, key) {
-      if (this.name === 'user3_consolidationSessions') failRead = true;
+      if (this.name === 'user4_consolidationSessions') failRead = true;
       return put.call(this, value, key);
     };
     IDBObjectStore.prototype.get = function (key) {
-      if (failRead && this.name === 'user3_consolidationSessions' && this.transaction.mode === 'readonly') {
+      if (failRead && this.name === 'user4_consolidationSessions' && this.transaction.mode === 'readonly') {
         throw new DOMException('Injected checkpoint read failure', 'UnknownError');
       }
       return get.call(this, key);
@@ -319,7 +319,7 @@ test('首页巩固完整流程、快速连点、离线重开和背诵拼写数�
   await page.evaluate(() => {
     const add = IDBObjectStore.prototype.add;
     IDBObjectStore.prototype.add = function (value, key) {
-      if (this.name !== 'user3_consolidationSessions') return add.call(this, value, key);
+      if (this.name !== 'user4_consolidationSessions') return add.call(this, value, key);
       IDBObjectStore.prototype.add = add;
       Reflect.set(window, 'failedConsolidationId', value.id);
       throw new DOMException('Injected one-time session write failure', 'QuotaExceededError');

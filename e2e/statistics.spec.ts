@@ -75,8 +75,8 @@ async function seedOrClearRecall(page: Page, seed: boolean) {
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
-      const tx = db.transaction('user3_recallReviews', 'readwrite');
-      const reviews = tx.objectStore('user3_recallReviews');
+      const tx = db.transaction('user4_recallReviews', 'readwrite');
+      const reviews = tx.objectStore('user4_recallReviews');
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onabort = () => { db.close(); reject(tx.error); };
       if (seed) reviews.add({ id: 'audit-score', studyDate: '2028-02-29', reviewedAt: Date.now(),
@@ -112,7 +112,7 @@ test('统计入口、空数据、范围切换、深色显示与读取失败重�
     let fail = false;
     IDBDatabase.prototype.transaction = function (names, mode, options) {
       const stores = new Set(typeof names === 'string' ? [names] : names);
-      if (fail && mode === 'readonly' && stores.has('user3_consolidationRatings') && stores.has('user3_recallReviews')) {
+      if (fail && mode === 'readonly' && stores.has('user4_consolidationRatings') && stores.has('user4_recallReviews')) {
         throw new DOMException('Injected statistics read failure', 'UnknownError');
       }
       return transaction.call(this, names, mode, options);
@@ -263,7 +263,7 @@ for (const fault of ['abort', 'unknown'] as const) {
     await seedOrClearRecall(page, true);
     await leaveSettingsIfNavHidden(page);
     const baseline = await readLearningData(page);
-    expect(baseline).toMatchObject({ version: 30, generation: 0 });
+    expect(baseline).toMatchObject({ version: 40, generation: 0 });
     expect(Object.keys(baseline.stores)).toHaveLength(13);
 
     await armStatisticsRead(page, fault, true);
@@ -455,11 +455,11 @@ test('大词本和大量历史仍可读取，查询前后 13 张用户表与代�
     try {
       const wordbookId = 'statistics-performance';
       const createdAt = new Date('2028-02-29T12:00:00').getTime();
-      await seed(['user3_wordbooks'], tx => { tx.objectStore('user3_wordbooks').add({ id: wordbookId, name: '大量历史词本', createdAt }); });
+      await seed(['user4_wordbooks'], tx => { tx.objectStore('user4_wordbooks').add({ id: wordbookId, name: '大量历史词本', createdAt }); });
       for (let start = 0; start < memberCount; start += 250) {
-        await seed(['user3_wordbookMembers', 'user3_recallReviews'], tx => {
-          const members = tx.objectStore('user3_wordbookMembers');
-          const reviews = tx.objectStore('user3_recallReviews');
+        await seed(['user4_wordbookMembers', 'user4_recallReviews'], tx => {
+          const members = tx.objectStore('user4_wordbookMembers');
+          const reviews = tx.objectStore('user4_recallReviews');
           for (let index = start; index < start + 250; index++) {
             const wordId = `word:v1:word${index}`;
             members.add({ wordbookId, wordId, position: index });
@@ -526,10 +526,10 @@ test('P2-3 同规模混合流水在 5 秒内呈现，今日巩固跨批完整', 
       for (const [name, rows] of seed) {
         for (let offset = 0; offset < rows.length; offset += 400) {
           await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(`user3_${name}`, 'readwrite');
+            const tx = db.transaction(`user4_${name}`, 'readwrite');
             tx.oncomplete = () => resolve();
             tx.onabort = () => reject(tx.error);
-            const table = tx.objectStore(`user3_${name}`);
+            const table = tx.objectStore(`user4_${name}`);
             for (const row of rows.slice(offset, offset + 400)) table.add(row);
           });
         }
@@ -538,7 +538,7 @@ test('P2-3 同规模混合流水在 5 秒内呈现，今日巩固跨批完整', 
   });
   testInfo.annotations.push({ type: 'statistics-mixed-preparation-ms', description: String(Math.round(performance.now() - preparation)) });
   const baseline = await readLearningData(page);
-  expect(baseline).toMatchObject({ version: 30, generation: 0 });
+  expect(baseline).toMatchObject({ version: 40, generation: 0 });
   expect(baseline.stores.wordbookMembers).toHaveLength(2_000);
   expect(baseline.stores.recallReviews).toHaveLength(1_000);
   expect(baseline.stores.spellingReviews).toHaveLength(1_000);
@@ -582,11 +582,11 @@ test('统计子视图深链接、浏览器往返、各词本不切换当前本�
     });
     try {
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(['user3_wordbooks', 'user3_wordbookMembers'], 'readwrite');
+        const tx = db.transaction(['user4_wordbooks', 'user4_wordbookMembers'], 'readwrite');
         tx.oncomplete = () => resolve();
         tx.onabort = () => reject(tx.error);
-        tx.objectStore('user3_wordbooks').add({ id: 'second-book', name: '备选词本', createdAt: Date.now() + 1 });
-        tx.objectStore('user3_wordbookMembers').add({ wordbookId: 'second-book', wordId: 'word:v1:abandon', position: 0 });
+        tx.objectStore('user4_wordbooks').add({ id: 'second-book', name: '备选词本', createdAt: Date.now() + 1 });
+        tx.objectStore('user4_wordbookMembers').add({ wordbookId: 'second-book', wordId: 'word:v1:abandon', position: 0 });
       });
     } finally {
       db.close();
@@ -656,10 +656,10 @@ test('PR #18 审查修复：返回保留范围、趋势翻页日期同步、宽�
     const dayMs = 86_400_000;
     try {
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(['user3_recallReviews', 'user3_consolidationRatings'], 'readwrite');
+        const tx = db.transaction(['user4_recallReviews', 'user4_consolidationRatings'], 'readwrite');
         tx.oncomplete = () => resolve();
         tx.onabort = () => reject(tx.error);
-        tx.objectStore('user3_recallReviews').add({
+        tx.objectStore('user4_recallReviews').add({
           id: 'rev-28',
           wordId: 'word:v1:abandon',
           sessionId: 'legacy',
@@ -668,7 +668,7 @@ test('PR #18 审查修复：返回保留范围、趋势翻页日期同步、宽�
           studyDate: '2028-02-28',
           reviewedAt: now - dayMs,
         });
-        tx.objectStore('user3_recallReviews').add({
+        tx.objectStore('user4_recallReviews').add({
           id: 'rev-15',
           wordId: 'word:v1:ability',
           sessionId: 'legacy',
@@ -677,7 +677,7 @@ test('PR #18 审查修复：返回保留范围、趋势翻页日期同步、宽�
           studyDate: '2028-02-15',
           reviewedAt: now - 14 * dayMs,
         });
-        tx.objectStore('user3_consolidationRatings').add({
+        tx.objectStore('user4_consolidationRatings').add({
           id: 'cons-15',
           sessionId: 'cs-15',
           wordId: 'word:v1:ability',

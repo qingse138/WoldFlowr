@@ -748,6 +748,28 @@
   - `e2e/backup.spec.ts`：**22 通过 / 0 失败 / 12 跳过**（缺历史产物环境变量的 6 项双端历史归档迁移用例按既有条件跳过）。
   - `e2e/phase5-ui.spec.ts`（`UI-P1-1` 危险确认与嵌套模态隔离路径）：**8/8 通过**。
 
+---
+
+## 阶段五第八批 C-2a：未完成轮次管理数据与核心服务验收及 8C-2b 交接
+
+- **分支与基线**：`ag/session-abandon-core`，基于已核实 `main` `7906c4a2a52aa999f874408f689e6783df640832`（PR #27 已合并，main CI `51618468440` 与 Pages `51618468448` 均成功）。
+- **本批界面边界（仅做 CE-38 最小只读兜底，严禁提前实施 8C-2b）**：
+  - `SpellingRoundPage.tsx`：当深链接或恢复的 v5 备份命中 `view.state === 'abandoned'` 时，隐藏作答输入框、提示与进度推进，安全展示「本轮拼写已放弃」只读提示卡、放弃前真实已评分统计（如存在）及「返回拼写」「返回首页」纯导航出口，严格零写入。
+  - `ConsolidationRoundPage.tsx`：当命中 `view.state === 'abandoned'` 时，隐藏翻面/四档评分及继续巩固按钮，安全展示「本轮巩固已放弃」只读提示卡与「返回今日巩固」「返回首页」纯导航出口，严格零写入；`consolidation-ui.ts` 补齐 `round-abandoned` 错误文案映射。
+  - 未在拼写页、今日巩固页、拼写重置受阻弹层或全局导航新增任何放弃按钮、管理抽屉或危险确认弹窗；保留所有既有 5 视口与深色模式布局、普通退出保留断点行为、8A 笔记锁、8B 只读面板与 8C-1 拼写重置交互。
+- **核心验证结论**：
+  - 3 次默认并行全量 `npm test`：**72 文件 589/589 全通过**（`16.57s` / `16.21s` / `16.32s`，含 `src/pages/__tests__/session-abandon-readonly.test.tsx` 覆盖 CE-38 跨 5 页零写入验证）。
+  - `npm run build` 通过；`npm run test:e2e` **6/6 通过**。
+  - Chromium + WebKit 双端真实 `7906c4a` 跨构建生产迁移专项 `e2e/v4-migration-7906c4a.spec.ts`（`WORDFLOW_7906C4A_DIST`，覆盖 PWA-1..PWA-12）：**8/8 全通过（0 跳过）**。
+  - Chromium + WebKit 双端 9 套核心回归（`backup`、`pwa`、`pwa-audit`、`spelling-ui`、`consolidation-ui`、`spelling-state-reset`、`study-readonly-interfaces`、`independent-data-export`、`settings-data-management-refinement`）：**140 通过、0 失败、12 项历史构建归档跳过**；其余 13 套 Chromium CI 回归 **69 通过、0 失败、3 项历史归档跳过**。
+- **8C-2b 正式界面与交互交接清单（待单独授权实施）**：
+  1. **拼写入口未完成轮次管理（`SpellingPage.tsx`）**：消费 `listUnfinishedSpellingSessions()`，在当前词本可续练列表基础上提供折叠/抽屉入口查看并管理全部未完成拼写轮次（含非当前词本、已删除词本、往日学习日、额度耗尽及成员临时移出导致的不可直接续练断点），普通退出继续保留断点。
+  2. **今日巩固入口未完成轮次管理（`ConsolidationPage.tsx`）**：消费 `listUnfinishedConsolidationSessions()`，支持查看并管理当前及非当前/已删除词本、往日、`awaiting-continuation` 与 `no-pending-words` 等全部未完成巩固轮次。
+  3. **危险确认弹层（新建共享 `AbandonSessionSheet` / 复用 `Sheet` + `useModalLayer`）**：调用 `previewAbandonSession()` 展示练习类型、来源词本（含已删状态）、开始日期、真实已答/已评分数量（区别于游标位置，绝不展示用户错误输入）、剩余待办数、明确承诺「已完成记录与学习状态会保留」及「放弃后无法继续原轮次」；默认聚焦安全「取消/关闭」，支持 `busy` 保护、同事件循环防双击、`preview-changed` 自动刷新重核、`already-abandoned`/`already-completed` 平滑收口、`generation-changed` 最高终态锁定与 `generation-unavailable` 只读重核，取消/关闭/预览严格零写入。
+  4. **8C-1 拼写状态重置受阻引导（`SpellingResetSheet.tsx`）**：当 `blockingActiveSessions.length > 0` 时提供受控引导（或直接跳转/展开受阻拼写轮次管理入口），用户主动逐个确认放弃全部受阻活跃拼写轮次后返回重新核对并解除 8C-1 阻断（同一词被多轮次引用时须逐个确认，不静默批量放弃）。
+  5. **旧页面/深链接、避免误触与视觉验收**：继续复用 8C-2a 已落地的「本轮拼写已放弃 / 本轮巩固已放弃」安全兜底与历史只读回顾；将放弃入口置于二级管理/明确危险操作区避免与普通退出误触；不提供删除历史记录功能、不改动背诵轮次、不新增主题或修改全局导航；交付 5 视口（320–1440px）与深色模式截图及双端生产 PWA E2E（含 CE-19 / CE-20 界面专属并发场景）。
+
+
 
 
 
