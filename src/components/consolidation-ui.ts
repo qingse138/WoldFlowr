@@ -29,6 +29,7 @@ export function describeConsolidationError(error: unknown): string {
       case 'book-changed': return '当前单词本已切换，请核对词本后重新发起练习。';
       case 'study-date-changed': return '已进入新的学习日，请核对今日候选后重新发起练习。';
       case 'round-active': return '请先完成当前轮次。';
+      case 'round-abandoned': return '该巩固轮次已放弃，请从今日巩固重新开始新轮次。';
       case 'stale-operation': return '本轮进度已变化，请重新读取断点。';
       case 'request-conflict': return '该请求已用于另一轮练习，请重新发起。';
       case 'invalid-input': return '巩固请求无效，请重新打开今日巩固。';

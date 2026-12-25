@@ -179,7 +179,7 @@ function ConsolidationRound({ id }: { id: string }) {
   const refreshState: StudyRefreshState = view
     ? view.state === 'ready' || view.state === 'awaiting-continuation' || view.state === 'no-pending-words'
       ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
-      : view.state === 'completed' || view.state === 'book-deleted'
+      : view.state === 'completed' || view.state === 'abandoned' || view.state === 'book-deleted'
         ? { status: 'ready', studyDate: view.currentStudyDate }
         : { status: 'unmatched' }
     : readError
@@ -211,9 +211,11 @@ function ConsolidationRound({ id }: { id: string }) {
     : 0;
   const headerProgress = isReady
     ? `剩余 ${formatCount(view.session.pending.length)} / ${formatCount(view.session.snapshot.length)} 词`
-    : view?.state === 'completed' || view?.state === 'book-deleted'
-      ? '巩固总结'
-      : '今日巩固';
+    : view?.state === 'abandoned'
+      ? '已放弃的巩固轮次'
+      : view?.state === 'completed' || view?.state === 'book-deleted'
+        ? '巩固总结'
+        : '今日巩固';
 
   return (
     <div className={styles.workspace}>
@@ -250,7 +252,7 @@ function ConsolidationRound({ id }: { id: string }) {
         {!view && (readError
           ? <Button variant="secondary" busy={busy} onClick={() => void refresh()}>重新读取断点</Button>
           : <p role="status" className={styles.loadingWrap}>正在读取巩固断点…</p>)}
-        {view && view.state !== 'completed' && <>
+        {view && view.state !== 'completed' && view.state !== 'abandoned' && <>
           <p className={styles.remainingRow}>
             {view.session.studyDate} · {selectionLabels[view.session.selection]} · {orderLabels[view.session.order]}
           </p>
@@ -258,6 +260,19 @@ function ConsolidationRound({ id }: { id: string }) {
             <InlineMessage tone="info">正在续练往日轮次。新评分计入 {view.currentStudyDate}。</InlineMessage>
           )}
         </>}
+        {view?.state === 'abandoned' && (
+          <Card className={styles.stateCard}>
+            <h2 className={styles.stateTitle}>本轮巩固已放弃</h2>
+            <p className={styles.remainingRow}>
+              {view.session.studyDate} · {selectionLabels[view.session.selection]} · {orderLabels[view.session.order]}
+            </p>
+            <InlineMessage tone="info">
+              该巩固轮次已结束，无法继续评分。放弃前已提交的评分与历史记录均已完整保留。
+            </InlineMessage>
+            <Button variant="secondary" fullWidth onClick={exit}>返回今日巩固</Button>
+            <Button variant="plain" fullWidth onClick={() => void navigate('/')}>返回首页</Button>
+          </Card>
+        )}
         {view?.state === 'ready' && <ConsolidationPresentation
           key={view.current.operationId}
           view={view}

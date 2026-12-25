@@ -319,7 +319,7 @@ function SpellingRound({ id }: { id: string }) {
       const nextPendingReconciliation =
         next.view.state === 'completed' && next.summary?.session.status === 'active';
       const nextSummaryVisible = Boolean(!nextFeedback && next.summary && !nextPendingReconciliation);
-      if (nextSummaryVisible || listOpenRef.current) {
+      if (nextSummaryVisible || next.view.state === 'abandoned' || listOpenRef.current) {
         const reviewSeq = ++reviewSequence.current;
         reviewLoadingRef.current = true;
         reviewErrorRef.current = null;
@@ -367,7 +367,7 @@ function SpellingRound({ id }: { id: string }) {
   const refreshState: StudyRefreshState = view
     ? view.state === 'ready' || view.state === 'quota-reached' || view.state === 'completed'
       ? { status: 'ready', wordbookId: view.session.wordbookId, studyDate: view.currentStudyDate }
-      : view.state === 'book-deleted'
+      : view.state === 'book-deleted' || view.state === 'abandoned'
         ? { status: 'ready', studyDate: view.currentStudyDate }
         : { status: 'unmatched' }
     : readError
@@ -468,7 +468,7 @@ function SpellingRound({ id }: { id: string }) {
   }
 
   function exit() {
-    if (!view || readError || expired) {
+    if (!view || view.state === 'abandoned' || readError || expired) {
       backToSetup();
       return;
     }
@@ -479,8 +479,9 @@ function SpellingRound({ id }: { id: string }) {
   }
 
   const summary = snapshot?.summary;
+  const isAbandoned = view?.state === 'abandoned';
   const pendingReconciliation = view?.state === 'completed' && summary?.session.status === 'active';
-  const isSummaryVisible = Boolean(!shownFeedback && summary && !pendingReconciliation);
+  const isSummaryVisible = Boolean(!shownFeedback && summary && !pendingReconciliation && !isAbandoned);
   const completionLabel = view?.state === 'completed' ? '查看总结' : '继续下一题';
   const staleNotice = notice?.kind === 'conflict';
 
@@ -604,9 +605,11 @@ function SpellingRound({ id }: { id: string }) {
   }
 
   const progressText = view
-    ? isSummaryVisible
-      ? '拼写总结'
-      : `${Math.min(view.session.position + Number(view.state === 'ready' && !shownFeedback), view.session.queue.length)} / ${view.session.queue.length} 题`
+    ? isAbandoned
+      ? '已放弃的拼写轮次'
+      : isSummaryVisible
+        ? '拼写总结'
+        : `${Math.min(view.session.position + Number(view.state === 'ready' && !shownFeedback), view.session.queue.length)} / ${view.session.queue.length} 题`
     : '拼写练习';
 
   const mistakes = roundReview?.mistakes ?? [];
@@ -658,11 +661,30 @@ function SpellingRound({ id }: { id: string }) {
       </>}
       {expired && <Button onClick={reopenSpellingHome}>重新打开首页</Button>}
       {!view && reading && !readError && <p className={practice.loadingWrap} role="status">正在读取拼写断点…</p>}
-      {view && <section className={practice.progressSection} aria-label="本轮拼写进度">
+      {view && !isAbandoned && <section className={practice.progressSection} aria-label="本轮拼写进度">
         <ProgressBar value={view.session.position} max={view.session.queue.length} label="本轮拼写进度" />
         {view.state !== 'completed' && view.session.studyDate !== view.currentStudyDate &&
           <InlineMessage tone="info">正在续练 {view.session.studyDate} 的轮次。新评分计入 {view.currentStudyDate}。</InlineMessage>}
       </section>}
+      {!shownFeedback && isAbandoned && summary && <Card className={styles.stack}>
+        <h2 className={styles.heading}>本轮拼写已放弃</h2>
+        <InlineMessage tone="info">
+          该拼写轮次已结束，无法继续作答。放弃前已提交的评分与历史记录均已完整保留。
+        </InlineMessage>
+        {summary.scoredCount > 0 ? (
+          <>
+            <p>已真实评分 {summary.scoredCount} 题 · {summary.uniqueWordCount} 个不同单词</p>
+            <p>正确率 {formatSpellingAccuracy(summary.accuracy, summary.correctCount, summary.scoredCount)}
+              {' · '}有效用时 {formatDuration(summary.activeDurationMs)}</p>
+          </>
+        ) : (
+          <p>本轮在放弃前尚未提交任何评分记录。</p>
+        )}
+        <div className={styles.actions}>
+          <Button variant="secondary" disabled={blocked} onClick={() => backToSetup()}>返回拼写</Button>
+          <Button variant="plain" disabled={blocked} onClick={() => void navigate('/')}>返回首页</Button>
+        </div>
+      </Card>}
       {shownFeedback ? <SpellingAnswerFeedback key={shownFeedback.review.id}
         result={shownFeedback} disabled={blocked} nextLabel={completionLabel} onNext={continueAfterFeedback} />
         : !(notice?.kind === 'saved' && notice.submitsAnswer) && view?.state === 'ready' && <SpellingQuestionCard key={view.current.operationId}

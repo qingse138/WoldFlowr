@@ -3,6 +3,7 @@ import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
 import { trackAppWrite } from '../lib/app-writes';
 import { createSignatureHasher } from '../lib/export-format';
+import { isSpellingSessionActive } from '../lib/session-state';
 import { createWordId, getWordSpelling } from '../lib/word-identity';
 import type { SpellingCard, Wordbook, WordbookId, WordId } from '../types';
 import type {
@@ -341,7 +342,7 @@ async function readSpellingResetSnapshot(
 
     const sessionMeta: Array<{ impact: SpellingResetActiveSessionImpact; updatedAt: number }> = [];
     for (const session of activeSessions) {
-      if (session.mode !== 'spelling' || session.status !== 'active') continue;
+      if (session.mode !== 'spelling' || !isSpellingSessionActive(session)) continue;
       const sessionBook = liveBooks.get(session.wordbookId);
       if (!sessionBook) continue;
 

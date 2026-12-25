@@ -5,6 +5,11 @@ import { trackAppWrite } from '../lib/app-writes';
 import { now } from '../lib/clock';
 import { consolidationOperationId } from '../lib/consolidation-policy';
 import { consolidationGap, maxRecallPresentationMs } from '../lib/recall-policy';
+import {
+  isConsolidationSessionAbandoned,
+  isConsolidationSessionActive,
+  isConsolidationSessionCompleted,
+} from '../lib/session-state';
 import { studyDateAt } from '../lib/study-day';
 import { getWordSpelling } from '../lib/word-identity';
 import type { AppSettings, RecallRating, StudyDate, Timestamp, WordbookId, WordId } from '../types';
@@ -39,7 +44,7 @@ export type ConsolidationView = {
 } & (
   | { state: 'ready'; current: ConsolidationQueueItem & { word: string; operationId: string } }
   | { state: 'awaiting-continuation'; current: null; continuationOperationId: string }
-  | { state: 'completed' | 'no-pending-words' | 'book-changed' | 'book-deleted'; current: null }
+  | { state: 'completed' | 'abandoned' | 'no-pending-words' | 'book-changed' | 'book-deleted'; current: null }
 );
 
 export interface ConsolidationRoundWordItem {
@@ -159,7 +164,8 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
   async function inspect(session: ConsolidationSession, settings: AppSettings, studyDate: StudyDate,
       generation: DataGeneration): Promise<ConsolidationView> {
     const base = { session, currentStudyDate: studyDate, generation };
-    if (session.completedAt !== null) return { ...base, state: 'completed', current: null };
+    if (isConsolidationSessionCompleted(session)) return { ...base, state: 'completed', current: null };
+    if (isConsolidationSessionAbandoned(session)) return { ...base, state: 'abandoned', current: null };
     if (!await database.wordbooks.get(session.wordbookId)) return { ...base, state: 'book-deleted', current: null };
     if (settings.activeWordbookId !== session.wordbookId) return { ...base, state: 'book-changed', current: null };
 
@@ -230,7 +236,7 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
       if (activeWordbookId === null) return [];
       return database.consolidationSessions.where('[wordbookId+studyDate+updatedAt]')
         .between([activeWordbookId, '', Dexie.minKey], [activeWordbookId, '\uffff', Dexie.maxKey], true, true)
-        .reverse().filter(row => row.completedAt === null).toArray();
+        .reverse().filter(row => isConsolidationSessionActive(row)).toArray();
     });
 
   const resumeConsolidationSession = trackAppWrite((id: string, generation: DataGeneration, continueOperationId?: string) =>
@@ -318,7 +324,8 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
         const summaries = await readWordSummaries(database, uniqueWordIds);
         const pendingSet = new Set(session.pending);
         const repeatingSet = new Set(session.repeating);
-        const currentWordId = session.completedAt === null ? (session.pending[0] ?? null) : null;
+        const activeSession = isConsolidationSessionActive(session);
+        const currentWordId = activeSession ? (session.pending[0] ?? null) : null;
 
         const ratings: ConsolidationRoundRatingItem[] = history.map(row => ({
           id: row.id,
@@ -370,8 +377,8 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
             latestRating: agg.latestRating,
             ratings: agg.ratings,
             lastRatedAt: agg.lastRatedAt,
-            inPending: session.completedAt === null && pendingSet.has(wordId),
-            isRepeating: session.completedAt === null && repeatingSet.has(wordId),
+            inPending: activeSession && pendingSet.has(wordId),
+            isRepeating: activeSession && repeatingSet.has(wordId),
             isCurrent: currentWordId === wordId,
           };
         });
@@ -395,7 +402,8 @@ export function createConsolidationService(database: WordFlowDatabase, clock = n
       const request = await readStartRequest(key);
       if (request?.prior && request.prior.id !== request.id) throw new ConsolidationError('request-conflict');
       const previous = await requireSession(id);
-      if (previous.completedAt === null) throw new ConsolidationError('round-active');
+      if (isConsolidationSessionAbandoned(previous)) throw new ConsolidationError('round-abandoned');
+      if (!isConsolidationSessionCompleted(previous)) throw new ConsolidationError('round-active');
       return start(previous, generation, request);
     });
   });
