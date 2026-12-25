@@ -102,7 +102,7 @@ describe('8C-2b Practice Abandon, 8C-1 Reset Linkage, Abandoned History & Nested
   beforeEach(async () => {
     vi.restoreAllMocks();
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-12-25T10:00:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 0, 0));
     await resetDb();
   });
 
@@ -119,7 +119,7 @@ describe('8C-2b Practice Abandon, 8C-1 Reset Linkage, Abandoned History & Nested
     await importWords(book.id, ['apple', 'banana'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     const sp = await startSpellingSession(
       { requestId: createSpellingRequestId(), wordbookId: book.id, studyDate: today, prompt: 'translation', selection: 'manual', wordIds: [apple, banana] },
@@ -190,7 +190,7 @@ describe('8C-2b Practice Abandon, 8C-1 Reset Linkage, Abandoned History & Nested
     await importWords(book.id, ['apple', 'banana'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     const recall = await startSelectedRecallSession(book.id, [apple, banana], 0);
     if (recall?.state === 'ready') {
@@ -261,7 +261,7 @@ describe('8C-2b Practice Abandon, 8C-1 Reset Linkage, Abandoned History & Nested
     await importWords(bookB.id, ['apple'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     // Give apple a spelling card first
     const init = await startSpellingSession(
@@ -369,7 +369,7 @@ describe('8C-2b Practice Abandon, 8C-1 Reset Linkage, Abandoned History & Nested
     const banana = createWordId('banana');
     const cherry = createWordId('cherry');
     const date = createWordId('date');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     // Start translation spelling with [apple, banana, cherry, date]
     // Note: banana has no translation so let's start dictation or add translation first then clear it
@@ -485,7 +485,7 @@ describe('8C-2b Practice Abandon, 8C-1 Reset Linkage, Abandoned History & Nested
     await importWords(book.id, ['apple', 'banana'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     // Give apple a spelling card and an active blocking spelling session
     const init = await startSpellingSession(
@@ -560,7 +560,7 @@ describe('8C-2b Practice Abandon, 8C-1 Reset Linkage, Abandoned History & Nested
     await importWords(book.id, ['apple', 'banana'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     // Start an active spelling round with [apple, banana, apple] (or answer apple once so it's in 已答 AND still appears later in queue!)
     // Actually: create a session with queue [apple, apple] directly or [apple, banana] where we also verify apple in queue
@@ -618,7 +618,7 @@ describe('8C-2b Practice Abandon, 8C-1 Reset Linkage, Abandoned History & Nested
     await importWords(book.id, ['apple', 'banana'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     // Build spelling cards for both words
     const init = await startSpellingSession(

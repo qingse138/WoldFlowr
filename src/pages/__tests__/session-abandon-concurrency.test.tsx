@@ -102,7 +102,7 @@ describe('8C-2b Dangerous Confirmation Concurrency, Generation Isolation & Post-
   beforeEach(async () => {
     vi.restoreAllMocks();
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-12-25T10:00:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 0, 0));
     await resetDb();
   });
 
@@ -117,7 +117,7 @@ describe('8C-2b Dangerous Confirmation Concurrency, Generation Isolation & Post-
     await saveCustomWord({ word: 'apple', translation: '苹果', definition: '', phonetic: '', partOfSpeech: '' }, undefined, 0);
     await importWords(book.id, ['apple'], undefined, 0);
     const apple = createWordId('apple');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     await startSpellingSession(
       { requestId: createSpellingRequestId(), wordbookId: book.id, studyDate: today, prompt: 'dictation', selection: 'manual', wordIds: [apple] },
@@ -180,19 +180,19 @@ describe('8C-2b Dangerous Confirmation Concurrency, Generation Isolation & Post-
     await importWords(book.id, ['apple', 'banana'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
-    vi.setSystemTime(new Date('2026-12-25T10:00:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 0, 0));
     const s1 = await startSpellingSession(
       { requestId: createSpellingRequestId(), wordbookId: book.id, studyDate: today, prompt: 'dictation', selection: 'manual', wordIds: [apple, banana] },
       0,
     );
-    vi.setSystemTime(new Date('2026-12-25T10:01:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 1, 0));
     const s2 = await startSpellingSession(
       { requestId: createSpellingRequestId(), wordbookId: book.id, studyDate: today, prompt: 'dictation', selection: 'manual', wordIds: [apple] },
       0,
     );
-    vi.setSystemTime(new Date('2026-12-25T10:02:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 2, 0));
     const s3 = await startSpellingSession(
       { requestId: createSpellingRequestId(), wordbookId: book.id, studyDate: today, prompt: 'dictation', selection: 'manual', wordIds: [banana] },
       0,
@@ -260,7 +260,7 @@ describe('8C-2b Dangerous Confirmation Concurrency, Generation Isolation & Post-
       { kind: 'spelling', sessionId: s3.session.id, confirmation: externalPrev.confirmation, confirmed: true },
       0,
     );
-    vi.setSystemTime(new Date('2026-12-25T10:05:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 5, 0));
     const beforeS3Confirm = await snapshotDb();
     fireEvent.click(within(dialog3).getByRole('button', { name: '确认放弃' }));
     await within(dialog3).findByText(/该轮次已被放弃，未重复执行写入/);
@@ -279,7 +279,7 @@ describe('8C-2b Dangerous Confirmation Concurrency, Generation Isolation & Post-
     await importWords(book.id, ['apple', 'banana'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     // Start spelling session with [apple, banana]
     await startSpellingSession(
@@ -337,7 +337,7 @@ describe('8C-2b Dangerous Confirmation Concurrency, Generation Isolation & Post-
     await saveCustomWord({ word: 'apple', translation: '苹果', definition: '', phonetic: '', partOfSpeech: '' }, undefined, 0);
     await importWords(book.id, ['apple'], undefined, 0);
     const apple = createWordId('apple');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     await startSpellingSession(
       { requestId: createSpellingRequestId(), wordbookId: book.id, studyDate: today, prompt: 'dictation', selection: 'manual', wordIds: [apple] },
@@ -388,7 +388,7 @@ describe('8C-2b Dangerous Confirmation Concurrency, Generation Isolation & Post-
     const apple = createWordId('apple');
     const banana = createWordId('banana');
     const cherry = createWordId('cherry');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     const s1 = await startSpellingSession(
       { requestId: createSpellingRequestId(), wordbookId: book.id, studyDate: today, prompt: 'dictation', selection: 'manual', wordIds: [apple] },

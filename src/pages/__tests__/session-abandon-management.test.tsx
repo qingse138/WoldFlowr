@@ -117,7 +117,7 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
   beforeEach(async () => {
     vi.restoreAllMocks();
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-12-25T10:00:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 0, 0));
     await resetDb();
   });
 
@@ -130,7 +130,7 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
   it('CE-1, CE-2, CE-4, CE-6: spelling management lists active, non-active, past, deleted, no-pending, quota-reached, allWordbooks & legacy sessions; open/cancel/Escape are strictly zero-write', async () => {
     const day1 = '2026-12-24';
     const day2 = '2026-12-25';
-    vi.setSystemTime(new Date('2026-12-24T10:00:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 24, 10, 0, 0));
 
     const bookA = await createWordbook('主词本A', 0);
     const bookB = await createWordbook('副词本B', 0);
@@ -177,7 +177,7 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
     await deleteWordbook(bookDel.id, 0);
 
     // Advance to day2 on bookA
-    vi.setSystemTime(new Date('2026-12-25T10:00:00+08:00'));
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 0, 0));
     await setActiveWordbook(bookA.id, 0);
 
     // Quota-reached daily session (target=1, complete 1 word via another daily session or score 1 of 2)
@@ -220,8 +220,8 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
       position: 1, // position=1 with 0 spellingReviews -> MUST show 0 real scored, NOT 1!
       status: 'active',
       completedAt: null,
-      startedAt: +new Date('2026-12-24T09:00:00+08:00'),
-      updatedAt: +new Date('2026-12-24T09:05:00+08:00'),
+      startedAt: +new Date(2026, 11, 24, 9, 0, 0),
+      updatedAt: +new Date(2026, 11, 24, 9, 5, 0),
       activeDurationMs: 0,
     };
     await db.learningSessions.add(legacySession);
@@ -306,7 +306,7 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
     await saveCustomWord({ word: 'apple', translation: '苹果', definition: '', phonetic: '', partOfSpeech: '' }, undefined, 0);
     await importWords(book.id, ['apple'], undefined, 0);
     const apple = createWordId('apple');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     const recall = await startSelectedRecallSession(book.id, [apple], 0);
     if (recall?.state === 'ready') {
@@ -346,7 +346,7 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
     await saveCustomWord({ word: 'apple', translation: '苹果', definition: '', phonetic: '', partOfSpeech: '' }, undefined, 0);
     await importWords(book.id, ['apple'], undefined, 0);
     const apple = createWordId('apple');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     const recall = await startSelectedRecallSession(book.id, [apple], 0);
     if (recall?.state === 'ready') {
@@ -386,7 +386,7 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
     await importWords(book.id, ['apple', 'banana'], undefined, 0);
     const apple = createWordId('apple');
     const banana = createWordId('banana');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     const sA = await startSpellingSession(
       { requestId: createSpellingRequestId(), wordbookId: book.id, studyDate: today, prompt: 'dictation', selection: 'manual', wordIds: [apple] },
@@ -482,7 +482,7 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
     await saveCustomWord({ word: 'apple', translation: '苹果', definition: '', phonetic: '', partOfSpeech: '' }, undefined, 0);
     await importWords(book.id, ['apple'], undefined, 0);
     const apple = createWordId('apple');
-    const today = studyDateAt(new Date('2026-12-25T10:00:00+08:00'));
+    const today = studyDateAt(new Date());
 
     const bulkSessions: LearningSession[] = [];
     for (let i = 0; i < 45; i++) {
