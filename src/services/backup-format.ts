@@ -146,7 +146,8 @@ function session(value: unknown) {
   }
   if (row.status === 'abandoned') {
     return row.completedAt === null && Object.hasOwn(row, 'abandonedAt') &&
-      row.abandonedAt === row.updatedAt && row.position < row.queue.length;
+      row.abandonedAt === row.updatedAt && row.abandonedAt >= row.startedAt &&
+      row.position < row.queue.length;
   }
   if (Object.hasOwn(row, 'abandonedAt')) return false;
   return row.status === 'active'
@@ -260,7 +261,12 @@ function validateConsolidation(tables: BackupTables) {
     const repeating = new Set(session.repeating);
     const isAbandoned = Object.hasOwn(session, 'abandonedAt');
     const invalidTerminal = isAbandoned
-      ? session.completedAt !== null || session.abandonedAt !== session.updatedAt || !pending.size || session.continuedWordId !== null
+      ? session.completedAt !== null ||
+        session.abandonedAt === undefined ||
+        session.abandonedAt !== session.updatedAt ||
+        session.abandonedAt < session.startedAt ||
+        !pending.size ||
+        session.continuedWordId !== null
       : session.completedAt === null
         ? !pending.size
         : pending.size > 0 || session.completedAt !== session.updatedAt;

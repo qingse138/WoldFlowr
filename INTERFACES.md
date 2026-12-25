@@ -454,25 +454,29 @@ getSpellingStatistics(options?: SpellingStatisticsOptions): Promise<SpellingStat
 从 `src/services/session-abandon.ts` 导入公共服务与 `SessionAbandonError`，从 `src/types/session-abandon.ts` 导入全部输入输出类型。本批仅交付数据基础设施与核心业务服务，不涉及背诵轮次放弃；正式管理界面与危险确认弹层留待 8C-2b。
 
 ```ts
-listUnfinishedSpellingSessions(): Promise<UnfinishedSpellingSessionList>
-listUnfinishedConsolidationSessions(): Promise<UnfinishedConsolidationSessionList>
+listUnfinishedSpellingSessions(expectedGeneration?: DataGeneration): Promise<UnfinishedSpellingSessionList>
+listUnfinishedConsolidationSessions(expectedGeneration?: DataGeneration): Promise<UnfinishedConsolidationSessionList>
 previewAbandonSession(request: AbandonSessionPreviewRequest): Promise<AbandonSessionPreview>
-abandonSpellingSession(input: ConfirmAbandonSessionInput, generation?: DataGeneration): Promise<AbandonSessionResult>
-abandonConsolidationSession(input: ConfirmAbandonSessionInput, generation?: DataGeneration): Promise<AbandonSessionResult>
+abandonSpellingSession(input: ConfirmAbandonSessionInput, generation: DataGeneration): Promise<AbandonSessionResult>
+abandonConsolidationSession(input: ConfirmAbandonSessionInput, generation: DataGeneration): Promise<AbandonSessionResult>
 createSessionAbandonService(database: WordFlowDatabase, clock?: () => Date)
 ```
 
+- **异步错误契约与必填代次**：全部五个公共异步函数（含三个只读查询/预览函数与两个写函数）均统一返回 Promise，参数非法时以 rejected Promise 拒绝（绝不在调用表达式阶段同步抛错，确保 `.catch()` 与 `Promise.all` 可可靠捕获）。`listUnfinishedSpellingSessions`、`listUnfinishedConsolidationSessions` 支持可选 `expectedGeneration?: DataGeneration`；`abandonSpellingSession` 与 `abandonConsolidationSession` 的 `generation: DataGeneration` 为**必填**非负安全整数，省略、`undefined`、`null` 或非法数值均拒绝为 `SessionAbandonError('invalid-input')`。
 - **未完成轮次只读查询（`listUnfinishedSpellingSessions` / `listUnfinishedConsolidationSessions`）**：在单一只读事务内读取真实持久化活跃轮次（拼写基于 `[mode+scope+status]` 索引排除自然完成与已放弃；巩固读取 `completedAt === null && abandonedAt === undefined`），覆盖当前词本、非当前词本、已删除词本、历史学习日、额度耗尽、临时移出成员及 `awaiting-continuation` / `no-pending-words` 等全部不可直接续练的残留断点。零写入，绝不自动完成、裁剪或修复任何轮次。
   - 真实已答/已评分计数来自持久化 `spellingReviews`（`[sessionId+reviewedAt]` 索引）与 `consolidationRatings`（`[sessionId+position]` 索引），明确区分 `scoredCount`（真实评分次数）、`uniqueAnsweredCount` / `uniqueScoredWordCount`（唯一词数）、`remainingCount`（持久剩余队列数）与 `actionableRemainingCount`（当前可立即作答剩余数），绝不使用 `position` 冒充真实已答数，绝不暴露用户原始拼写输入 `submission.answer`。
-- **放弃影响只读预览（`previewAbandonSession`）**：在单一只读事务内校验输入、持久代次（支持可选 `expectedGeneration`）及轮次状态，返回完整展示信息、当前 `generation` 与加固的结构化快照签名 `confirmation`（长度前缀 64 位无歧义哈希，完整绑定 `sessionId`、`kind`、来源词本身份/存在状态/名称、完整有序 `queue` 或 `snapshot`/`pending`/`repeating` 目标集合、持久游标 `position`、`lastWordId`、提示状态 `hintsUsed`、继续状态 `continuedWordId`、累计时长 `activeDurationMs` 及实际持久化评分/巩固明细；排除纯展示性的 `activeWordbookId`、时钟/`currentStudyDate` 及无关业务记录，防止无意义冲突）。零写入。
-- **原子放弃写入（`abandonSpellingSession` / `abandonConsolidationSession`）**：包裹在 `trackAppWrite` 与 `runDataWrite` 中，要求显式 `confirmed: true`、匹配的 `kind`、非空 `sessionId`、有效 `confirmation` 与预览绑定的 `generation`。在单一原子写事务内严格按以下错误优先级核验：
-  1. 非法参数（非对象、空白/非法 `sessionId`、`kind` 与函数不匹配、`confirmed !== true`、空白 `confirmation`、非法非负安全整数 `generation`）→ `SessionAbandonError('invalid-input' | 'confirmation-required')`；
+- **放弃影响只读预览（`previewAbandonSession`）**：在单一只读事务内校验输入、持久代次（支持可选 `expectedGeneration`）及轮次状态，返回完整展示信息、当前 `generation` 与加固的 64 位无歧义结构化快照签名 `confirmation`：
+  - **代次绑定**：`confirmation` 显式纳入持久 `generation`（预览采用只读事务实际读取的代次，写事务采用经 `runDataWrite` 核实后的代次），同结构全量恢复后即使业务字段完全一致，旧 `confirmation` 配合新 `generation` 亦必须失效（`preview-changed`）。
+  - **完整待办资格绑定**：预览与写事务在同一事务内复用一致的有效资格计算——拼写 `wordbook` 作用域核实来源词本 `wordbookMembers`，`allWordbooks` 作用域加载完整现存词本范围核实任一现存词本成员资格（与 `listUnfinishedSpellingSessions` 及 `getSpellingSession` 保持一致；来源词本已删则 `book-deleted`），`daily` 拼写另对持久剩余有效目标绑定各自当前持久化 `SpellingCard` 状态；巩固核实 `pending` 在来源词本的成员存在性及关联 `recallCards.firstLearnedAt === snapshot.firstLearnedAt`。
+  - **排除无意义噪声**：排除纯展示性的 `activeWordbookId`、自然时钟推进、自然跨学习日、无关词条成员增删、无关词本修改、无关评分、单纯因时间自然到期产生的候选变化及 `dailyPlans` 目标调整，避免无意义冲突。纯只读零写入。
+- **原子放弃写入（`abandonSpellingSession` / `abandonConsolidationSession`）**：包裹在 `trackAppWrite` 与 `runDataWrite` 中，要求显式 `confirmed: true`、匹配的 `kind`、非空 `sessionId`、有效 `confirmation` 与预览绑定的必填 `generation`。拼写写事务锁定 `wordbooks`、`wordbookMembers`、`spellingCards`、`learningSessions`、`spellingReviews`（及 `runtimeState`）；巩固写事务锁定 `wordbooks`、`wordbookMembers`、`recallCards`、`consolidationSessions`、`consolidationRatings`（及 `runtimeState`）。在单一原子写事务内严格按以下错误优先级核验：
+  1. 非法参数（非对象、空白/非法 `sessionId`、`kind` 与函数不匹配、`confirmed !== true`、空白 `confirmation`、省略或非法非负安全整数 `generation`）→ `SessionAbandonError('invalid-input' | 'confirmation-required')`；
   2. 持久代次变化或不可读 → `DataGenerationError('generation-changed' | 'generation-unavailable')`（绝不把代次不可读误报为已恢复）；
   3. 轮次不存在或拼写入口命中背诵会话 → `SessionAbandonError('session-not-found')`；
   4. 已自然完成 → `SessionAbandonError('already-completed')`；
   5. 已经放弃 → `SessionAbandonError('already-abandoned')`（零写入，保留首次 `abandonedAt`，绝不二次写入或伪造成功结果）；
-  6. 预览后轮次进度/队列/目标身份/评分/提示/来源词本变化或伪造/串用确认快照 → `SessionAbandonError('preview-changed')`；
-  7. 校验通过后仅更新目标轮次单条记录（拼写：`status: 'abandoned', completedAt: null, abandonedAt: now, updatedAt: now`，存在 `spelling` 时清空 `hintsUsed: []`，无 `spelling` 保持省略，保留原 `queue`/`position`/`startedAt`/`activeDurationMs`/`spelling.request`；巩固：`completedAt: null, abandonedAt: now, updatedAt: now, continuedWordId: null`，保留 `snapshot`/`pending`/`repeating`/`position`/`lastWordId`/`activeDurationMs`）。
+  6. 预览后代次跨快照复用、进度/队列/有序有效待办资格/评分/提示/来源词本变化或伪造/串用确认快照 → `SessionAbandonError('preview-changed')`；
+  7. 校验通过后按 `max(clock(), startedAt, updatedAt, 本轮已提交评分/巩固最大时间戳)` 生成合法 `abandonedAt`（时钟返回非合法日期/时间戳时以 `invalid-input` 拒绝且零写入），仅更新目标轮次单条记录（拼写：`status: 'abandoned', completedAt: null, abandonedAt, updatedAt: abandonedAt`，存在 `spelling` 时清空 `hintsUsed: []`，无 `spelling` 保持省略，保留原 `queue`/`position`/`startedAt`/`activeDurationMs`/`spelling.request`；巩固：`completedAt: null, abandonedAt, updatedAt: abandonedAt, continuedWordId: null`，保留 `snapshot`/`pending`/`repeating`/`position`/`lastWordId`/`activeDurationMs`）。
 - **13 表零副作用隔离**：合法放弃除目标轮次单条记录外，严禁修改 `spellingCards`、`spellingReviews`、`recallCards`、`recallReviews`、`consolidationRatings`、`dailyPlans`、`wordNotes`、`settings`、`wordbooks`、`wordbookMembers`、`customWords`、其他轮次记录及 `runtimeState4.generation`；任何事务故障整笔回滚。
 - **`SessionAbandonError.code`**：`'invalid-input'`、`'confirmation-required'`、`'session-not-found'`、`'already-completed'`、`'already-abandoned'`、`'preview-changed'`。
 

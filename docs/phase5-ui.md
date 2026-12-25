@@ -769,6 +769,18 @@
   4. **8C-1 拼写状态重置受阻引导（`SpellingResetSheet.tsx`）**：当 `blockingActiveSessions.length > 0` 时提供受控引导（或直接跳转/展开受阻拼写轮次管理入口），用户主动逐个确认放弃全部受阻活跃拼写轮次后返回重新核对并解除 8C-1 阻断（同一词被多轮次引用时须逐个确认，不静默批量放弃）。
   5. **旧页面/深链接、避免误触与视觉验收**：继续复用 8C-2a 已落地的「本轮拼写已放弃 / 本轮巩固已放弃」安全兜底与历史只读回顾；将放弃入口置于二级管理/明确危险操作区避免与普通退出误触；不提供删除历史记录功能、不改动背诵轮次、不新增主题或修改全局导航；交付 5 视口（320–1440px）与深色模式截图及双端生产 PWA E2E（含 CE-19 / CE-20 界面专属并发场景）。
 
+### PR #28 首轮最小定向修复（P1-1 / P2-1 / P2-2 / P2-3 / P3-1 / P3-2）
+
+- **修复基线**：`bc48bc192860c34b10569dc2546f16540def6edd`（初审远端 CI `51726458925`：`test-and-build` 72 文件 589/589 通过；`pwa-browser` 139 通过 / 13 跳过，其中 4 项为未注入 `WORDFLOW_7906C4A_DIST` 的 `7906c4a` 跨构建用例，本地开发与 Carbon 独立审查双端均 8/8 通过；其余 9 项为既有历史归档跳过）。
+- **核心修复要点**：
+  - **P1-1（NB-21）**：两套放弃确认凭证 `confirmation` 均显式绑定持久 `generation`，全量恢复同数据后旧凭证配合新代次报 `preview-changed`、配合旧代次报 `generation-changed`，零写入。
+  - **P2-1（NB-13）**：写服务按 `max(clock(), startedAt, updatedAt, 本轮已提交评分/巩固最大时间戳)` 防止时间回拨并拒绝非法时钟；Backup v5 同步补齐 `abandonedAt >= startedAt` 校验（不改动 v1–v4 历史契约）。
+  - **P2-2（NB-25） & P2-3（NB-27）**：预览与写事务复用同一事务内有效资格计算，`wordbook` 核来源本成员、`allWordbooks` 加载全量现存词本与 `listUnfinishedSpellingSessions`/`getSpellingSession` 保持一致、`daily` 拼写另绑定有效剩余目标的持久化 `SpellingCard` 状态、巩固绑定成员存在与 `recallCard.firstLearnedAt` 匹配；排除 `activeWordbookId`、自然时钟/跨日、无关词条/词本/评分及 `dailyPlans` 目标调整。
+  - **P3-1**：三个只读公共函数统一改为 `async function`，非法参数一律返回 rejected Promise（`.catch()` 与 `Promise.all` 可捕获）；同步修正 `INTERFACES.md` 与 `generation` 必填说明。
+  - **P3-2**：新增 `database.test.ts` 2,001 单主键 + 4,001 复合主键真实多批迁移与第 2 批次失败回滚重试测试；登记 `primaryKeys()` 峰值、十万级游标分页优化、真机低存储升级与历史构建迁移常态化 CI 四项后续工程观察事项。
+- **验证结果**：3 次定向回归 **100/100 × 3**、4 套核心联合 **101/101**、3 次默认并行全量 `npm test` **72 文件 598/598 × 3**（`13.55s` / `13.88s` / `13.91s`）、`npm run build` 通过；Chromium + WebKit 双端生产 PWA **84 通过、0 失败、12 项历史归档跳过**（其中 `v4-migration-7906c4a.spec.ts` **8/8 零跳过**）。
+
+
 
 
 

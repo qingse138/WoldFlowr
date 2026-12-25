@@ -647,6 +647,157 @@ describe('WordFlow database', () => {
     expect(activeSpelling).toEqual(spelling);
   });
 
+  it('P3-2A: migrates 2,001 single-key and 4,001 compound-key v3 records across batches without loss, duplication, or truncation, and rolls back + retries on 2nd-batch failure', async () => {
+    const name = `WordFlow-p32-multibatch-${Math.random().toString(36).slice(2)}`;
+    const legacy = new Dexie(name);
+    const baseCustomCount = 2_001;
+    const baseMemberCount = 4_001;
+    const expectedBooks = [
+      { id: 'mb-book-a', name: '分批词本 A', createdAt: 100 },
+      { id: 'mb-book-b', name: '分批词本 B', createdAt: 200 },
+    ];
+    const expectedCustomWords = Array.from({ length: baseCustomCount }, (_, i) => {
+      const spelling = `batchword${String(i).padStart(4, '0')}`;
+      return {
+        id: createWordId(spelling),
+        word: spelling,
+        normalizedWord: spelling,
+        translation: `释义-${i}`,
+        ...(i % 3 === 0 ? { definition: undefined } : {}),
+        ...(i % 5 === 0 ? { phonetic: `/w${i}/` } : {}),
+      };
+    });
+    const expectedMembers = Array.from({ length: baseMemberCount }, (_, i) => {
+      const wordbookId = i < 2_001 ? 'mb-book-a' : 'mb-book-b';
+      const spelling = `memberword${String(i).padStart(4, '0')}`;
+      return {
+        wordbookId,
+        wordId: createWordId(spelling),
+        position: i,
+      };
+    });
+
+    try {
+      legacy.version(3).stores({ ...retiredV1, ...retiredV2, ...v3Stores, runtimeState3: 'id' });
+      await legacy.open();
+      await legacy.table('user3_wordbooks').bulkAdd(expectedBooks);
+      await legacy.table('user3_customWords').bulkAdd(expectedCustomWords);
+      await legacy.table('user3_wordbookMembers').bulkAdd(expectedMembers);
+      await legacy.table('runtimeState3').add({ id: 'generation', value: 19 });
+      legacy.close();
+
+      // 1. Fail during 2nd batch of user4_wordbookMembers (2,001st add call) -> full atomic rollback to intact v30
+      const nativeAdd = IDBObjectStore.prototype.add;
+      let memberAdds = 0;
+      const batch2Fail = vi.spyOn(IDBObjectStore.prototype, 'add').mockImplementation(function (this: IDBObjectStore, value, key) {
+        if (this.name === userStore('wordbookMembers')) {
+          memberAdds += 1;
+          if (memberAdds === 2_001) {
+            throw new DOMException('Simulated 2nd-batch copy failure', 'QuotaExceededError');
+          }
+        }
+        return nativeAdd.call(this, value, key);
+      });
+
+      const failedAttempt = new WordFlowDatabase(name);
+      failedAttempt.matchInstalledV3Schema();
+      try {
+        await expect(failedAttempt.open()).rejects.toMatchObject({ name: 'QuotaExceededError' });
+      } finally {
+        batch2Fail.mockRestore();
+        failedAttempt.close();
+      }
+      expect(memberAdds).toBe(2_001);
+
+      // Verify full atomic rollback: DB is still v30 with all 2,001 + 4,001 records and generation=19 intact
+      await expect(probeInstalledWorkspace(name)).resolves.toBe(30);
+      await legacy.open();
+      try {
+        expect(legacy.backendDB().version).toBe(30);
+        expect(await legacy.table('user3_customWords').count()).toBe(baseCustomCount);
+        expect(await legacy.table('user3_wordbookMembers').count()).toBe(baseMemberCount);
+        expect(await legacy.table('runtimeState3').get('generation')).toEqual({ id: 'generation', value: 19 });
+      } finally {
+        legacy.close();
+      }
+
+      // 2. Retry clean upgrade -> verify every single primary key, every record value, generation, and retired v3 stores
+      const migrated = new WordFlowDatabase(name);
+      migrated.matchInstalledV3Schema();
+      try {
+        await migrated.open();
+        expect(migrated.backendDB().version).toBe(40);
+        expect(await migrated.runtimeState.get('generation')).toEqual({ id: 'generation', value: 19 });
+
+        const migratedCustomKeys = await migrated.customWords.toCollection().primaryKeys();
+        const migratedCustomRows = await migrated.customWords.toArray();
+        expect(migratedCustomKeys).toHaveLength(baseCustomCount);
+        expect(new Set(migratedCustomKeys).size).toBe(baseCustomCount);
+        const expectedCustomById = new Map(expectedCustomWords.map(row => [row.id, row]));
+        for (const row of migratedCustomRows) {
+          expect(row).toEqual(expectedCustomById.get(row.id));
+        }
+
+        const migratedMemberKeys = await migrated.wordbookMembers.toCollection().primaryKeys();
+        const migratedMemberRows = await migrated.wordbookMembers.toArray();
+        expect(migratedMemberKeys).toHaveLength(baseMemberCount);
+        expect(new Set(migratedMemberKeys.map(k => JSON.stringify(k))).size).toBe(baseMemberCount);
+        const expectedMemberByKey = new Map(expectedMembers.map(row => [`${row.wordbookId}\0${row.wordId}`, row]));
+        for (const row of migratedMemberRows) {
+          expect(row).toEqual(expectedMemberByKey.get(`${row.wordbookId}\0${row.wordId}`));
+        }
+
+        // Retired v3 stores are empty and reject inline-key writes with DataError
+        const nativeDb = migrated.backendDB();
+        const checkTx = nativeDb.transaction(['user3_customWords', 'user3_wordbookMembers', 'runtimeState3'], 'readonly');
+        const c1 = await new Promise<number>((res, rej) => {
+          const r = checkTx.objectStore('user3_customWords').count();
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+        const c2 = await new Promise<number>((res, rej) => {
+          const r = checkTx.objectStore('user3_wordbookMembers').count();
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+        const c3 = await new Promise<number>((res, rej) => {
+          const r = checkTx.objectStore('runtimeState3').count();
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+        expect([c1, c2, c3]).toEqual([0, 0, 0]);
+        for (const retiredStore of ['user3_customWords', 'user3_wordbookMembers', 'runtimeState3']) {
+          const tx = nativeDb.transaction(retiredStore, 'readwrite');
+          let caughtName = '';
+          try {
+            tx.objectStore(retiredStore).put({ id: 'blocked' });
+          } catch (error) {
+            caughtName = error instanceof Error ? error.name : String(error);
+          }
+          expect(caughtName).toBe('DataError');
+          tx.abort();
+        }
+      } finally {
+        migrated.close();
+      }
+
+      // 3. Reopen v4 database and confirm full durability
+      const reopened = new WordFlowDatabase(name);
+      try {
+        await reopened.open();
+        expect(reopened.backendDB().version).toBe(40);
+        expect(await reopened.customWords.count()).toBe(baseCustomCount);
+        expect(await reopened.wordbookMembers.count()).toBe(baseMemberCount);
+        expect(await reopened.runtimeState.get('generation')).toEqual({ id: 'generation', value: 19 });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      legacy.close();
+      await Dexie.delete(name);
+    }
+  }, 30_000);
+
   it('can read each session’s reviews in review-time order', async () => {
     const review = {
       id: 'later',

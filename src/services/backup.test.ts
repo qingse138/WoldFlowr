@@ -852,6 +852,14 @@ describe('backup format validation', () => {
       const c = payload.tables.consolidationSessions[0];
       Object.assign(c, { continuedWordId: null, completedAt: null, abandonedAt: 123.45 });
     }],
+    ['BK-9j (FIX-2a): 拼写 abandonedAt === updatedAt < startedAt', payload => {
+      const s = payload.tables.learningSessions.find(row => row.mode === 'spelling')!;
+      Object.assign(s, { status: 'abandoned', completedAt: null, startedAt: 1000, updatedAt: 999, abandonedAt: 999 });
+    }],
+    ['BK-9k (FIX-2a): 巩固 abandonedAt === updatedAt < startedAt', payload => {
+      const c = payload.tables.consolidationSessions[0];
+      Object.assign(c, { continuedWordId: null, completedAt: null, startedAt: 1000, updatedAt: 999, abandonedAt: 999 });
+    }],
     ['BK-11a: 容器标为 v4/v3 却携带拼写 abandoned 字段', payload => {
       payload.formatVersion = 4;
       payload.databaseVersion = 3;
@@ -873,6 +881,42 @@ describe('backup format validation', () => {
     payload.counts = Object.fromEntries(backupTableNames.map(name => [name, payload.tables[name].length])) as Document['counts'];
     const invalid = JSON.stringify({ ...payload, integrity: { ...integrity, sha256: await backupDigest(payload) } });
     await expect(receiver.validateBackup(invalid)).rejects.toMatchObject({ code: 'invalid-data' });
+  });
+
+  it('FIX-2b: accepts v5 backup when abandonedAt === updatedAt === startedAt for both spelling and consolidation', async () => {
+    const { id } = await seedLearning(source, '同刻放弃');
+    const c1 = await seedConsolidation(source, id);
+    const s1 = await startSpelling(source, id, [wordId, 'word:v1:Beta']);
+
+    const spRow = (await source.learningSessions.get(s1.view.session.id))!;
+    if (spRow.mode !== 'spelling') throw new Error('expected spelling');
+    const eqSp: LearningSession = {
+      ...spRow,
+      status: 'abandoned',
+      completedAt: null,
+      startedAt: 1000,
+      updatedAt: 1000,
+      abandonedAt: 1000,
+      spelling: { request: spRow.spelling!.request, hintsUsed: [] },
+    };
+    await source.learningSessions.put(eqSp);
+
+    const csRow = (await source.consolidationSessions.get(c1.id))!;
+    await source.consolidationSessions.put({
+      ...csRow,
+      continuedWordId: null,
+      completedAt: null,
+      startedAt: 1000,
+      updatedAt: 1000,
+      abandonedAt: 1000,
+    });
+
+    const expected = await readStores(source);
+    const exported = await origin.exportBackup();
+    const validated = await receiver.validateBackup(exported.text);
+    expect(validated.preview).toMatchObject({ formatVersion: 5, databaseVersion: 4 });
+    await expect(receiver.restoreBackup(await receiver.prepareRestore(validated), true)).resolves.toEqual({ status: 'restored' });
+    expect(await readStores(target)).toEqual(expected);
   });
 
   it('builds a migration path across independent version numbers and rejects missing or cyclic steps', () => {

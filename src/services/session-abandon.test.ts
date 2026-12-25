@@ -1183,4 +1183,683 @@ describe('session-abandon core service (CE-1..CE-37, 13-table isolation, Backup 
       await Promise.all([Dexie.delete(perfDbName), Dexie.delete(`${perfDbName}-restore`)]);
     }
   }, 60_000);
+
+  // =========================================================================
+  // PR #28 First-Round Targeted Review Fixes (P1-1, P2-1, P2-2, P2-3, P3-1)
+  // =========================================================================
+
+  it('P1-1 (FIX-1a..1g): confirmation binds persisted generation; same-data restore invalidates old confirmation even with new generation', async () => {
+    await learnRecall(bookAId, [alpha, beta]);
+    const spView = await startSpellingRound(bookAId, [alpha, beta]);
+    const csView = await startConsolidationRound(bookAId);
+
+    // G0 previews
+    const spPrevG0 = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: spView.session.id, expectedGeneration: 0 });
+    const csPrevG0 = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: csView.session.id, expectedGeneration: 0 });
+    expect(spPrevG0.generation).toBe(0);
+    expect(csPrevG0.generation).toBe(0);
+
+    // Export identical data at G0 and full-restore to G1
+    const fileG0 = await backup.exportBackup();
+    const validatedG0 = await backup.validateBackup(fileG0.text);
+    const prepG1 = await backup.prepareRestore(validatedG0, 0);
+    await expect(backup.restoreBackup(prepG1, true)).resolves.toEqual({ status: 'restored' });
+    expect(await readDataGeneration(database)).toBe(1);
+    const snapG1 = await snapshotAllTables(database);
+
+    // FIX-1a: spelling old confirmation + G0 -> generation-changed, zero writes
+    await expect(
+      abandon.abandonSpellingSession(
+        { kind: 'spelling', sessionId: spView.session.id, confirmation: spPrevG0.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'DataGenerationError', code: 'generation-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapG1);
+
+    // FIX-1b: spelling old confirmation (from G0) + G1 -> preview-changed, zero writes
+    await expect(
+      abandon.abandonSpellingSession(
+        { kind: 'spelling', sessionId: spView.session.id, confirmation: spPrevG0.confirmation, confirmed: true },
+        1,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapG1);
+
+    // FIX-1c: consolidation replicates both G0 -> generation-changed and G1 -> preview-changed
+    await expect(
+      abandon.abandonConsolidationSession(
+        { kind: 'consolidation', sessionId: csView.session.id, confirmation: csPrevG0.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'DataGenerationError', code: 'generation-changed' });
+    await expect(
+      abandon.abandonConsolidationSession(
+        { kind: 'consolidation', sessionId: csView.session.id, confirmation: csPrevG0.confirmation, confirmed: true },
+        1,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapG1);
+
+    // FIX-1e: Consecutive G1 -> G2 restore of identical data: neither G0 nor G1 confirmation works at G2
+    const spPrevG1 = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: spView.session.id, expectedGeneration: 1 });
+    const csPrevG1 = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: csView.session.id, expectedGeneration: 1 });
+    expect(spPrevG1.confirmation).not.toBe(spPrevG0.confirmation);
+    expect(csPrevG1.confirmation).not.toBe(csPrevG0.confirmation);
+
+    const prepG2 = await backup.prepareRestore(validatedG0, 1);
+    await expect(backup.restoreBackup(prepG2, true)).resolves.toEqual({ status: 'restored' });
+    expect(await readDataGeneration(database)).toBe(2);
+    const snapG2 = await snapshotAllTables(database);
+
+    for (const staleConf of [spPrevG0.confirmation, spPrevG1.confirmation]) {
+      await expect(
+        abandon.abandonSpellingSession(
+          { kind: 'spelling', sessionId: spView.session.id, confirmation: staleConf, confirmed: true },
+          2,
+        ),
+      ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    }
+    for (const staleConf of [csPrevG0.confirmation, csPrevG1.confirmation]) {
+      await expect(
+        abandon.abandonConsolidationSession(
+          { kind: 'consolidation', sessionId: csView.session.id, confirmation: staleConf, confirmed: true },
+          2,
+        ),
+      ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    }
+    expect(await snapshotAllTables(database)).toEqual(snapG2);
+
+    // FIX-1f: Unreadable generation + old confirmation prioritizes generation-unavailable
+    await database.runtimeState.delete('generation');
+    await expect(
+      abandon.abandonSpellingSession(
+        { kind: 'spelling', sessionId: spView.session.id, confirmation: spPrevG0.confirmation, confirmed: true },
+        2,
+      ),
+    ).rejects.toMatchObject({ name: 'DataGenerationError', code: 'generation-unavailable' });
+    await expect(
+      abandon.abandonConsolidationSession(
+        { kind: 'consolidation', sessionId: csView.session.id, confirmation: csPrevG0.confirmation, confirmed: true },
+        2,
+      ),
+    ).rejects.toMatchObject({ name: 'DataGenerationError', code: 'generation-unavailable' });
+    await database.runtimeState.put({ id: 'generation', value: 2 });
+
+    // FIX-1g & FIX-1d: Re-preview at G2, mutate unrelated data (new book + activeWordbookId switch), confirm stays valid and modifies ONLY target row
+    const spPrevG2 = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: spView.session.id, expectedGeneration: 2 });
+    const csPrevG2 = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: csView.session.id, expectedGeneration: 2 });
+    const unrelatedBook = await books.createWordbook('无关词本', 2);
+    await importer.importWords(unrelatedBook.id, ['omega'], undefined, 2);
+    await books.setActiveWordbook(bookBId, 2);
+
+    const beforeSpAbandon = await snapshotAllTables(database);
+    const spRes = await abandon.abandonSpellingSession(
+      { kind: 'spelling', sessionId: spView.session.id, confirmation: spPrevG2.confirmation, confirmed: true },
+      2,
+    );
+    expect(spRes.generation).toBe(2);
+    const afterSpAbandon = await snapshotAllTables(database);
+    expectOnlySingleSessionRowChanged(beforeSpAbandon, afterSpAbandon, 'learningSessions', spView.session.id, (b, a) => {
+      expect(a).toMatchObject({ ...b, status: 'abandoned', completedAt: null, abandonedAt: spRes.abandonedAt, updatedAt: spRes.abandonedAt });
+    });
+
+    const csRes = await abandon.abandonConsolidationSession(
+      { kind: 'consolidation', sessionId: csView.session.id, confirmation: csPrevG2.confirmation, confirmed: true },
+      2,
+    );
+    expect(csRes.generation).toBe(2);
+    const afterCsAbandon = await snapshotAllTables(database);
+    expectOnlySingleSessionRowChanged(afterSpAbandon, afterCsAbandon, 'consolidationSessions', csView.session.id, (b, a) => {
+      expect(a).toMatchObject({ ...b, continuedWordId: null, completedAt: null, abandonedAt: csRes.abandonedAt, updatedAt: csRes.abandonedAt });
+    });
+  });
+
+  it('P2-1 (FIX-2c..2h): handles clock rollback (zero-score & scored, including review > updatedAt), rejects invalid clock, and round-trips Backup v5 cleanly', async () => {
+    await learnRecall(bookAId, [alpha, beta]);
+
+    // Create 4 sessions: zero-score spelling, scored spelling, zero-score consolidation, scored consolidation (FIX-2h)
+    const spZero = await startSpellingRound(bookAId, [alpha, beta]);
+    const spScored = await startSpellingRound(bookAId, [alpha, beta]);
+    await spelling.submitSpellingAnswer(
+      { sessionId: spScored.session.id, operationId: spScored.current.operationId, answer: 'alpha', activeDurationMs: 1_200 },
+      0,
+    );
+    const csZero = await startConsolidationRound(bookAId);
+    const csScored = await startConsolidationRound(bookAId);
+    await consolidation.rateConsolidation(
+      { sessionId: csScored.session.id, operationId: csScored.current.operationId, rating: 'Again', activeDurationMs: 900 },
+      0,
+    );
+
+    // Simulate a scored session whose persisted review/rating timestamp is even later than saved.updatedAt (prior rollback)
+    const spReviewsBefore = await database.spellingReviews.where('sessionId').equals(spScored.session.id).toArray();
+    const csRatingsBefore = await database.consolidationRatings.where('sessionId').equals(csScored.session.id).toArray();
+    const latestSpReviewAt = spReviewsBefore[0].reviewedAt + 5_000;
+    const latestCsRatingAt = csRatingsBefore[0].ratedAt + 7_000;
+    await database.spellingReviews.put({ ...spReviewsBefore[0], reviewedAt: latestSpReviewAt });
+    await database.consolidationRatings.put({ ...csRatingsBefore[0], ratedAt: latestCsRatingAt });
+
+    // Capture baseline stats/cards/plans before abandoning under rolled-back clock (FIX-2g)
+    const refClock = () => new Date(time.getTime());
+    const spCardsBefore = await database.spellingCards.toArray();
+    const rcCardsBefore = await database.recallCards.toArray();
+    const dailyPlanBefore = await spelling.getDailySpellingPlan();
+    const statsBefore = await readStatisticsSnapshot(database, 'all', refClock);
+    const spStatsBefore = await createSpellingStatisticsService(database).getSpellingStatistics();
+    const csStatsBefore = await consolidation.getConsolidationDailyStats('2026-01-01', '2030-12-31');
+
+    // FIX-2e: Invalid clock values must NOT write corrupted records
+    const snapBeforeInvalidClock = await snapshotAllTables(database);
+    const spZeroPrevValid = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: spZero.session.id, expectedGeneration: 0 });
+    const csZeroPrevValid = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: csZero.session.id, expectedGeneration: 0 });
+    for (const badClock of [
+      () => new Date(Number.NaN),
+      () => new Date(Number.POSITIVE_INFINITY),
+      () => ('not-a-date' as unknown as Date),
+    ]) {
+      const badAbandon = createSessionAbandonService(database, badClock);
+      await expect(
+        badAbandon.abandonSpellingSession(
+          { kind: 'spelling', sessionId: spZero.session.id, confirmation: spZeroPrevValid.confirmation, confirmed: true },
+          0,
+        ),
+      ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'invalid-input' });
+      await expect(
+        badAbandon.abandonConsolidationSession(
+          { kind: 'consolidation', sessionId: csZero.session.id, confirmation: csZeroPrevValid.confirmation, confirmed: true },
+          0,
+        ),
+      ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'invalid-input' });
+    }
+    expect(await snapshotAllTables(database)).toEqual(snapBeforeInvalidClock);
+
+    // FIX-2c & FIX-2d: Roll system clock backward well before startedAt
+    const spZeroRowBefore = (await database.learningSessions.get(spZero.session.id))!;
+    const csZeroRowBefore = (await database.consolidationSessions.get(csZero.session.id))!;
+    time = new Date(spZeroRowBefore.startedAt - 3_600_000);
+
+    const pSpZero = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: spZero.session.id, expectedGeneration: 0 });
+    const pSpScored = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: spScored.session.id, expectedGeneration: 0 });
+    const pCsZero = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: csZero.session.id, expectedGeneration: 0 });
+    const pCsScored = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: csScored.session.id, expectedGeneration: 0 });
+
+    const rSpZero = await abandon.abandonSpellingSession(
+      { kind: 'spelling', sessionId: spZero.session.id, confirmation: pSpZero.confirmation, confirmed: true },
+      0,
+    );
+    const rSpScored = await abandon.abandonSpellingSession(
+      { kind: 'spelling', sessionId: spScored.session.id, confirmation: pSpScored.confirmation, confirmed: true },
+      0,
+    );
+    const rCsZero = await abandon.abandonConsolidationSession(
+      { kind: 'consolidation', sessionId: csZero.session.id, confirmation: pCsZero.confirmation, confirmed: true },
+      0,
+    );
+    const rCsScored = await abandon.abandonConsolidationSession(
+      { kind: 'consolidation', sessionId: csScored.session.id, confirmation: pCsScored.confirmation, confirmed: true },
+      0,
+    );
+
+    expect(rSpZero.abandonedAt).toBe(Math.max(spZeroRowBefore.startedAt, spZeroRowBefore.updatedAt));
+    expect(rSpScored.abandonedAt).toBe(latestSpReviewAt);
+    expect(rCsZero.abandonedAt).toBe(Math.max(csZeroRowBefore.startedAt, csZeroRowBefore.updatedAt));
+    expect(rCsScored.abandonedAt).toBe(latestCsRatingAt);
+
+    // FIX-2g: Reviews, duration, FSRS cards, daily plan completion preserved identically
+    expect(await database.spellingCards.toArray()).toEqual(spCardsBefore);
+    expect(await database.recallCards.toArray()).toEqual(rcCardsBefore);
+    expect((await spelling.getDailySpellingPlan()).completed).toBe(dailyPlanBefore.completed);
+    const statsAfter = await readStatisticsSnapshot(database, 'all', () => new Date(spZeroRowBefore.startedAt));
+    expect(statsAfter.lifetime).toEqual(statsBefore.lifetime);
+    expect(statsAfter.history).toEqual(statsBefore.history);
+    expect(await createSpellingStatisticsService(database).getSpellingStatistics()).toEqual(spStatsBefore);
+    expect(await consolidation.getConsolidationDailyStats('2026-01-01', '2030-12-31')).toEqual(csStatsBefore);
+
+    // FIX-2f: Full Backup v5 export -> validate -> prepareRestore -> restore -> re-query -> re-export
+    const exported1 = await backup.exportBackup();
+    const validated1 = await backup.validateBackup(exported1.text);
+    expect(validated1.preview).toMatchObject({ formatVersion: 5, databaseVersion: 4 });
+    const prep = await backup.prepareRestore(validated1, 0);
+    await expect(backup.restoreBackup(prep, true)).resolves.toEqual({ status: 'restored' });
+    expect(await spelling.getSpellingSession(spScored.session.id)).toMatchObject({ state: 'abandoned' });
+    expect(await consolidation.getConsolidationSession(csScored.session.id)).toMatchObject({ state: 'abandoned' });
+    const exported2 = await backup.exportBackup();
+    expect(JSON.parse(exported2.text).tables).toEqual(JSON.parse(exported1.text).tables);
+  });
+
+  it('P2-2 (FIX-3a..3j & daily target eligibility): binds ordered actionable membership & recallCard eligibility while ignoring unrelated/clock changes', async () => {
+    await learnRecall(bookAId, [alpha, beta, gamma]);
+    const sp3 = await startSpellingRound(bookAId, [alpha, beta, gamma]);
+    const cs3 = await startConsolidationRound(bookAId);
+
+    // FIX-3b & FIX-3d: preview 3 actionable -> remove all 3 while queue/pending stays unchanged -> preview-changed, zero writes
+    const spPrev3 = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: sp3.session.id, expectedGeneration: 0 });
+    const csPrev3 = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: cs3.session.id, expectedGeneration: 0 });
+    expect(spPrev3.actionableRemainingCount).toBe(3);
+    expect(csPrev3.actionableRemainingCount).toBe(3);
+
+    await books.removeWordbookWords(bookAId, [alpha, beta, gamma], 0);
+    const snapRemovedAll = await snapshotAllTables(database);
+    // Persisted queue & pending untouched!
+    expect((await database.learningSessions.get(sp3.session.id))?.queue).toEqual([alpha, beta, gamma]);
+    expect((await database.consolidationSessions.get(cs3.session.id))?.pending).toEqual([alpha, beta, gamma]);
+
+    await expect(
+      abandon.abandonSpellingSession(
+        { kind: 'spelling', sessionId: sp3.session.id, confirmation: spPrev3.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    await expect(
+      abandon.abandonConsolidationSession(
+        { kind: 'consolidation', sessionId: cs3.session.id, confirmation: csPrev3.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapRemovedAll);
+
+    // FIX-3a: preview 0 actionable -> re-add all 3 -> preview-changed, zero writes
+    const spPrev0 = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: sp3.session.id, expectedGeneration: 0 });
+    const csPrev0 = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: cs3.session.id, expectedGeneration: 0 });
+    expect(spPrev0.actionableRemainingCount).toBe(0);
+    expect(csPrev0.actionableRemainingCount).toBe(0);
+
+    await books.addWordbookWords(bookAId, [alpha, beta, gamma], 0);
+    const snapReadded = await snapshotAllTables(database);
+    await expect(
+      abandon.abandonSpellingSession(
+        { kind: 'spelling', sessionId: sp3.session.id, confirmation: spPrev0.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    await expect(
+      abandon.abandonConsolidationSession(
+        { kind: 'consolidation', sessionId: cs3.session.id, confirmation: csPrev0.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapReadded);
+
+    // FIX-3c: same actionable count (2 -> 2) but different eligible identity set {alpha, beta} -> {beta, gamma}
+    await books.removeWordbookWords(bookAId, [gamma], 0);
+    const spPrevAB = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: sp3.session.id, expectedGeneration: 0 });
+    const csPrevAB = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: cs3.session.id, expectedGeneration: 0 });
+    expect(spPrevAB.actionableRemainingCount).toBe(2);
+    expect(csPrevAB.actionableRemainingCount).toBe(2);
+
+    await books.removeWordbookWords(bookAId, [alpha], 0);
+    await books.addWordbookWords(bookAId, [gamma], 0);
+    const snapSwapped = await snapshotAllTables(database);
+    await expect(
+      abandon.abandonSpellingSession(
+        { kind: 'spelling', sessionId: sp3.session.id, confirmation: spPrevAB.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    await expect(
+      abandon.abandonConsolidationSession(
+        { kind: 'consolidation', sessionId: cs3.session.id, confirmation: csPrevAB.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapSwapped);
+
+    // FIX-3e & FIX-3f: consolidation recallCard reset & recreated with mismatched firstLearnedAt
+    await books.addWordbookWords(bookAId, [alpha], 0);
+    const csPrevBeforeCard = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: cs3.session.id, expectedGeneration: 0 });
+    const origCard = (await database.recallCards.get(alpha))!;
+    await database.recallCards.delete(alpha);
+    const snapCardDeleted = await snapshotAllTables(database);
+    await expect(
+      abandon.abandonConsolidationSession(
+        { kind: 'consolidation', sessionId: cs3.session.id, confirmation: csPrevBeforeCard.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapCardDeleted);
+
+    // Recreate recallCard with different firstLearnedAt -> still does not match snapshot, preview from deleted-card differs if restored with original vs new
+    await database.recallCards.put({ ...origCard, firstLearnedAt: origCard.firstLearnedAt! + 12_345 });
+    const csPrevMismatched = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: cs3.session.id, expectedGeneration: 0 });
+    expect(csPrevMismatched.actionableRemainingCount).toBe(2);
+    await expect(
+      abandon.abandonConsolidationSession(
+        { kind: 'consolidation', sessionId: cs3.session.id, confirmation: csPrevBeforeCard.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    await database.recallCards.put(origCard);
+
+    // FIX-3g & FIX-3h: allWordbooks spelling target in A & B: removing from A keeps valid; removing from last book B invalidates
+    await books.addWordbookWords(bookBId, [alpha], 0);
+    const allBookSession: LearningSession = {
+      id: 'all-books-fix3',
+      studyDate: studyDateAt(time),
+      wordbookId: bookAId,
+      scope: 'allWordbooks',
+      mode: 'spelling',
+      spellingMode: 'translation',
+      queue: [alpha],
+      position: 0,
+      status: 'active',
+      completedAt: null,
+      startedAt: +time,
+      updatedAt: +time,
+      activeDurationMs: 0,
+    };
+    await database.learningSessions.add(allBookSession);
+    const allPrev = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: allBookSession.id, expectedGeneration: 0 });
+    expect(allPrev.actionableRemainingCount).toBe(1);
+
+    // FIX-3g: remove alpha from A only (still in B) -> confirmation stays valid!
+    await books.removeWordbookWords(bookAId, [alpha], 0);
+    const allPrevStillInB = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: allBookSession.id, expectedGeneration: 0 });
+    expect(allPrevStillInB.confirmation).toBe(allPrev.confirmation);
+
+    // FIX-3h: remove alpha from last live book B -> confirmation invalidates!
+    await books.removeWordbookWords(bookBId, [alpha], 0);
+    const snapRemovedLast = await snapshotAllTables(database);
+    await expect(
+      abandon.abandonSpellingSession(
+        { kind: 'spelling', sessionId: allBookSession.id, confirmation: allPrev.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapRemovedLast);
+    await books.addWordbookWords(bookAId, [alpha], 0);
+
+    // FIX-3i: unrelated word member add/remove, unrelated book edit, activeWordbookId switch, natural clock & day crossing -> NO spurious conflict
+    const stableSpPrev = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: sp3.session.id, expectedGeneration: 0 });
+    const stableCsPrev = await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: cs3.session.id, expectedGeneration: 0 });
+    await importer.importWords(bookAId, ['unrelatedword'], undefined, 0);
+    await books.renameWordbook(bookBId, '词本B改名', 0);
+    await books.setActiveWordbook(bookBId, 0);
+    time = new Date('2028-03-02T13:00:00'); // natural clock + day advance
+    expect((await abandon.previewAbandonSession({ kind: 'spelling', sessionId: sp3.session.id, expectedGeneration: 0 })).confirmation)
+      .toBe(stableSpPrev.confirmation);
+    expect((await abandon.previewAbandonSession({ kind: 'consolidation', sessionId: cs3.session.id, expectedGeneration: 0 })).confirmation)
+      .toBe(stableCsPrev.confirmation);
+
+    // FIX-3j: Real dual-connection concurrent member modification & abandon (both deterministic commit orders)
+    await books.setActiveWordbook(bookAId, 0);
+    const peerDb = new WordFlowDatabase(database.name);
+    await peerDb.open();
+    try {
+      const peerBooks = createWordbookService(peerDb);
+      const peerAbandon = createSessionAbandonService(peerDb, clock);
+
+      // Order 1: member removal holds wordbookMembers write lock first -> peer abandon runs after and sees preview-changed
+      const spOrder1 = await startSpellingRound(bookAId, [alpha, beta]);
+      const prevOrder1 = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: spOrder1.session.id, expectedGeneration: 0 });
+      let queuedAbandon!: Promise<unknown>;
+      let hooked1 = false;
+      const onDeleting = () => {
+        if (hooked1) return;
+        hooked1 = true;
+        queuedAbandon = Dexie.ignoreTransaction(() =>
+          peerAbandon.abandonSpellingSession(
+            { kind: 'spelling', sessionId: spOrder1.session.id, confirmation: prevOrder1.confirmation, confirmed: true },
+            0,
+          ),
+        );
+      };
+      database.wordbookMembers.hook('deleting', onDeleting);
+      try {
+        await books.removeWordbookWords(bookAId, [beta], 0);
+      } finally {
+        database.wordbookMembers.hook('deleting').unsubscribe(onDeleting);
+      }
+      await expect(queuedAbandon).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+      expect((await database.learningSessions.get(spOrder1.session.id))?.status).toBe('active');
+
+      // Order 2: abandon holds learningSessions write lock first -> peer member add queues behind and both commit cleanly
+      await books.addWordbookWords(bookAId, [beta], 0);
+      const prevOrder2 = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: spOrder1.session.id, expectedGeneration: 0 });
+      let queuedMemberOp!: Promise<unknown>;
+      let hooked2 = false;
+      const onUpdating = () => {
+        if (hooked2) return;
+        hooked2 = true;
+        queuedMemberOp = Dexie.ignoreTransaction(() => peerBooks.removeWordbookWords(bookAId, [beta], 0));
+      };
+      database.learningSessions.hook('updating', onUpdating);
+      try {
+        await abandon.abandonSpellingSession(
+          { kind: 'spelling', sessionId: spOrder1.session.id, confirmation: prevOrder2.confirmation, confirmed: true },
+          0,
+        );
+      } finally {
+        database.learningSessions.hook('updating').unsubscribe(onUpdating);
+      }
+      await queuedMemberOp;
+      expect((await database.learningSessions.get(spOrder1.session.id))?.status).toBe('abandoned');
+      expect(await database.wordbookMembers.get([bookAId, beta])).toBeUndefined();
+    } finally {
+      peerDb.close();
+    }
+
+    // Daily spelling eligibility supplement:
+    // (1) Scoring remaining target in another tab mutates its spellingCard -> preview-changed
+    // (2) Natural clock advance making card due -> confirmation unchanged (no spurious clock conflict)
+    // (3) Scoring unrelated word / updating dailyPlans -> confirmation unchanged (explicit contract boundary)
+    await books.addWordbookWords(bookAId, [beta], 0);
+    await spelling.updateDailySpellingPlan(5, studyDateAt(time), 0);
+    const dailyRound = await startSpellingRound(bookAId, [], { selection: 'daily' });
+    const dailyTarget = dailyRound.session.queue[0];
+    const dailyPrev = await abandon.previewAbandonSession({ kind: 'spelling', sessionId: dailyRound.session.id, expectedGeneration: 0 });
+
+    // Natural clock advance (+30 days) without DB writes does NOT invalidate daily confirmation
+    const savedTime = time;
+    time = new Date(savedTime.getTime() + 30 * 86_400_000);
+    expect((await abandon.previewAbandonSession({ kind: 'spelling', sessionId: dailyRound.session.id, expectedGeneration: 0 })).confirmation)
+      .toBe(dailyPrev.confirmation);
+    time = savedTime;
+
+    // Editing dailyPlans target alone does NOT invalidate confirmation (unrelated quota boundary)
+    await spelling.updateDailySpellingPlan(1, studyDateAt(time), 0);
+    expect((await abandon.previewAbandonSession({ kind: 'spelling', sessionId: dailyRound.session.id, expectedGeneration: 0 })).confirmation)
+      .toBe(dailyPrev.confirmation);
+
+    // Scoring the remaining target word itself in another round mutates its spellingCard -> MUST invalidate!
+    const otherManual = await startSpellingRound(bookAId, [dailyTarget]);
+    await spelling.submitSpellingAnswer(
+      { sessionId: otherManual.session.id, operationId: otherManual.current.operationId, answer: 'alpha', activeDurationMs: 200 },
+      0,
+    );
+    const snapAfterDailyTargetScored = await snapshotAllTables(database);
+    await expect(
+      abandon.abandonSpellingSession(
+        { kind: 'spelling', sessionId: dailyRound.session.id, confirmation: dailyPrev.confirmation, confirmed: true },
+        0,
+      ),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'preview-changed' });
+    expect(await snapshotAllTables(database)).toEqual(snapAfterDailyTargetScored);
+  });
+
+  it('P2-3 (FIX-4a..4h): unifies allWordbooks eligibility across getSpellingSession, listUnfinishedSpellingSessions, and previewAbandonSession', async () => {
+    const bookC = await books.createWordbook('词本C', 0);
+    const onlyInB = createWordId('onlyinb');
+    await importer.importWords(bookBId, ['onlyinb'], undefined, 0);
+
+    const legacyAllBooks: LearningSession = {
+      id: 'legacy-allbooks-fix4',
+      studyDate: '2028-02-28',
+      wordbookId: bookAId,
+      scope: 'allWordbooks',
+      mode: 'spelling',
+      spellingMode: 'dictation',
+      queue: [onlyInB],
+      position: 0,
+      status: 'active',
+      completedAt: null,
+      startedAt: +time - 86_400_000,
+      updatedAt: +time - 86_400_000,
+      activeDurationMs: 0,
+      // Deliberately omit `spelling` checkpoint field (FIX-4h)
+    };
+    await database.learningSessions.add(legacyAllBooks);
+
+    // FIX-4a & FIX-4h: origin book A, target ONLY in book B, legacy without spelling field
+    const snap4a = await snapshotAllTables(database);
+    const [sp4a, list4a, prev4a] = await Promise.all([
+      spelling.getSpellingSession(legacyAllBooks.id),
+      abandon.listUnfinishedSpellingSessions(0),
+      abandon.previewAbandonSession({ kind: 'spelling', sessionId: legacyAllBooks.id, expectedGeneration: 0 }),
+    ]);
+    const listItem4a = list4a.sessions.find(s => s.sessionId === legacyAllBooks.id)!;
+    expect(sp4a).toMatchObject({ state: 'ready', current: { wordId: onlyInB } });
+    expect(listItem4a).toMatchObject({ actionableRemainingCount: 1, availabilityState: 'ready', isPastStudyDate: true });
+    expect(prev4a).toMatchObject({ actionableRemainingCount: 1, availabilityState: 'ready', isPastStudyDate: true });
+    expect(await snapshotAllTables(database)).toEqual(snap4a);
+
+    // FIX-4b: target present in A, B, and C
+    await books.addWordbookWords(bookAId, [onlyInB], 0);
+    await books.addWordbookWords(bookC.id, [onlyInB], 0);
+    const [sp4b, list4b, prev4b] = await Promise.all([
+      spelling.getSpellingSession(legacyAllBooks.id),
+      abandon.listUnfinishedSpellingSessions(0),
+      abandon.previewAbandonSession({ kind: 'spelling', sessionId: legacyAllBooks.id, expectedGeneration: 0 }),
+    ]);
+    expect(sp4b.state).toBe('ready');
+    expect(list4b.sessions.find(s => s.sessionId === legacyAllBooks.id)).toMatchObject({ actionableRemainingCount: 1, availabilityState: 'ready' });
+    expect(prev4b).toMatchObject({ actionableRemainingCount: 1, availabilityState: 'ready' });
+
+    // FIX-4c: removed from A & B, remains only in C
+    await books.removeWordbookWords(bookAId, [onlyInB], 0);
+    await books.removeWordbookWords(bookBId, [onlyInB], 0);
+    const [sp4c, list4c, prev4c] = await Promise.all([
+      spelling.getSpellingSession(legacyAllBooks.id),
+      abandon.listUnfinishedSpellingSessions(0),
+      abandon.previewAbandonSession({ kind: 'spelling', sessionId: legacyAllBooks.id, expectedGeneration: 0 }),
+    ]);
+    expect(sp4c).toMatchObject({ state: 'ready', current: { wordId: onlyInB } });
+    expect(list4c.sessions.find(s => s.sessionId === legacyAllBooks.id)).toMatchObject({ actionableRemainingCount: 1, availabilityState: 'ready' });
+    expect(prev4c).toMatchObject({ actionableRemainingCount: 1, availabilityState: 'ready' });
+
+    // FIX-4g: non-active origin book + past studyDate
+    await books.setActiveWordbook(bookBId, 0);
+    const [sp4g, list4g, prev4g] = await Promise.all([
+      spelling.getSpellingSession(legacyAllBooks.id),
+      abandon.listUnfinishedSpellingSessions(0),
+      abandon.previewAbandonSession({ kind: 'spelling', sessionId: legacyAllBooks.id, expectedGeneration: 0 }),
+    ]);
+    expect(sp4g.state).toBe('book-changed');
+    expect(list4g.sessions.find(s => s.sessionId === legacyAllBooks.id)).toMatchObject({
+      availabilityState: 'book-changed', isPastStudyDate: true, actionableRemainingCount: 1,
+    });
+    expect(prev4g).toMatchObject({ availabilityState: 'book-changed', isPastStudyDate: true, actionableRemainingCount: 1 });
+    await books.setActiveWordbook(bookAId, 0);
+
+    // FIX-4e: other book holding target (book C) is deleted -> all 3 lose eligibility; persisted session stays active!
+    await books.deleteWordbook(bookC.id, 0);
+    const snap4e = await snapshotAllTables(database);
+    const [sp4e, list4e, prev4e] = await Promise.all([
+      spelling.getSpellingSession(legacyAllBooks.id),
+      abandon.listUnfinishedSpellingSessions(0),
+      abandon.previewAbandonSession({ kind: 'spelling', sessionId: legacyAllBooks.id, expectedGeneration: 0 }),
+    ]);
+    // getSpellingSession presents virtual completed view WITHOUT writing; management APIs preserve persisted active state!
+    expect(sp4e.state).toBe('completed');
+    expect(list4e.sessions.find(s => s.sessionId === legacyAllBooks.id)).toMatchObject({
+      actionableRemainingCount: 0, availabilityState: 'no-pending-words',
+    });
+    expect(prev4e).toMatchObject({ actionableRemainingCount: 0, availabilityState: 'no-pending-words' });
+    expect(await snapshotAllTables(database)).toEqual(snap4e);
+
+    // FIX-4d: re-add to B then remove from all books -> same consistent zero-write no-pending-words state
+    await books.addWordbookWords(bookBId, [onlyInB], 0);
+    await books.removeWordbookWords(bookBId, [onlyInB], 0);
+    const [sp4d, list4d, prev4d] = await Promise.all([
+      spelling.getSpellingSession(legacyAllBooks.id),
+      abandon.listUnfinishedSpellingSessions(0),
+      abandon.previewAbandonSession({ kind: 'spelling', sessionId: legacyAllBooks.id, expectedGeneration: 0 }),
+    ]);
+    expect(sp4d.state).toBe('completed');
+    expect(list4d.sessions.find(s => s.sessionId === legacyAllBooks.id)).toMatchObject({
+      actionableRemainingCount: 0, availabilityState: 'no-pending-words',
+    });
+    expect(prev4d).toMatchObject({ actionableRemainingCount: 0, availabilityState: 'no-pending-words' });
+
+    // FIX-4f: delete origin book A -> all 3 agree book-deleted even if target exists in B
+    await books.addWordbookWords(bookBId, [onlyInB], 0);
+    await books.deleteWordbook(bookAId, 0);
+    const [sp4f, list4f, prev4f] = await Promise.all([
+      spelling.getSpellingSession(legacyAllBooks.id),
+      abandon.listUnfinishedSpellingSessions(0),
+      abandon.previewAbandonSession({ kind: 'spelling', sessionId: legacyAllBooks.id, expectedGeneration: 0 }),
+    ]);
+    expect(sp4f.state).toBe('book-deleted');
+    expect(list4f.sessions.find(s => s.sessionId === legacyAllBooks.id)).toMatchObject({
+      wordbookExists: false, actionableRemainingCount: 0, availabilityState: 'book-deleted',
+    });
+    expect(prev4f).toMatchObject({ wordbookExists: false, actionableRemainingCount: 0, availabilityState: 'book-deleted' });
+
+    // Abandoning legacy session (FIX-4h) succeeds and keeps `spelling` field omitted
+    await abandon.abandonSpellingSession(
+      { kind: 'spelling', sessionId: legacyAllBooks.id, confirmation: prev4f.confirmation, confirmed: true },
+      0,
+    );
+    const abandonedLegacy = (await database.learningSessions.get(legacyAllBooks.id))!;
+    expect(abandonedLegacy.status).toBe('abandoned');
+    expect(Object.hasOwn(abandonedLegacy, 'spelling')).toBe(false);
+  });
+
+  it('P3-1 (FIX-5a..5e): all readonly and write services return rejected Promises (never synchronous throws) and enforce required generation', async () => {
+    const snapBefore = await snapshotAllTables(database);
+
+    // FIX-5a & FIX-5d: list functions with invalid generation return rejected Promises catchable via .catch()
+    const catchSpList = await abandon.listUnfinishedSpellingSessions(-1).then(
+      () => 'resolved',
+      err => (err instanceof SessionAbandonError ? err.code : 'other'),
+    );
+    const catchCsList = await abandon.listUnfinishedConsolidationSessions(Number.NaN).then(
+      () => 'resolved',
+      err => (err instanceof SessionAbandonError ? err.code : 'other'),
+    );
+    expect(catchSpList).toBe('invalid-input');
+    expect(catchCsList).toBe('invalid-input');
+
+    // FIX-5b & FIX-5d: previewAbandonSession with invalid kind / empty sessionId / non-object returns rejected Promise
+    const badPreviews: unknown[] = [
+      null,
+      { kind: 'recall', sessionId: 's1' },
+      { kind: 'spelling', sessionId: '   ' },
+      { kind: 'consolidation', sessionId: 'c1', expectedGeneration: -5 },
+    ];
+    for (const req of badPreviews) {
+      const code = await abandon.previewAbandonSession(req as never).then(
+        () => 'resolved',
+        err => (err instanceof SessionAbandonError ? err.code : 'other'),
+      );
+      expect(code).toBe('invalid-input');
+    }
+
+    // FIX-5c: Promise.all catches rejected Promise cleanly without throwing synchronously before Promise.all executes
+    await expect(
+      Promise.all([
+        abandon.listUnfinishedSpellingSessions(-1),
+        abandon.listUnfinishedConsolidationSessions(1.5),
+        abandon.previewAbandonSession({ kind: 'spelling', sessionId: '' }),
+      ]),
+    ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'invalid-input' });
+
+    // FIX-5e: both write services reject asynchronously when generation is omitted, undefined, null, or invalid
+    const dummySp = { kind: 'spelling' as const, sessionId: 's1', confirmation: 'abc', confirmed: true as const };
+    const dummyCs = { kind: 'consolidation' as const, sessionId: 'c1', confirmation: 'abc', confirmed: true as const };
+    for (const badGen of [undefined, null, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5, '0']) {
+      await expect(
+        abandon.abandonSpellingSession(dummySp, badGen as never).catch(e => Promise.reject(e)),
+      ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'invalid-input' });
+      await expect(
+        abandon.abandonConsolidationSession(dummyCs, badGen as never).catch(e => Promise.reject(e)),
+      ).rejects.toMatchObject({ name: 'SessionAbandonError', code: 'invalid-input' });
+    }
+    // Omitted 2nd argument at runtime
+    await expect((abandon.abandonSpellingSession as (i: unknown) => Promise<unknown>)(dummySp))
+      .rejects.toMatchObject({ name: 'SessionAbandonError', code: 'invalid-input' });
+    await expect((abandon.abandonConsolidationSession as (i: unknown) => Promise<unknown>)(dummyCs))
+      .rejects.toMatchObject({ name: 'SessionAbandonError', code: 'invalid-input' });
+
+    expect(await snapshotAllTables(database)).toEqual(snapBefore);
+  });
 });
