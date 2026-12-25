@@ -36,6 +36,7 @@ export async function initializeData(onBlocked: () => void): Promise<DataCutover
   }
   let allowMigration = false;
   if (version !== null && version !== nativeDatabaseVersion) {
+    if (version !== undefined && version > nativeDatabaseVersion) return 'unavailable';
     const cutover = await checkCutover();
     if (cutover !== 'ready') return cutover;
     try {
@@ -43,6 +44,7 @@ export async function initializeData(onBlocked: () => void): Promise<DataCutover
     } catch {
       return 'unavailable';
     }
+    if (version !== null && version > nativeDatabaseVersion) return 'unavailable';
     allowMigration = true;
   }
   try {

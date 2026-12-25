@@ -47,12 +47,19 @@ const retiredKey = '__wordflowRetiredKey';
 const currentUserSchema = { ...userSchema, ...consolidationSchema };
 export type UserTableName = keyof typeof currentUserSchema;
 export const userTableNames = Object.keys(currentUserSchema) as UserTableName[];
-export const userStore = (name: UserTableName) => `user3_${name}`;
-export const runtimeStoreName = 'runtimeState3';
+const v3Store = (name: UserTableName) => `user3_${name}`;
+export const userStore = (name: UserTableName) => `user4_${name}`;
+export const runtimeStoreName = 'runtimeState4';
+const v3RuntimeStoreName = 'runtimeState3';
+const migrationCopyBatchSize = 2_000;
 const initialRuntimeState = { id: 'generation' as const, value: 0 };
 const dictionarySchema = { dictionary: '[version+id], [version+normalizedWord]', dictionaryImports: 'id' };
 const v2StorageSchema = { ...Object.fromEntries(v2UserTables.map(name => [v2Store(name), userSchema[name]])), runtimeState: 'id' };
 const v3StorageSchema = {
+  ...Object.fromEntries(userTableNames.map(name => [v3Store(name), currentUserSchema[name]])),
+  [v3RuntimeStoreName]: 'id',
+};
+const v4StorageSchema = {
   ...Object.fromEntries(userTableNames.map(name => [userStore(name), currentUserSchema[name]])),
   [runtimeStoreName]: 'id',
 };
@@ -62,12 +69,15 @@ function retiredSchema(schema: Record<string, string>) {
 }
 
 const retiredV1Schema = retiredSchema(userSchema);
+const retiredV2Schema = retiredSchema(v2StorageSchema);
+const retiredV3Schema = retiredSchema(v3StorageSchema);
 
 function installedSchema(version: number): Record<string, string> {
   switch (version) {
     case 10: return { ...dictionarySchema, ...userSchema };
     case 20: return { ...dictionarySchema, ...retiredV1Schema, ...v2StorageSchema };
-    case 30: return { ...dictionarySchema, ...retiredV1Schema, ...retiredSchema(v2StorageSchema), ...v3StorageSchema };
+    case 30: return { ...dictionarySchema, ...retiredV1Schema, ...retiredV2Schema, ...v3StorageSchema };
+    case 40: return { ...dictionarySchema, ...retiredV1Schema, ...retiredV2Schema, ...retiredV3Schema, ...v4StorageSchema };
     default: throw new Error(`Unrecognized WordFlow database version ${version}`);
   }
 }
@@ -147,7 +157,24 @@ function retireLegacyStores(transaction: IDBTransaction, names: readonly string[
   }
 }
 
+async function copyTableInBatches(source: Table, target: Table): Promise<number> {
+  const keys = await source.toCollection().primaryKeys();
+  let copied = 0;
+  for (let start = 0; start < keys.length; start += migrationCopyBatchSize) {
+    const chunkKeys = keys.slice(start, start + migrationCopyBatchSize);
+    const rows = (await source.bulkGet(chunkKeys)).filter(row => row !== undefined);
+    if (rows.length !== chunkKeys.length) {
+      throw new Error(`WordFlow v4 migration missing rows on ${source.name}`);
+    }
+    await target.bulkAdd(rows);
+    copied += rows.length;
+  }
+  return copied;
+}
+
 export class WordFlowDatabase extends Dexie {
+  private matchedV2 = false;
+  private matchedV3 = false;
   declare dictionary: Table<StoredDictionaryEntry, [string, WordId]>;
   declare dictionaryImports: EntityTable<DictionaryImportState, 'id'>;
   get runtimeState(): EntityTable<{ id: 'generation'; value: number }, 'id'> { return this.table(runtimeStoreName); }
@@ -167,10 +194,21 @@ export class WordFlowDatabase extends Dexie {
 
   /** Describe the already-installed v2 stores when Dexie compares the upgrade source. */
   matchInstalledV2Schema() {
+    if (this.matchedV2) return;
+    this.matchedV2 = true;
     // Dexie diffs the installed schema against the equal-version declaration
-    // before advancing to v3. The shipped v2 content upgrade already retired
+    // before advancing to v3/v4. The shipped v2 content upgrade already retired
     // these key paths. Keep the original registration for the v1 upgrade path.
     this.version(2).stores(retiredV1Schema);
+  }
+
+  /** Describe the already-installed v3 stores when Dexie compares the upgrade source. */
+  matchInstalledV3Schema() {
+    if (this.matchedV3) return;
+    this.matchedV3 = true;
+    // The shipped v3 content upgrade already retired both v1 and v2 key paths.
+    // Keep the original registrations for v1/v2 upgrade paths.
+    this.version(3).stores({ ...retiredV1Schema, ...retiredV2Schema });
   }
 
   constructor(name = databaseName, canMigrate?: () => boolean) {
@@ -194,13 +232,42 @@ export class WordFlowDatabase extends Dexie {
       }
       for (const name of v2UserTables) {
         const rows = await tx.table(v2Store(name)).toArray();
-        if (rows.length) await tx.table(userStore(name)).bulkAdd(rows);
+        if (rows.length) await tx.table(v3Store(name)).bulkAdd(rows);
       }
-      await tx.table(runtimeStoreName).add(generation);
+      await tx.table(v3RuntimeStoreName).add(generation);
       retireLegacyStores(tx.idbtrans, [...v2UserTables.map(v2Store), 'runtimeState']);
     });
+    this.version(4).stores(v4StorageSchema).upgrade(async tx => {
+      if (canMigrate && !canMigrate()) throw new DatabaseMigrationPending();
+      const generation = await tx.table(v3RuntimeStoreName).get('generation');
+      if (!generation || !Number.isSafeInteger(generation.value) || generation.value < 0) {
+        throw new Error('Invalid WordFlow v3 data generation');
+      }
+      for (const name of userTableNames) {
+        const sourceTable = tx.table(v3Store(name));
+        const targetTable = tx.table(userStore(name));
+        const expectedCount = await sourceTable.count();
+        const copiedCount = await copyTableInBatches(sourceTable, targetTable);
+        const actualCount = await targetTable.count();
+        if (copiedCount !== expectedCount || actualCount !== expectedCount) {
+          throw new Error(`WordFlow v4 migration count mismatch on ${name}`);
+        }
+      }
+      await tx.table(runtimeStoreName).add(generation);
+      const copiedGeneration = await tx.table(runtimeStoreName).get('generation');
+      if (!copiedGeneration || copiedGeneration.value !== generation.value) {
+        throw new Error('WordFlow v4 migration failed to preserve data generation');
+      }
+      retireLegacyStores(tx.idbtrans, [...userTableNames.map(v3Store), v3RuntimeStoreName]);
+    });
     this.on('populate', tx => {
-      retireLegacyStores(tx.idbtrans, [...v2UserTables, ...v2UserTables.map(v2Store), 'runtimeState']);
+      retireLegacyStores(tx.idbtrans, [
+        ...v2UserTables,
+        ...v2UserTables.map(v2Store),
+        'runtimeState',
+        ...userTableNames.map(v3Store),
+        v3RuntimeStoreName,
+      ]);
       return tx.table(runtimeStoreName).add(initialRuntimeState);
     });
   }

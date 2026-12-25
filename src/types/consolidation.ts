@@ -26,6 +26,7 @@ export interface ConsolidationSession {
   startedAt: Timestamp;
   updatedAt: Timestamp;
   completedAt: Timestamp | null;
+  abandonedAt?: Timestamp;
   activeDurationMs: number;
 }
 
