@@ -459,6 +459,14 @@
   color: var(--text-2);
   line-height: 1.5;
 }
+.roundListDangerZone {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--separator);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .answeredList {
   list-style: none;
   padding: 0;

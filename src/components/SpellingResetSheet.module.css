@@ -130,6 +130,14 @@
   font-size: var(--text-caption);
   color: var(--text-2);
   line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sessionActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
 }
 
 .actions {

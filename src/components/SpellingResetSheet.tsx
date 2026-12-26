@@ -1,6 +1,8 @@
-import { useRef } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { getWordSpelling } from '../lib/word-identity';
+import type { AbandonSessionResult } from '../services/session-abandon';
 import type { SpellingResetPreview, SpellingSelection } from '../types/spelling';
+import { AbandonSessionSheet, type AbandonSessionTarget } from './AbandonSessionSheet';
 import { Button } from './Button';
 import { formatCount } from './format';
 import { InlineMessage } from './InlineMessage';
@@ -43,6 +45,15 @@ export interface SpellingResetSheetProps {
   busy: boolean;
   confirmDisabled?: boolean;
   onRetryPreview: () => void;
+  /**
+   * Called after a blocking spelling session is abandoned in-place; MUST invalidate
+   * the old reset preview/confirmation and re-run previewSpellingReset (throwing on failure).
+   */
+  onReloadPreviewAfterAbandon?: (result: AbandonSessionResult) => Promise<void>;
+  /** Called when a blocking session was already completed/abandoned/missing externally. */
+  onBlockingSessionResolvedExternally?: () => void;
+  /** Called if the nested abandon sheet confirms generation-changed. */
+  onAbandonGenerationChanged?: (mode: 'pre-commit' | 'post-commit') => void;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -61,10 +72,26 @@ export function SpellingResetSheet({
   busy,
   confirmDisabled = false,
   onRetryPreview,
+  onReloadPreviewAfterAbandon,
+  onBlockingSessionResolvedExternally,
+  onAbandonGenerationChanged,
   onConfirm,
   onClose,
 }: SpellingResetSheetProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const [abandonTarget, setAbandonTarget] = useState<AbandonSessionTarget | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setAbandonTarget(null);
+    }
+  }, [open]);
+
+  const openAbandonForSession = (sessionId: string) => (event: MouseEvent<HTMLButtonElement>) => {
+    event.currentTarget.focus({ preventScroll: true });
+    if (busy || loadingPreview || generationExpired) return;
+    setAbandonTarget({ kind: 'spelling', sessionId });
+  };
 
   const title = mode === 'single' ? '重置拼写状态' : '批量重置拼写状态';
 
@@ -96,14 +123,17 @@ export function SpellingResetSheet({
   const previewWords = preview ? preview.resettableWordIds.slice(0, MAX_PREVIEW_WORDS) : [];
   const hiddenWordCount = preview ? Math.max(0, preview.resettableWordIds.length - previewWords.length) : 0;
 
+  const sheetBusy = busy || abandonTarget !== null;
+
   return (
+    <>
     <Sheet
       open={open}
       title={title}
-      busy={busy}
+      busy={sheetBusy}
       initialFocus={cancelRef}
       onClose={() => {
-        if (!busy) onClose();
+        if (!sheetBusy) onClose();
       }}
     >
       <div className={styles.body}>
@@ -182,9 +212,9 @@ export function SpellingResetSheet({
                 <InlineMessage tone="warning">
                   {hasRemovedMembersInBlocking
                     ? mode === 'single'
-                      ? '该单词仍存在于未完成的拼写轮次中。即使该单词已经移出原词本，也需要先处理该轮次，才能安全重置拼写状态。'
-                      : '部分单词仍存在于未完成的拼写轮次中。即使单词已经移出原词本，也需要先处理该轮次，才能安全重置拼写状态。'
-                    : '为保护进行中拼写轮次的作答进度、操作标识及备份一致性，当前暂不支持重置仍在未完成拼写待答队列中的单词。请先完成以下拼写练习（或在后续轮次管理功能中处理）后再重试。'}
+                      ? '该单词仍存在于未完成的拼写轮次中。即使该单词已经移出原词本，也需要先处理该轮次（完成或逐个放弃），才能安全重置拼写状态。'
+                      : '部分单词仍存在于未完成的拼写轮次中。即使单词已经移出原词本，也需要先处理该轮次（完成或逐个放弃），才能安全重置拼写状态。'
+                    : '为保护进行中拼写轮次的作答进度、操作标识及备份一致性，当前暂不支持重置仍在未完成拼写待答队列中的单词。请先完成以下拼写练习，或逐个放弃对应未完成轮次后再重新核对重置。'}
                 </InlineMessage>
 
                 <ul className={styles.sessionList} aria-label="受影响的进行中拼写轮次">
@@ -224,6 +254,19 @@ export function SpellingResetSheet({
                               : ''}
                             已移出「{session.wordbookName}」，但该轮次持久断点尚未推进，仍需先处理该轮次。
                           </p>
+                        )}
+                        {onReloadPreviewAfterAbandon && (
+                          <div className={styles.sessionActions}>
+                            <Button
+                              variant="dangerTint"
+                              compact
+                              disabled={busy || loadingPreview || generationExpired}
+                              aria-label={`放弃此轮（${session.wordbookName} · ${session.studyDate}）`}
+                              onClick={openAbandonForSession(session.sessionId)}
+                            >
+                              放弃此轮
+                            </Button>
+                          </div>
                         )}
                       </li>
                     );
@@ -322,7 +365,7 @@ export function SpellingResetSheet({
               variant="secondary"
               fullWidth
               busy={loadingPreview}
-              disabled={busy}
+              disabled={sheetBusy}
               onClick={onRetryPreview}
             >
               {retryLabel}
@@ -332,8 +375,10 @@ export function SpellingResetSheet({
             ref={cancelRef}
             type="button"
             className={styles.safeButton}
-            disabled={busy}
-            onClick={onClose}
+            disabled={sheetBusy}
+            onClick={() => {
+              if (!sheetBusy) onClose();
+            }}
           >
             {safeButtonLabel}
           </button>
@@ -342,7 +387,7 @@ export function SpellingResetSheet({
               variant="danger"
               fullWidth
               busy={busy}
-              disabled={busy || loadingPreview || confirmDisabled}
+              disabled={sheetBusy || loadingPreview || confirmDisabled}
               onClick={onConfirm}
             >
               确认重置拼写状态
@@ -351,5 +396,23 @@ export function SpellingResetSheet({
         </div>
       </div>
     </Sheet>
+
+    {onReloadPreviewAfterAbandon && (
+      <AbandonSessionSheet
+        target={abandonTarget}
+        expectedGeneration={preview?.generation}
+        onAbandoned={async (result) => {
+          await onReloadPreviewAfterAbandon(result);
+        }}
+        onSessionResolvedExternally={() => {
+          onBlockingSessionResolvedExternally?.();
+        }}
+        onGenerationChanged={(changeMode) => {
+          onAbandonGenerationChanged?.(changeMode);
+        }}
+        onClose={() => setAbandonTarget(null)}
+      />
+    )}
+    </>
   );
 }

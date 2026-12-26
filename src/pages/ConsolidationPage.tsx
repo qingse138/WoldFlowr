@@ -10,13 +10,14 @@ import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import practice from '../components/StudyPractice.module.css';
+import { UnfinishedSessionsSheet } from '../components/UnfinishedSessionsSheet';
 import { WordbookPicker } from '../components/WordbookPicker';
 import { useConsolidationLaunch } from '../hooks/useConsolidationLaunch';
 import { useStudyRefresh, type StudyRefreshState } from '../hooks/useStudyRefresh';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { useWordbooks } from '../hooks/useWordbooks';
 import {
-  getConsolidationCandidates, listResumableConsolidationSessions, startConsolidationSession,
+  getConsolidationCandidates, getConsolidationSession, listResumableConsolidationSessions, startConsolidationSession,
 } from '../services/consolidation-sessions';
 import { DataGenerationError } from '../services/data-generation';
 import { getWordbook } from '../services/wordbooks';
@@ -43,6 +44,7 @@ export function ConsolidationPage() {
   const [selection, setSelection] = useState<ConsolidationSelection>('all');
   const [order, setOrder] = useState<ConsolidationOrder>('wordbook');
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
   const query = useRef(0);
   const alive = useRef(true);
 
@@ -114,6 +116,20 @@ export function ConsolidationPage() {
       }} />
       <div className={practice.page}>
         <InlineMessage>{consolidationNotice}</InlineMessage>
+        <div className={styles.row}>
+          <span />
+          <Button
+            variant="secondary"
+            compact
+            disabled={launch.busy || launch.blocked}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              setManageOpen(true);
+            }}
+          >
+            管理未完成练习
+          </Button>
+        </div>
         {error && <>
           <InlineMessage tone="error">{error}</InlineMessage>
           <Button variant="secondary" onClick={() => void refresh()}>重新读取</Button>
@@ -224,6 +240,59 @@ export function ConsolidationPage() {
           setLoading(true);
           void refresh();
         }}
+      />
+      <UnfinishedSessionsSheet
+        open={manageOpen}
+        kind="consolidation"
+        expectedGeneration={generation}
+        onResumeConsolidation={async (item) => {
+          const view = await getConsolidationSession(item.sessionId);
+          if (!alive.current) return;
+          if (view.generation !== generation) {
+            throw new DataGenerationError('generation-changed');
+          }
+          if (view.state === 'ready' || view.state === 'awaiting-continuation') {
+            setManageOpen(false);
+            void navigate(consolidationRoundPath(view.session.id), { replace: true, state });
+            return;
+          }
+          void refresh();
+          if (view.state === 'abandoned') {
+            throw new Error('该巩固轮次已在其他页面放弃，列表已刷新。');
+          }
+          if (view.state === 'completed') {
+            throw new Error('该巩固轮次已完成，列表已刷新。');
+          }
+          if (view.state === 'no-pending-words') {
+            throw new Error('该巩固轮次当前已无有效待办单词，列表已刷新。');
+          }
+          if (view.state === 'book-changed') {
+            throw new Error('当前单词本已变化，请先切回原词本后再继续。');
+          }
+          throw new Error('原单词本已删除，无法继续原轮次。');
+        }}
+        onSwitchWordbook={async (wordbookId) => {
+          try {
+            await selectActive(wordbookId);
+          } catch (switchErr: unknown) {
+            if (alive.current) void refresh();
+            throw switchErr;
+          }
+          if (!alive.current) return;
+          query.current++;
+          launch.reset();
+          setSetup(null);
+          setError(null);
+          setLoading(true);
+          void refresh();
+        }}
+        onChanged={() => {
+          if (alive.current) return refresh();
+        }}
+        onGenerationChanged={() => {
+          markGenerationExpired();
+        }}
+        onClose={() => setManageOpen(false)}
       />
     </>
   );

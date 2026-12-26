@@ -10,6 +10,7 @@ import { DailyPlanEditor } from '../components/DailyPlanEditor';
 import { LargeTitle } from '../components/LargeTitle';
 import { ProgressBar } from '../components/ProgressBar';
 import { TextField } from '../components/TextField';
+import { UnfinishedSessionsSheet } from '../components/UnfinishedSessionsSheet';
 import { WordbookPicker } from '../components/WordbookPicker';
 import {
   describeSpellingError, promptLabels, reopenSpellingHome, selectionLabels, spellingRoundPath, type SpellingSetupLocation,
@@ -90,11 +91,13 @@ export function SpellingPage() {
   const [loading, setLoading] = useState(true);
   const [readError, setReadError] = useState<string | null>(null);
   const [readAfterSave, setReadAfterSave] = useState(false);
+  const [sessionsInvalidated, setSessionsInvalidated] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState<PendingAction | null>(null);
   const [expired, setExpired] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
   const running = useRef(false);
   const alive = useRef(true);
   const sequence = useRef(0);
@@ -103,6 +106,7 @@ export function SpellingPage() {
   const lastContextRef = useRef<ActionContext | null | undefined>(undefined);
   const loadingRef = useRef(true);
   const readErrorRef = useRef<string | null>(null);
+  const expiredModeRef = useRef<'pre-commit' | 'post-commit' | null>(null);
   const [loadedDictVersion, setLoadedDictVersion] = useState<string | null | undefined>(undefined);
   const handledDictVersionRef = useRef<string | null | undefined>(undefined);
 
@@ -120,7 +124,13 @@ export function SpellingPage() {
     ? { prompt, selection, wordIds: manualIds, limit }
     : { prompt, selection, limit }, [prompt, selection, manualIds, limit]);
 
+  const readExpiredMode = useCallback(
+    (): 'pre-commit' | 'post-commit' | null => expiredModeRef.current,
+    [],
+  );
+
   const refresh = useCallback(async () => {
+    if (readExpiredMode() !== null) return;
     const id = ++sequence.current;
     loadingRef.current = true;
     setLoading(true);
@@ -130,7 +140,7 @@ export function SpellingPage() {
       const [candidates, list] = await Promise.all([getSpellingCandidates(options), listResumableSpellingSessions()]);
       if (candidates.generation !== generation || list.generation !== generation) throw new DataGenerationError('generation-changed');
       const book = candidates.wordbookId ? await getWordbook(candidates.wordbookId) : null;
-      if (id !== sequence.current) return;
+      if (id !== sequence.current || readExpiredMode() !== null) return;
       const nextContext: ActionContext | null =
         book && candidates.wordbookId === book.id
           ? {
@@ -153,29 +163,38 @@ export function SpellingPage() {
       setLoadedDictVersion(dictVersionAtStart);
       setData({ options, candidates, bookName: book?.name ?? null,
         sessions: list.sessions.filter(session => session.wordbookId === book?.id) });
+      setSessionsInvalidated(false);
       readErrorRef.current = null;
       setReadError(null);
       setReadAfterSave(false);
     } catch (error) {
       if (id !== sequence.current) return;
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        if (readExpiredMode() === null) {
+          expiredModeRef.current = 'pre-commit';
+        }
         actionEpochRef.current++;
         retryRef.current = null;
         setRetry(null);
         setActionError(null);
+        setReadAfterSave(false);
+        setSessionsInvalidated(true);
+        setData(null);
         setExpired(true);
       }
       setLoadedDictVersion(prev => (prev === undefined ? dictVersionAtStart : prev));
-      const message = describeSpellingError(error);
-      readErrorRef.current = message;
-      setReadError(message);
+      if (readExpiredMode() !== 'post-commit') {
+        const message = describeSpellingError(error);
+        readErrorRef.current = message;
+        setReadError(message);
+      }
     } finally {
       if (id === sequence.current) {
         loadingRef.current = false;
         setLoading(false);
       }
     }
-  }, [generation, options]);
+  }, [generation, options, readExpiredMode]);
 
   const refreshState: StudyRefreshState = data
     ? data.candidates.wordbookId === null || data.bookName !== null
@@ -200,7 +219,8 @@ export function SpellingPage() {
   const bookId = data?.candidates.wordbookId ?? null;
   const ids = manual?.bookId === bookId ? manual.ids : noWords;
   const mismatched = selection === 'manual' && manual !== null && manual.bookId !== bookId;
-  const previous = data?.sessions.find(session => session.spelling?.request)?.spelling?.request;
+  const visibleSessions = !expired && !sessionsInvalidated ? (data?.sessions ?? []) : [];
+  const previous = visibleSessions.find(session => session.spelling?.request)?.spelling?.request;
   const [limitRevision, setLimitRevision] = useState(0);
   const plan = data?.candidates.plan;
   const disabled = busy || retry !== null || expired;
@@ -232,6 +252,12 @@ export function SpellingPage() {
       setActionError(error instanceof SpellingError || error instanceof DataGenerationError
         ? describeSpellingError(error) : `保存失败，可重试。 ${describeSpellingError(error)}`);
       if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+        if (expiredModeRef.current === null) {
+          expiredModeRef.current = 'pre-commit';
+        }
+        setReadAfterSave(false);
+        setSessionsInvalidated(true);
+        setData(null);
         setExpired(true);
         retryRef.current = null;
         setRetry(null);
@@ -282,9 +308,32 @@ export function SpellingPage() {
     <>
       <div className={practice.page}>
         <LargeTitle title="单词拼写" trailing={<PageTools />} />
-        {entry?.from === 'wordbook' && <Button variant="plain" aria-label="返回" onClick={() => void navigate(-1)}>返回词表</Button>}
+        <div className={styles.session}>
+          {entry?.from === 'wordbook' ? (
+            <Button variant="plain" aria-label="返回" onClick={() => void navigate(-1)}>返回词表</Button>
+          ) : (
+            <span />
+          )}
+          <Button
+            variant="secondary"
+            compact
+            disabled={expired || busy}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              setManageOpen(true);
+            }}
+          >
+            管理未完成练习
+          </Button>
+        </div>
         {readError && <InlineMessage tone="error">
-          {readAfterSave ? `操作已保存，拼写计划读取失败。 ${readError}` : readError}
+          {expired
+            ? readError
+            : readAfterSave
+              ? `操作已保存，拼写计划读取失败。 ${readError}`
+              : sessionsInvalidated
+                ? `未完成轮次状态已变更，当前未能重新读取最新拼写断点，请点击「重新读取」核对最新状态。 ${readError}`
+                : readError}
         </InlineMessage>}
         {expired ? <Button onClick={reopenSpellingHome}>重新打开首页</Button> : readError &&
           <Button variant="secondary" busy={loading} onClick={() => void refresh()}>重新读取</Button>}
@@ -335,9 +384,9 @@ export function SpellingPage() {
           onPartialSaved={() => { void refresh(); }}
           onSaved={() => { setGoalEdit(false); setReadAfterSave(true); void refresh(); }} />}
 
-        {data && data.sessions.length > 0 && <Card className={styles.stack}>
+        {data && visibleSessions.length > 0 && <Card className={styles.stack}>
           <h2 className={styles.heading}>未完成的练习</h2>
-          {data.sessions.map((session, i) => {
+          {visibleSessions.map((session, i) => {
             const request = session.spelling?.request;
             return <div className={styles.session} key={session.id}>
               <div className={styles.sessionMeta}>
@@ -419,7 +468,7 @@ export function SpellingPage() {
                     </>}</p>}
                 </>}
             </div>}
-            <Button type="submit" variant={data.sessions.length ? "secondary" : "primary"} disabled={disabled || !ready || !validLimit || mismatched || !data.candidates.wordIds.length}>开始练习</Button>
+            <Button type="submit" variant={visibleSessions.length ? "secondary" : "primary"} disabled={disabled || !ready || !validLimit || mismatched || !data.candidates.wordIds.length}>开始练习</Button>
           </form>
           {expanded && selection === 'manual' && bookId && <>
             {mismatched && <InlineMessage tone="warning">所选单词来自另一个词本。请切回原词本，或在当前词本重新选择。</InlineMessage>}
@@ -433,6 +482,66 @@ export function SpellingPage() {
           await selectActive(book.id);
           if (alive.current) void refresh();
         }} />
+      <UnfinishedSessionsSheet
+        open={manageOpen}
+        kind="spelling"
+        expectedGeneration={generation}
+        onResumeSpelling={async (item) => {
+          const view = await resumeSpellingSession(item.sessionId, generation);
+          if (!alive.current) return;
+          if (view.state === 'ready') {
+            setManageOpen(false);
+            void navigate(spellingRoundPath(view.session.id), { replace: true, state: { entry } });
+            return;
+          }
+          void refresh();
+          if (view.state === 'abandoned') {
+            throw new Error('该拼写轮次已在其他页面放弃，列表已刷新。');
+          }
+          if (view.state === 'completed') {
+            throw new Error('该拼写轮次已自然完成或已无可继续单词，列表已刷新。');
+          }
+          if (view.state === 'quota-reached') {
+            throw new Error('今日拼写额度已用完，当前无法继续此轮。');
+          }
+          if (view.state === 'book-changed') {
+            throw new Error('当前单词本已变化，请先核对后再继续。');
+          }
+          throw new Error('原单词本已删除，无法继续原轮次。');
+        }}
+        onSwitchWordbook={async (wordbookId) => {
+          await selectActive(wordbookId);
+          if (alive.current) {
+            setSessionsInvalidated(true);
+            void refresh();
+          }
+        }}
+        onChanged={() => {
+          if (!alive.current) return;
+          setSessionsInvalidated(true);
+          return refresh();
+        }}
+        onGenerationChanged={(mode) => {
+          if (expiredModeRef.current !== 'post-commit') {
+            expiredModeRef.current = mode;
+          }
+          actionEpochRef.current++;
+          retryRef.current = null;
+          setRetry(null);
+          setActionError(null);
+          setReadAfterSave(false);
+          setSessionsInvalidated(true);
+          setData(null);
+          setExpired(true);
+          const message =
+            expiredModeRef.current === 'post-commit'
+              ? '数据已恢复，刚才提交的放弃操作可能已被恢复覆盖，请重新打开页面核对当前状态。'
+              : new DataGenerationError('generation-changed').message;
+          readErrorRef.current = message;
+          setReadError(message);
+        }}
+        onClose={() => setManageOpen(false)}
+      />
     </>
   );
 }

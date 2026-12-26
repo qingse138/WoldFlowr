@@ -37,9 +37,10 @@ function hintText(hint: SpellingHint): string {
   return hint.letters.map(({ letter, index }) => hint.kind === 'first-letter' ? letter : `第 ${index + 1} 位 ${letter}`).join('、');
 }
 
-export function SpellingQuestionCard({ question, disabled, onHint, onSubmit }: {
+export function SpellingQuestionCard({ question, disabled, timerPaused = false, onHint, onSubmit }: {
   question: SpellingQuestion;
   disabled: boolean;
+  timerPaused?: boolean;
   onHint: (kind: SpellingHintKind) => void;
   onSubmit: (answer: string, activeDurationMs: number) => void;
 }) {
@@ -81,7 +82,7 @@ export function SpellingQuestionCard({ question, disabled, onHint, onSubmit }: {
     inputRef.current?.focus({ preventScroll: true });
   }, [question.operationId]);
   const [answer, setAnswer] = useState('');
-  const timer = usePresentationTimer({ operationId: question.operationId, paused: disabled });
+  const timer = usePresentationTimer({ operationId: question.operationId, paused: disabled || timerPaused });
   const { prompt, hintsUsed } = question;
 
   return <Card className={`${styles.stack} ${styles.question}`}>

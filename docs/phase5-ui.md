@@ -779,6 +779,81 @@
   - **P3-1**：三个只读公共函数统一改为 `async function`，非法参数一律返回 rejected Promise（`.catch()` 与 `Promise.all` 可捕获）；同步修正 `INTERFACES.md` 与 `generation` 必填说明。
   - **P3-2**：新增 `database.test.ts` 2,001 单主键 + 4,001 复合主键真实多批迁移与第 2 批次失败回滚重试测试；登记 `primaryKeys()` 峰值、十万级游标分页优化、真机低存储升级与历史构建迁移常态化 CI 四项后续工程观察事项。
 - **验证结果**：3 次定向回归 **100/100 × 3**、4 套核心联合 **101/101**、3 次默认并行全量 `npm test` **72 文件 598/598 × 3**（`13.55s` / `13.88s` / `13.91s`）、`npm run build` 通过；Chromium + WebKit 双端生产 PWA **84 通过、0 失败、12 项历史归档跳过**（其中 `v4-migration-7906c4a.spec.ts` **8/8 零跳过**）。
+- **合并状态**：PR #28 已正式合并至 `main`（`15b14a453059d24d1cd7cf17324e4ecfce9824ec`，main CI `51804030339` 成功，Pages `51804030368` build 与 deploy 均成功），8C-2a 正式完成。
+
+---
+
+## 阶段五第八批 C-2b：未完成轮次管理界面、放弃安全交互及拼写重置联动验收
+
+- **分支与基线**：`ag/session-abandon-ui`，基于已核实 `main` `15b14a453059d24d1cd7cf17324e4ecfce9824ec`（PR #28 已合并，main CI `51804030339` 与 Pages `51804030368` 均成功）。
+- **边界遵守**：严格复用 8C-2a 核心服务完成真实 UI 与端到端闭环；未改动数据库 v4 Schema / 索引 / 物理表、Dexie 版本与 Backup v5、迁移与 SW 切换协议、`runDataWrite` 与持久代次、FSRS-6、8C-2a / 8C-1 / 8A / 8B / 导出核心服务、全局导航 / 主题 / 图标或项目依赖；页面/组件/Hooks 零 Dexie 直接导入；不实施背诵轮次放弃、不提供删除历史记录、未提前进入 8D。
+
+### 实际界面能力与安全机制
+
+1. **未完成拼写与巩固轮次管理（`UnfinishedSessionsSheet.tsx`、`SpellingPage.tsx`、`ConsolidationPage.tsx`）**：
+   - `SpellingPage` 与 `ConsolidationPage` 均提供常驻可达的「管理未完成练习」入口（无当前词本、目标为 0、额度耗尽、无候选词、词典不可用或主候选读取失败时均独立可用；管理读取失败不阻塞正常学习入口）。
+   - 按需只读调用 `listUnfinishedSpellingSessions(expectedGeneration)` 与 `listUnfinishedConsolidationSessions(expectedGeneration)`，覆盖当前词本、非当前词本（显式提供「切换至『…』」安全切本入口并在切本成功后重读最新状态，绝不自动切本）、已删除来源词本（不提供无效续练、不创建同名替代词本）、往日学习日、额度耗尽、无有效待办、`allWordbooks` 与无 `spelling` 字段旧轮次、`awaiting-continuation` 及重复待办；前端每批 20 条内存分批展示避免静默截断，支持有界合并前台刷新；打开/关闭纯只读零写入。
+   - 拼写卡片准确展示真实已答 `scoredCount` / `uniqueAnsweredCount`（绝不用 `position` 冒充）、持久剩余队列 `remainingCount` 与当前可练 `actionableRemainingCount`（不将无有效待办的活跃轮次伪装为自然完成）；巩固卡片准确区分 `scoredCount`、`uniqueScoredWordCount`、`remainingCount`、`actionableRemainingCount` 与 `repeatingCount`（绝不用 `snapshotCount - remainingCount` 推算）。
+2. **共享危险确认与写后代次隔离（`AbandonSessionSheet.tsx`）**：
+   - 所有放弃入口统一打开 `AbandonSessionSheet`，实时调用 `previewAbandonSession` 并在提交时严格使用同一成功预览返回的 `(kind, sessionId, confirmation, generation)` + `confirmed: true`（绝不使用新 Context `generation` 替换旧预览代次，绝不展示用户错拼原文、未答答案或未翻面释义）。
+   - 完整实现 16 态状态机（含 `loading-preview`、`ready`、`refreshing`、`submitting`、`preview-changed`、`already-completed`、`already-abandoned`、`session-not-found`、`generation-changed`、`generation-unavailable`、`preview-failed`、`submit-failed`、`committed-verifying`、`committed-reload-failed`、`committed-gen-unavailable`、`committed-restored`），默认聚焦安全「取消/关闭」、`busy` 锁防关闭、同步 ref 拦截同事件循环双击与 `focus + click` 竞态、`preview-changed` 自动只读重读并强制再次确认（绝不自动提交）、在途写操作不因卸载取消并持续受 `trackAppWrite` 保护。
+   - 提交成功后执行写前/写后双阶段代次核实与只读页面/列表刷新：重读失败明确提示「本轮已放弃，但当前状态暂时无法重新读取。」并仅提供只读「重新核对状态」（零重复放弃写入）；写后发生无广播完整恢复立即进入最高优先级终态「数据已恢复，刚才提交的放弃操作可能已被恢复覆盖，请重新打开页面核对当前状态。」且不可被迟到 Toast/错误/刷新覆盖。
+3. **练习页放弃入口与 CE-44 嵌套联动（`SpellingPresentation.tsx`、`SpellingRoundPage.tsx`、`ConsolidationRoundPage.tsx`）**：
+   - 正常答题态在「已答」/「词表」`ResponsivePanel` 底部提供低干扰「放弃此轮练习」，暂停/受阻/额度耗尽/无有效待办/已删本活跃态在对应状态卡内提供放弃入口；普通「退出」保持保留断点语义；已完成或已放弃态隐藏放弃入口。
+   - 打开与取消确认保留拼写输入草稿、提示、`operationId`、当前题目、巩固翻面状态与真实断点，暂停前台展示计时且不抢移动端焦点；存在在途评分/提示/续练写入时同步阻断并发放弃；确认放弃后停止在途语音播放、清理失效反馈引用并收敛至只读已放弃页；拼写页嵌套打开 `WordDetail` → `SpellingResetSheet` 原地放弃当前活跃轮次时同步通知背景 `SpellingRoundPage` 立即停止继续作答与评分（CE-44）。
+4. **8C-1 拼写重置受阻原地联动（`SpellingResetSheet.tsx`、`WordDetailPage.tsx`、`WordbookDetailPage.tsx`）**：
+   - 每个阻断活跃拼写轮次独立展示「放弃此轮」按钮（不默认全选、不自动批量放弃、不自动重置）；原地经 `AbandonSessionSheet` 确认放弃并核实后立即作废旧重置预览凭证并重调 `previewSpellingReset`；多轮次阻断逐个解除，全部解除后仍须用户再次明确确认重置；取消重置后已完成的放弃保留且不删 `spellingCards`；放弃后重置预览重读失败仅提供只读「重新核对状态」零重复放弃、零自动重置。
+5. **已放弃轮次历史与错词重练（`SpellingRoundPage.tsx`、`ConsolidationRoundPage.tsx`）**：
+   - 已放弃拼写页展示「本轮拼写已放弃」、真实评分数/错词数/正确率/有效用时、只读「查看已答单词」「查看本轮错词」（零错误输入泄露），无自然完成庆祝文案，复用 8B 错词重练契约（`getSpellingRoundReview` + `startSpellingSession` `selection: 'manual'`、无 `limit` 截断、仅计 `Again`、核验原词本/当前词本/成员/解析/释义/听写/代次、保留原 `requestId` 失败重试、原已放弃轮次保持永久已放弃）。
+   - 已放弃巩固页展示「本轮巩固已放弃」、真实评分次数/不同词数/四档分布/有效用时与已练习词表，消除全部待办与重复待办标签，绝不调用 `startNewConsolidationRound`；零评分放弃呈现简洁空态且不伪造 `0%`。
+
+### 生产构建截图（27 张）
+
+执行 `npm run build` 后运行 `node e2e/session-abandon-ui-screenshots.mjs`（校验 5 视口 0 横向溢出、0 页面错误、安全「取消」默认聚焦及危险按钮触控高度 `>= 44px`），截图保存于 `docs/screenshots/session-abandon-ui/`：
+
+| 场景 | 320 × 568 | 390 × 844 | 820 × 1180 | 1180 × 820 | 1440 × 900 | 深色（390 × 844） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 拼写未完成管理（含当前/非当前/已删本） | [320x568](screenshots/session-abandon-ui/320x568-spelling-management.png) | [390x844](screenshots/session-abandon-ui/390x844-spelling-management.png) | [820x1180](screenshots/session-abandon-ui/820x1180-spelling-management.png) | [1180x820](screenshots/session-abandon-ui/1180x820-spelling-management.png) | [1440x900](screenshots/session-abandon-ui/1440x900-spelling-management.png) | [深色](screenshots/session-abandon-ui/390x844-spelling-management-dark.png) |
+| 放弃轮次危险确认 | [320x568](screenshots/session-abandon-ui/320x568-abandon-confirm.png) | [390x844](screenshots/session-abandon-ui/390x844-abandon-confirm.png) | [820x1180](screenshots/session-abandon-ui/820x1180-abandon-confirm.png) | [1180x820](screenshots/session-abandon-ui/1180x820-abandon-confirm.png) | [1440x900](screenshots/session-abandon-ui/1440x900-abandon-confirm.png) | [深色](screenshots/session-abandon-ui/390x844-abandon-confirm-dark.png) |
+| 写入冲突重确认提示 | — | [390x844](screenshots/session-abandon-ui/390x844-abandon-conflict.png) | — | — | — | — |
+| 已放弃拼写历史与错词重练 | [320x568](screenshots/session-abandon-ui/320x568-abandoned-spelling-history.png) | [390x844](screenshots/session-abandon-ui/390x844-abandoned-spelling-history.png) | — | — | [1440x900](screenshots/session-abandon-ui/1440x900-abandoned-spelling-history.png) | [深色](screenshots/session-abandon-ui/390x844-abandoned-spelling-history-dark.png) |
+| 巩固未完成管理（含重复待办） | — | [390x844](screenshots/session-abandon-ui/390x844-consolidation-management.png) | — | [1180x820](screenshots/session-abandon-ui/1180x820-consolidation-management.png) | — | [深色](screenshots/session-abandon-ui/390x844-consolidation-management-dark.png) |
+| 已放弃巩固历史 | — | [390x844](screenshots/session-abandon-ui/390x844-abandoned-consolidation-history.png) | — | — | — | [深色](screenshots/session-abandon-ui/390x844-abandoned-consolidation-history-dark.png) |
+| 8C-1 拼写重置受阻联动 | — | [390x844](screenshots/session-abandon-ui/390x844-reset-blocked-linkage.png) | — | [1180x820](screenshots/session-abandon-ui/1180x820-reset-blocked-linkage.png) | — | [深色](screenshots/session-abandon-ui/390x844-reset-blocked-linkage-dark.png) |
+| 多层嵌套模态（重置→放弃确认） | — | [390x844](screenshots/session-abandon-ui/390x844-nested-modal-reset-abandon.png) | — | [1180x820](screenshots/session-abandon-ui/1180x820-nested-modal-reset-abandon.png) | — | — |
+
+### 自动化验证结果与留存待办
+
+- **Vitest 单元与界面集成**：新增 `src/pages/__tests__/session-abandon-management.test.tsx`（5 项）、`session-abandon-concurrency.test.tsx`（5 项）、`session-abandon-flows.test.tsx`（7 项）完整覆盖 **CE-1 至 CE-45** 与 13 表/代次逐值核对；新增专项连续 3 次 **17/17 × 3**（`2.77s` / `2.77s` / `2.70s`）；默认并行**连续 3 次全量 `npm test` 全部 75 文件 615/615 通过（0 失败、0 跳过）**。
+- **TypeScript 严格检查与生产构建**：`npm run build`（4 套 `tsconfig` + Vite + Service Worker precache 13 项）通过。
+- **普通 Playwright 浏览器测试**：`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**。
+- **双端生产 PWA 回归（Chromium + WebKit 串行，合计 182 通过 / 0 失败 / 12 项历史构建归档跳过）**：
+  - `e2e/session-abandon-ui.spec.ts`（已注册至 `playwright.pwa.config.ts`）：**8/8 通过**（Chromium 4/4、WebKit 4/4）。
+  - `e2e/spelling-ui.spec.ts`：**40/40**、`e2e/consolidation-ui.spec.ts`：**14/14**、`e2e/spelling-state-reset.spec.ts`：**8/8**、`e2e/study-readonly-interfaces.spec.ts`：**6/6**、`e2e/word-note-conflict.spec.ts`：**6/6**、`e2e/study-experience-refinement.spec.ts`：**8/8**。
+  - `e2e/phase5-ui.spec.ts`（`UI-P1-1`）：**8/8**、`e2e/wordbook-refinement.spec.ts`：**16/16**、`e2e/search-word-detail-refinement.spec.ts`：**10/10**、`e2e/home-plan-refinement.spec.ts`：**10/10**、`e2e/v4-migration-7906c4a.spec.ts`（`WORDFLOW_7906C4A_DIST`）：**8/8 零跳过**、`e2e/pwa-audit.spec.ts`：**18/18**、`e2e/backup.spec.ts`：**22 通过 / 12 历史归档跳过**。
+- **真机待验与 8D 交接**：桌面模拟与 Windows WebKit 不替代 iPhone / iPad Safari 真机软键盘、语音取消、PWA 切后台恢复与低内存实测；继续原样保留 8D 历史技术债清单（`PLAN-P3-1`、`IMPORT-P3-1`、`STAT-P3-NEW-1`、`STAT-P3-NEW-2`、既有测试稳定性清单含 `study-experience-refinement.test.tsx:627` 与 76 并发下偶发的 `search-word-detail-review-fixes.test.tsx:696`、8B 永久回归覆盖缺口）留待后续 8D 独立处理。
+
+### PR #29 首次独立审查最小定向修复（P1-1 / P2-1 / P3-1）
+
+- **修复基线**：分支 `ag/session-abandon-ui`，修复前 HEAD `212a66f10215d60510434cdc291f4f3c115fc299`，原远端 CI `51813724315`，`main` 基线 `15b14a453059d24d1cd7cf17324e4ecfce9824ec`。严格限定产品改动于 `src/components/UnfinishedSessionsSheet.tsx`、`src/components/AbandonSessionSheet.tsx`、`src/pages/SpellingPage.tsx`。
+- **修复要点**：
+  - **P1-1（NB-3）**：`UnfinishedSessionsSheet.tsx` 在 `focus`/`pageshow`/有效 `visibilitychange` 触发时于 `queueMicrotask` 和首个 `await` 之前同步置位 `foregroundPendingRef` 与 `refreshing`，并在 `handleSwitchWordbook`、`handleResumeSpelling`、`handleResumeConsolidation` 与双端「放弃此轮」入口统一执行 `canInitiateRowAction()` 同步校验（覆盖挂载、打开态、`actionBusyRef`、`inFlightRef`、`foregroundPendingRef`、代次终态、列表已核实状态与嵌套确认弹层互斥）；刷新期间禁用行内按钮、失败仅保留只读重试绝不重放旧点击、先发起的合法写事务遇前台刷新不取消并在结算后补读收敛。
+  - **P2-1**：`AbandonSessionSheet.tsx` 在 `[targetKind, targetSessionId]` 目标切换与卸载清理中复位 `submittingRef`/`activeOpSeqRef`/`verifyingRef`，在 `handleConfirm` 与 `verifyPostCommit` 中双重校验 `openSessionSeq === sessionSeqRef.current` 与序号，保持已提交 A 写事务的 `trackAppWrite` 保护与 A 迟到 `resolve`/`reject`/`finally` 完全隔离，普通父组件重渲染同目标不解除提交锁。
+  - **P3-1**：`SpellingPage.tsx` 新增 `sessionsInvalidated` 与 `expiredModeRef`，管理抽屉变更后父页刷新失败时立即隐藏未经核实的旧「未完成的练习」卡片（不误报已放弃失败、不误称「当前没有未完成轮次」、不重复调用 `abandonSpellingSession`），保留只读「重新读取」恢复剩余合法轮次，刷新期间遇完整恢复立即清除旧状态并进入 `expired` 终态。
+- **定向与回归验证**：
+  - 新增 `src/pages/__tests__/session-abandon-review-fixes.test.tsx`（10 项覆盖 **A1–A12**、**B1–B8**、**C1–C4** 与 13 表/代次逐值零额外写入）；`session-abandon-management.test.tsx` 最小同步 1 处等待前台合并刷新完成后再触发 CE-22；`e2e/session-abandon-ui.spec.ts` 新增第 5 项双端浏览器 P1-1（NB-3）同事件循环拦截测试。
+  - 5 套 session-abandon UI 专项连续 3 次 **28/28 × 3**，`TZ=UTC` **28/28**，`TZ=Asia/Shanghai` **28/28**；默认并行**连续 3 次全量 `npm test` 全部 76 文件 625/625 通过（0 失败、0 跳过）**；`npm run build` 通过；Chromium + WebKit 双端生产 PWA 回归合计 **102/102 通过（0 失败、0 跳过）**（`session-abandon-ui.spec.ts` **10/10**、`spelling-state-reset.spec.ts` **8/8**、`study-readonly-interfaces.spec.ts` **6/6**、`spelling-ui.spec.ts` **40/40**、`consolidation-ui.spec.ts` **14/14**、`word-note-conflict.spec.ts` **6/6**、`home-plan-refinement.spec.ts` **10/10**、`phase5-ui.spec.ts` `UI-P1-1` **8/8**）。
+
+### PR #29 第二轮最小定向修复（P1-NEW-1 / NB-13）
+
+- **修复基线**：分支 `ag/session-abandon-ui`，修复前 HEAD `2a08acd2753d1cb0fe267e8e056ee9c1b504062a`，原远端 CI `51901644259`，`main` 基线 `15b14a453059d24d1cd7cf17324e4ecfce9824ec`。首轮 P1-1、P2-1、P3-1 及 NB-11/NB-12/NB-14/NB-15 均已通过独立复验关闭；本轮产品代码严格限定仅修改 `src/components/UnfinishedSessionsSheet.tsx`。
+- **修复要点**：
+  - 引入单调刷新需求版本计数器 `refreshDemandSeqRef`、`attemptedDemandSeqRef` 与 `coveredDemandSeqRef`；有效前台事件（`focus` / `pageshow` / `!document.hidden` 的 `visibilitychange`）在判断 `abandonTargetRef` / `actionBusyRef` / `inFlightRef` 前即同步递增 `refreshDemandSeqRef`，确保确认弹层打开期间（含微任务调度后才发现确认已开启的路径）绝不丢失刷新需求。
+  - `canInitiateRowAction()` 同步校验 `refreshDemandSeqRef <= coveredDemandSeqRef && !pendingRefreshRef`；`handleCloseAbandon` 在存在未覆盖刷新需求时同步启动 `loadSessions({ silent: true })`（在首个 `await` 前置位 `inFlightRef` 与 `refreshing`），在同事件循环内阻断关闭确认后立即点击旧切本、拼写续练、巩固续练与再次打开放弃确认；无前台事件正常取消零额外读取立即恢复合法操作。
+  - `loadSessions` 启动前捕获 `myTargetDemandSeq` 并仅在成功时推进 `coveredDemandSeqRef`，确保 `handleAfterAbandon` 已覆盖的需求在关闭时不重复读取，读取在途新触发的前台变化在关闭后自动尾随补读一次不丢失；读取失败安全留在错误态仅提供只读重试，终端恢复与关闭/切类型/卸载/StrictMode 完整复位。
+- **定向与回归验证**：
+  - `src/pages/__tests__/session-abandon-review-fixes.test.tsx` 新增 7 组覆盖 **NB-13a 至 NB-13l**（合计 17 项）与 13 表/代次逐值零额外写入核验；`session-abandon-management.test.tsx` 最小同步 1 处等待确认期 `focus` 触发的关闭后补读完成；`e2e/session-abandon-ui.spec.ts` 新增第 6 项真实浏览器 NB-13 回归。
+  - `session-abandon-review-fixes.test.tsx` 连续 3 次 **17/17 × 3**，5 套 Session-Abandon UI 联合 **35/35**（含 `TZ=UTC` **35/35**）；默认并行**连续 3 次全量 `npm test` 全部 76 文件 632/632 通过（0 失败、0 跳过）**；`npm run build` 通过；Chromium + WebKit 双端生产 PWA 回归合计 **88/88 通过（0 失败、0 跳过）**：`session-abandon-ui.spec.ts` **12/12**、`spelling-state-reset.spec.ts` **8/8**、`study-readonly-interfaces.spec.ts` **6/6**、`spelling-ui.spec.ts` **40/40**、`consolidation-ui.spec.ts` **14/14**、`phase5-ui.spec.ts` `UI-P1-1` **8/8**。
 
 
 
