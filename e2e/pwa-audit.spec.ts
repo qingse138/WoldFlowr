@@ -404,6 +404,7 @@ test('PR30 IR-1/5/6/9/13 建本成功后代次读取失败，只读重核选择�
   await retry.click();
   await expect(page).toHaveURL(pages.url + '#/books/' + created.id + '/import');
   await expect(page.getByRole('button', { name: /选择目标单词本/ })).toBeVisible();
-  expect(await calls.jsonValue()).toEqual({ creates: 1, checks: 3 });
+  // Two failed reads, then the successful retry checks both sides of the ID lookup.
+  expect(await calls.jsonValue()).toEqual({ creates: 1, checks: 4 });
   expect(await readLearningData(page)).toEqual(committed);
 });

@@ -248,8 +248,10 @@ describe('8D-1 导入目标创建', () => {
       expect(after).toEqual({ ...before, tables: { ...before.tables, wordbooks: rows } });
       if (holdRefresh) expect(after).toEqual(baseline);
       if (scenario === 'CE-11 留在A') {
-        expect(path()).toBe(bookImportPath(created[0].id));
+        // The write settles independently of the router committing the new page.
         await targetButton('新目标');
+        expect(path()).toBe(bookImportPath(created[0].id));
+        expect(await snapshot()).toEqual(after);
         return;
       }
     }
@@ -372,10 +374,58 @@ describe('PR30 导入目标提交后核对', () => {
     } else {
       await screen.findByRole('button', { name: '选择目标单词本，当前为 ' + (scenario.includes('改名') ? '新名称' : '同名') });
       expect(path()).toBe(bookImportPath(created!.id));
-      if (scenario.includes('连续失败')) expect(checks).toHaveBeenCalledTimes(3);
+      if (scenario.includes('连续失败')) expect(checks).toHaveBeenCalledTimes(4);
     }
     expect(create).toHaveBeenCalledOnce();
     expect(await snapshot()).toEqual(baseline);
+  });
+
+  it('IR-3/4 读取目标期间恢复，即使恢复包含同一 ID 也不能沿用旧选择', async () => {
+    const { path, pathA, checks, create, submit, committed } = await setup();
+    checks.mockRejectedValueOnce(unavailable());
+    submit();
+    await screen.findByText(/代次暂不可用/);
+    const created = await committed();
+    const restore = await prepareSilentRestore();
+    const gate = deferred();
+    const get = books.getWordbook;
+    const lookup = vi.spyOn(books, 'getWordbook').mockImplementationOnce(async id => {
+      await gate.promise;
+      return get(id);
+    });
+    fireEvent.click(retry());
+    await waitFor(() => expect(lookup).toHaveBeenCalledWith(created.id));
+    await restore();
+    const restored = await snapshot();
+    expect(restored.tables.wordbooks).toContainEqual(created);
+    gate.resolve();
+    await screen.findByText(/数据已恢复，先前创建/);
+    expect(path()).toBe(pathA);
+    expect(create).toHaveBeenCalledOnce();
+    expect(checks).toHaveBeenCalledTimes(3);
+    expect(await snapshot()).toEqual(restored);
+  });
+
+  it('IR-7 代次核对挂起时删除已创建目标，禁止导航到已删除 ID', async () => {
+    const { path, pathA, checks, create, submit, committed } = await setup();
+    const gate = deferred();
+    checks.mockRejectedValueOnce(unavailable()).mockImplementationOnce(async () => {
+      await gate.promise;
+      return generation.readDataGeneration(db);
+    });
+    submit();
+    await screen.findByText(/代次暂不可用/);
+    const created = await committed();
+    fireEvent.click(retry());
+    await waitFor(() => expect(checks).toHaveBeenCalledTimes(2));
+    await books.deleteWordbook(created.id);
+    const deleted = await snapshot();
+    gate.resolve();
+    await waitFor(() => expect(screen.queryByText(/代次暂不可用/)).toBeNull());
+    expect(path()).toBe(pathA);
+    expect(screen.getByText(/目标词本已不存在/)).toBeTruthy();
+    expect(create).toHaveBeenCalledOnce();
+    expect(await snapshot()).toEqual(deleted);
   });
 
   it('IR-10/14 已有词本选择读取失败不误报创建，重选不写入', async () => {

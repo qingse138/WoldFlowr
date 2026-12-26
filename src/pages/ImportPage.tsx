@@ -918,6 +918,15 @@ export function ImportPage() {
     try {
       const refreshed = await refresh();
       if (!current()) return;
+      // The first check can itself stall while another page deletes the book.
+      // Read the ID afterwards, then guard against a restore during that lookup.
+      problem = 'unverified';
+      const beforeLookup = await getDataGeneration();
+      if (!current()) return;
+      if (beforeLookup !== target.generation) {
+        setRecovery({ ...target, problem: 'restored' });
+        return;
+      }
       problem = 'selection';
       const latest = await getWordbook(target.book.id);
       if (!current()) return;
