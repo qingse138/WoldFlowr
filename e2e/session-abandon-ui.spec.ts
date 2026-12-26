@@ -471,4 +471,120 @@ test.describe('阶段五第八批 C-2b：未完成轮次管理、放弃安全交
     await expect(page.getByRole('dialog', { name: '放弃这轮拼写练习？' })).toHaveCount(0);
     await assertUnchanged(page, baseline);
   });
+
+  test('6. P1-NEW-1 (NB-13)：打开确认弹层期间他页变更并触发 focus，取消确认后立即点击旧切本/续练/放弃严格拦截零写入并收敛列表（13 表逐值核验）', async ({
+    page,
+    context,
+    pages,
+  }) => {
+    await setupFixtureAndInitialBook(page, pages, '确认期护栏甲', ['abandon', 'ability']);
+
+    // 创建第二个词本「确认期护栏乙」并开启轮次 B
+    await setupBook(page, pages, '确认期护栏乙', ['academic']);
+    await go(page, pages, '/spelling');
+    await page.getByRole('button', { name: '切换词本' }).click();
+    const pickerYi = page.getByRole('dialog', { name: '切换当前单词本' });
+    await pickerYi.getByRole('option', { name: /确认期护栏乙/ }).click();
+    await expect(pickerYi).toHaveCount(0);
+
+    await go(page, pages, '/books');
+    await page.getByRole('button', { name: '选择' }).click();
+    await page.getByRole('checkbox', { name: /academic/ }).check();
+    await page.getByRole('button', { name: '拼写所选' }).click();
+    await page.getByRole('button', { name: '开始练习', exact: true }).click();
+    await expect(page.getByRole('textbox', { name: '拼写答案' })).toBeVisible();
+
+    // 切回「确认期护栏甲」并分别开启轮次 A（abandon）与轮次 A1（ability）
+    await go(page, pages, '/spelling');
+    await page.getByRole('button', { name: '切换词本' }).click();
+    const pickerJia = page.getByRole('dialog', { name: '切换当前单词本' });
+    await pickerJia.getByRole('option', { name: /确认期护栏甲/ }).click();
+    await expect(pickerJia).toHaveCount(0);
+
+    await go(page, pages, '/books');
+    await page.getByRole('button', { name: '选择' }).click();
+    await page.getByRole('checkbox', { name: /abandon/ }).check();
+    await page.getByRole('button', { name: '拼写所选' }).click();
+    await page.getByRole('button', { name: '开始练习', exact: true }).click();
+    await expect(page.getByRole('textbox', { name: '拼写答案' })).toBeVisible();
+
+    await go(page, pages, '/books');
+    await page.getByRole('button', { name: '选择' }).click();
+    await page.getByRole('checkbox', { name: /ability/ }).check();
+    await page.getByRole('button', { name: '拼写所选' }).click();
+    await page.getByRole('button', { name: '开始练习', exact: true }).click();
+    await expect(page.getByRole('textbox', { name: '拼写答案' })).toBeVisible();
+
+    // 第 1 页打开管理列表，看到 3 轮（A、A1 可继续，B 需切换词本），并打开轮次 A 的放弃确认弹层
+    await go(page, pages, '/spelling');
+    await page.getByRole('button', { name: '管理未完成练习' }).click();
+    const manageDialog = page.getByRole('dialog', { name: '管理未完成拼写练习' });
+    await expect(manageDialog.getByText('共 3 轮未完成练习')).toBeVisible();
+    await expect(manageDialog.getByRole('button', { name: '切换至「确认期护栏乙」' })).toBeVisible();
+    await expect(manageDialog.getByRole('button', { name: '继续练习' })).toHaveCount(2);
+
+    const rowFirstJia = manageDialog.getByRole('listitem').filter({ hasText: '当前词本' }).first();
+    await rowFirstJia.getByRole('button', { name: '放弃此轮' }).click();
+    const confirmDialog = page.getByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await expect(confirmDialog.getByRole('button', { name: '确认放弃' })).toBeEnabled();
+
+    // 第 2 页：放弃非当前词本的轮次 B，并移出甲词本中的 ability（使轮次 A1 无可继续单词）
+    const page2 = await context.newPage();
+    await go(page2, pages, '/spelling');
+    await page2.getByRole('button', { name: '管理未完成练习' }).click();
+    const manage2 = page2.getByRole('dialog', { name: '管理未完成拼写练习' });
+    const rowYi = manage2.getByRole('listitem').filter({ hasText: '确认期护栏乙' });
+    await rowYi.getByRole('button', { name: '放弃此轮' }).click();
+    const abYi = page2.getByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await abYi.getByRole('button', { name: '确认放弃' }).click();
+    await expect(abYi).toHaveCount(0);
+    await expect(manage2.getByText('共 2 轮未完成练习')).toBeVisible();
+
+    await go(page2, pages, '/books');
+    await page2.getByRole('button', { name: '选择' }).click();
+    await page2.getByRole('checkbox', { name: /ability/ }).check();
+    await page2.getByRole('button', { name: '移出' }).click();
+    await page2.getByRole('dialog', { name: /移出/ }).getByRole('button', { name: '移出' }).click();
+    await expect(page2.getByText('ability')).toHaveCount(0);
+    await page2.close();
+
+    // 拍下第 2 页完成变更后的 13 表与代次基线
+    const baseline = await readLearningData(page);
+
+    // 切回第 1 页（确认弹层仍开启）：先触发 focus，再在同事件循环内取消确认并立即点击旧切本、旧续练与旧放弃！
+    const triggeredCount = await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+      const manage = dialogs.find((d) => d.textContent?.includes('管理未完成拼写练习'));
+      const confirm = dialogs.find((d) => d.textContent?.includes('放弃这轮拼写练习？'));
+      if (!manage || !confirm) return 0;
+
+      const cancelBtn = Array.from(confirm.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === '取消',
+      );
+      const manageBtns = Array.from(manage.querySelectorAll('button'));
+      const staleSwitch = manageBtns.find((b) => b.textContent?.includes('切换至「确认期护栏乙」'));
+      const staleResumes = manageBtns.filter((b) => b.textContent?.trim() === '继续练习');
+      const staleAbandon = manageBtns.find((b) => b.textContent?.trim() === '放弃此轮');
+      if (!cancelBtn || !staleSwitch || staleResumes.length !== 2 || !staleAbandon) return 0;
+
+      cancelBtn.click();
+      staleSwitch.click();
+      for (const btn of staleResumes) {
+        btn.click();
+      }
+      staleAbandon.click();
+      return 1 + 1 + staleResumes.length + 1;
+    });
+    expect(triggeredCount).toBe(5);
+
+    // 确认弹层关闭且未重开，列表自动补读并收敛为 2 轮（乙轮消失、1 轮无可继续单词、仅剩 1 轮可继续），
+    // 且 13 表与持久代次（含 settings.activeWordbookId 与 learningSessions）严格零额外写入！
+    await expect(page.getByRole('dialog', { name: '放弃这轮拼写练习？' })).toHaveCount(0);
+    await expect(manageDialog.getByText('共 2 轮未完成练习')).toBeVisible();
+    await expect(manageDialog.getByText('无可继续单词')).toBeVisible();
+    await expect(manageDialog.getByRole('button', { name: '切换至「确认期护栏乙」' })).toHaveCount(0);
+    await expect(manageDialog.getByRole('button', { name: '继续练习' })).toHaveCount(1);
+    await assertUnchanged(page, baseline);
+  });
 });

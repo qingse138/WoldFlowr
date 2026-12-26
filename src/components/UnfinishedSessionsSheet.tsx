@@ -150,8 +150,7 @@ export function UnfinishedSessionsSheet({
   const aliveRef = useRef(true);
   const openRef = useRef(open);
   openRef.current = open;
-  const abandonTargetRef = useRef<AbandonSessionTarget | null>(abandonTarget);
-  abandonTargetRef.current = abandonTarget;
+  const abandonTargetRef = useRef<AbandonSessionTarget | null>(null);
   const openGenerationRef = useRef<DataGeneration>(expectedGeneration ?? contextGeneration);
   const sessionSeqRef = useRef(0);
   const fetchSeqRef = useRef(0);
@@ -159,6 +158,9 @@ export function UnfinishedSessionsSheet({
   const foregroundPendingRef = useRef(false);
   const pendingRefreshRef = useRef(false);
   const pendingPostActionRefreshRef = useRef(false);
+  const refreshDemandSeqRef = useRef(0);
+  const attemptedDemandSeqRef = useRef(0);
+  const coveredDemandSeqRef = useRef(0);
   const actionBusyRef = useRef(false);
   const listVerifiedRef = useRef(false);
   const terminalRestoredRef = useRef<'pre-commit' | 'post-commit' | null>(null);
@@ -178,6 +180,9 @@ export function UnfinishedSessionsSheet({
       foregroundPendingRef.current = false;
       pendingRefreshRef.current = false;
       pendingPostActionRefreshRef.current = false;
+      refreshDemandSeqRef.current = 0;
+      attemptedDemandSeqRef.current = 0;
+      coveredDemandSeqRef.current = 0;
       actionBusyRef.current = false;
       abandonTargetRef.current = null;
       listVerifiedRef.current = false;
@@ -192,6 +197,8 @@ export function UnfinishedSessionsSheet({
     foregroundPendingRef.current = false;
     pendingRefreshRef.current = false;
     pendingPostActionRefreshRef.current = false;
+    coveredDemandSeqRef.current = refreshDemandSeqRef.current;
+    attemptedDemandSeqRef.current = refreshDemandSeqRef.current;
     listVerifiedRef.current = false;
     setRefreshing(false);
     setActionNotice(null);
@@ -219,9 +226,12 @@ export function UnfinishedSessionsSheet({
       }
 
       const myFetchSeq = ++fetchSeqRef.current;
+      const myTargetDemandSeq = refreshDemandSeqRef.current;
+      attemptedDemandSeqRef.current = Math.max(attemptedDemandSeqRef.current, myTargetDemandSeq);
       inFlightRef.current = true;
       foregroundPendingRef.current = false;
       pendingRefreshRef.current = false;
+      let succeeded = false;
 
       if (options.silent) {
         setRefreshing(true);
@@ -241,6 +251,8 @@ export function UnfinishedSessionsSheet({
           ) {
             return;
           }
+          succeeded = true;
+          coveredDemandSeqRef.current = Math.max(coveredDemandSeqRef.current, myTargetDemandSeq);
           listVerifiedRef.current = true;
           setState({
             kind: 'ready',
@@ -257,6 +269,8 @@ export function UnfinishedSessionsSheet({
           ) {
             return;
           }
+          succeeded = true;
+          coveredDemandSeqRef.current = Math.max(coveredDemandSeqRef.current, myTargetDemandSeq);
           listVerifiedRef.current = true;
           setState({
             kind: 'ready',
@@ -292,8 +306,11 @@ export function UnfinishedSessionsSheet({
           openSessionSeq === sessionSeqRef.current &&
           myFetchSeq === fetchSeqRef.current
         ) {
+          const hasNewerDemand = succeeded
+            ? refreshDemandSeqRef.current > coveredDemandSeqRef.current
+            : refreshDemandSeqRef.current > myTargetDemandSeq;
           if (
-            pendingRefreshRef.current &&
+            (pendingRefreshRef.current || hasNewerDemand) &&
             aliveRef.current &&
             openRef.current &&
             terminalRestoredRef.current === null &&
@@ -323,6 +340,9 @@ export function UnfinishedSessionsSheet({
     foregroundPendingRef.current = false;
     pendingRefreshRef.current = false;
     pendingPostActionRefreshRef.current = false;
+    refreshDemandSeqRef.current = 0;
+    attemptedDemandSeqRef.current = 0;
+    coveredDemandSeqRef.current = 0;
     actionBusyRef.current = false;
     abandonTargetRef.current = null;
     listVerifiedRef.current = false;
@@ -345,9 +365,10 @@ export function UnfinishedSessionsSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, kind]);
 
-  // Bounded foreground refresh while open (paused when nested AbandonSessionSheet is open).
-  // Establishes synchronous refresh protection BEFORE queueMicrotask or any await so
-  // same-event-loop focus + click races cannot dispatch stale actions.
+  // Bounded foreground refresh while open.
+  // Records every valid foreground demand monotonically (even while nested AbandonSessionSheet
+  // is open or an action/read is in flight) and establishes synchronous refresh protection
+  // BEFORE queueMicrotask or any await so same-event-loop races cannot dispatch stale actions.
   useEffect(() => {
     if (!open) return;
     let sameTickScheduled = false;
@@ -357,7 +378,15 @@ export function UnfinishedSessionsSheet({
       if (cancelled) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       if (!aliveRef.current || !openRef.current) return;
-      if (terminalRestoredRef.current !== null || abandonTargetRef.current !== null) return;
+      if (terminalRestoredRef.current !== null) return;
+
+      // Record this valid foreground demand before deferring or scheduling so it is
+      // never silently dropped while AbandonSessionSheet is open or a read/write is in flight.
+      refreshDemandSeqRef.current += 1;
+
+      if (abandonTargetRef.current !== null) {
+        return;
+      }
 
       // Never cancel an already-initiated legitimate write; queue a bounded read-only
       // refresh once the active write settles.
@@ -404,6 +433,7 @@ export function UnfinishedSessionsSheet({
           return;
         }
         if (abandonTargetRef.current !== null) {
+          // refreshDemandSeqRef was already incremented above; defer until confirm closes.
           foregroundPendingRef.current = false;
           if (aliveRef.current && !inFlightRef.current) {
             setRefreshing(false);
@@ -429,12 +459,20 @@ export function UnfinishedSessionsSheet({
     };
   }, [open, loadSessions]);
 
+  const hasPendingDeferredRefresh = () =>
+    pendingRefreshRef.current ||
+    (refreshDemandSeqRef.current > coveredDemandSeqRef.current &&
+      (listVerifiedRef.current ||
+        refreshDemandSeqRef.current > attemptedDemandSeqRef.current));
+
   const canInitiateRowAction = () =>
     aliveRef.current &&
     openRef.current &&
     !actionBusyRef.current &&
     !inFlightRef.current &&
     !foregroundPendingRef.current &&
+    refreshDemandSeqRef.current <= coveredDemandSeqRef.current &&
+    !pendingRefreshRef.current &&
     terminalRestoredRef.current === null &&
     abandonTargetRef.current === null &&
     listVerifiedRef.current;
@@ -452,6 +490,29 @@ export function UnfinishedSessionsSheet({
   const handleCloseAbandon = () => {
     abandonTargetRef.current = null;
     setAbandonTarget(null);
+    if (
+      !aliveRef.current ||
+      !openRef.current ||
+      terminalRestoredRef.current !== null
+    ) {
+      return;
+    }
+    if (!hasPendingDeferredRefresh()) {
+      return;
+    }
+    if (actionBusyRef.current) {
+      pendingPostActionRefreshRef.current = true;
+      return;
+    }
+    if (inFlightRef.current) {
+      // In-flight loadSessions's finally checks pendingRefreshRef || hasNewerDemand,
+      // preserving deferred refreshes without forcing a duplicate fetch when already covered.
+      return;
+    }
+    pendingRefreshRef.current = false;
+    // Synchronously starts silent reload (sets inFlightRef & refreshing before first await),
+    // blocking same-tick stale clicks immediately on confirm close.
+    void loadSessions({ silent: true });
   };
 
   const handleManualRefresh = () => {
@@ -505,13 +566,15 @@ export function UnfinishedSessionsSheet({
         actionBusyRef.current = false;
         if (aliveRef.current) setSwitchingBookId(null);
         if (
-          pendingPostActionRefreshRef.current &&
+          (pendingPostActionRefreshRef.current || hasPendingDeferredRefresh()) &&
+          !inFlightRef.current &&
           aliveRef.current &&
           openRef.current &&
           terminalRestoredRef.current === null &&
           abandonTargetRef.current === null
         ) {
           pendingPostActionRefreshRef.current = false;
+          pendingRefreshRef.current = false;
           void loadSessions({ silent: true });
         }
       }
@@ -550,13 +613,15 @@ export function UnfinishedSessionsSheet({
         actionBusyRef.current = false;
         if (aliveRef.current) setBusySessionId(null);
         if (
-          pendingPostActionRefreshRef.current &&
+          (pendingPostActionRefreshRef.current || hasPendingDeferredRefresh()) &&
+          !inFlightRef.current &&
           aliveRef.current &&
           openRef.current &&
           terminalRestoredRef.current === null &&
           abandonTargetRef.current === null
         ) {
           pendingPostActionRefreshRef.current = false;
+          pendingRefreshRef.current = false;
           void loadSessions({ silent: true });
         }
       }
@@ -595,13 +660,15 @@ export function UnfinishedSessionsSheet({
         actionBusyRef.current = false;
         if (aliveRef.current) setBusySessionId(null);
         if (
-          pendingPostActionRefreshRef.current &&
+          (pendingPostActionRefreshRef.current || hasPendingDeferredRefresh()) &&
+          !inFlightRef.current &&
           aliveRef.current &&
           openRef.current &&
           terminalRestoredRef.current === null &&
           abandonTargetRef.current === null
         ) {
           pendingPostActionRefreshRef.current = false;
+          pendingRefreshRef.current = false;
           void loadSessions({ silent: true });
         }
       }

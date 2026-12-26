@@ -455,10 +455,16 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
     // CE-23 & CE-24: Close A (leaving slowRefresh unresolved), open B, then resolve late A -> must NOT pollute B or release B's lock!
     fireEvent.click(within(confirmSheet).getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull());
+    // P1-NEW-1 (NB-13): the focus event dispatched while confirmSheet was open now triggers a
+    // deferred post-cancel list refresh that intentionally blocks row actions until settled.
+    await within(sheet).findByRole('button', { name: '刷新' });
+    await waitFor(() =>
+      expect((within(sheet).getAllByRole('button', { name: '放弃此轮' })[1] as HTMLButtonElement).disabled).toBe(false),
+    );
 
     const slowB = deferred<Awaited<ReturnType<typeof realPreview>>>();
     previewSpy.mockImplementationOnce(() => slowB.promise);
-    fireEvent.click(abandonBtns[1]);
+    fireEvent.click(within(sheet).getAllByRole('button', { name: '放弃此轮' })[1]);
     const confirmB = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
     await within(confirmB).findByText(/正在核对轮次进度/);
 

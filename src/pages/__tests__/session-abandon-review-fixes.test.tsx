@@ -28,6 +28,7 @@ import { saveCustomWord } from '../../services/dictionary';
 import { rateRecall, startSelectedRecallSession } from '../../services/recall-sessions';
 import * as sessionAbandonService from '../../services/session-abandon';
 import {
+  abandonConsolidationSession,
   abandonSpellingSession,
   previewAbandonSession,
 } from '../../services/session-abandon';
@@ -1214,5 +1215,621 @@ describe('PR #29 Independent Review Fixes (P1-1 A1–A12, P2-1 B1–B8, P3-1 C1�
     expect(screen.queryByText(/操作已保存/)).toBeNull();
     expect(screen.queryByRole('button', { name: '重新读取' })).toBeNull();
     expectExact13TablesAndGenerationEqual(await snapshotDb(), restoredSnapshot);
+  });
+
+  // =========================================================================
+  // GROUP D: P1-NEW-1 (NB-13a–NB-13l) — Deferred foreground refresh across
+  //          nested AbandonSessionSheet open/cancel/confirm/external-resolve
+  // =========================================================================
+
+  it('NB-13a: exact original counterexample — open confirm A, other tab abandons B & removes A1 member, focus, cancel A, immediately click stale switch/resume/abandon -> 0 writes, 13-table zero diff, list converges', async () => {
+    const { bookA, banana, today, spellingB } = await seedTwoBooksWithSpellingAndConsolidation();
+    // Create second active spelling session A1 on bookA (banana) so we have A, A1, B!
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 2, 0));
+    await startSpellingSession(
+      {
+        requestId: createSpellingRequestId(),
+        wordbookId: bookA.id,
+        studyDate: today,
+        prompt: 'dictation',
+        selection: 'manual',
+        wordIds: [banana],
+      },
+      0,
+    );
+
+    renderApp('/spelling');
+    fireEvent.click(await screen.findByRole('button', { name: '管理未完成练习' }));
+    const sheet = await screen.findByRole('dialog', { name: '管理未完成拼写练习' });
+    await within(sheet).findByText('共 3 轮未完成练习');
+
+    // Open AbandonSessionSheet on A (or A1 — pick the first bookA row)
+    const rows = within(sheet).getAllByRole('listitem');
+    const rowA = rows.find((li) => li.textContent?.includes('中文释义拼写'))!;
+    fireEvent.click(within(rowA).getByRole('button', { name: '放弃此轮' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirmDialog).findByRole('button', { name: '确认放弃' });
+
+    // Other tab abandons B (non-active book) AND removes banana (A1's member) from bookA
+    const prevB = await previewAbandonSession({
+      kind: 'spelling',
+      sessionId: spellingB.id,
+      expectedGeneration: 0,
+    });
+    await abandonSpellingSession(
+      {
+        kind: 'spelling',
+        sessionId: spellingB.id,
+        confirmation: prevB.confirmation,
+        confirmed: true,
+      },
+      0,
+    );
+    await removeWordbookWords(bookA.id, [banana], 0);
+    const baselineAfterOtherTab = await snapshotDb();
+
+    const setActiveSpy = vi.spyOn(wordbooksService, 'setActiveWordbook');
+    const resumeSpellingSpy = vi.spyOn(spellingSessionsService, 'resumeSpellingSession');
+    const abandonSpellingSpy = vi.spyOn(sessionAbandonService, 'abandonSpellingSession');
+    const abandonConsSpy = vi.spyOn(sessionAbandonService, 'abandonConsolidationSession');
+    const listSpy = vi.spyOn(sessionAbandonService, 'listUnfinishedSpellingSessions');
+
+    // Return to page while confirm A is open -> focus fires!
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    // Cancel confirm A AND immediately in the same tick click stale switch, resume, and abandon!
+    const staleSwitchBtn = within(sheet).getByRole('button', { name: '切换至「词本乙」' });
+    const staleResumeBtns = within(sheet).getAllByRole('button', { name: '继续练习' });
+    const staleAbandonBtn = within(sheet).getAllByRole('button', { name: '放弃此轮' })[0];
+    const cancelBtn = within(confirmDialog).getByRole('button', { name: '取消' });
+
+    act(() => {
+      fireEvent.click(cancelBtn);
+      fireEvent.click(staleSwitchBtn);
+      for (const btn of staleResumeBtns) {
+        fireEvent.click(btn);
+      }
+      fireEvent.click(staleAbandonBtn);
+    });
+
+    // Synchronously blocked with ZERO writes and NO reopened confirm dialog
+    expect(setActiveSpy).toHaveBeenCalledTimes(0);
+    expect(resumeSpellingSpy).toHaveBeenCalledTimes(0);
+    expect(abandonSpellingSpy).toHaveBeenCalledTimes(0);
+    expect(abandonConsSpy).toHaveBeenCalledTimes(0);
+    expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull();
+
+    // Deferred refresh runs exactly once and converges to 2 sessions (B gone, A1 no-pending-words, A still ready)
+    await within(sheet).findByText('共 2 轮未完成练习');
+    await within(sheet).findByText('无可继续单词');
+    expect(within(sheet).queryByRole('button', { name: '切换至「词本乙」' })).toBeNull();
+    expect(within(sheet).getAllByRole('button', { name: '继续练习' })).toHaveLength(1);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // Zero writes across all 13 user logical tables + runtimeState4.generation
+    expect(setActiveSpy).toHaveBeenCalledTimes(0);
+    expect(resumeSpellingSpy).toHaveBeenCalledTimes(0);
+    expect(abandonSpellingSpy).toHaveBeenCalledTimes(0);
+    expectExact13TablesAndGenerationEqual(await snapshotDb(), baselineAfterOtherTab);
+  });
+
+  it('NB-13b: consolidation counterpart — focus during confirm A then cancel blocks stale switch, resume, and reopen abandon with 0 writes and converges list', async () => {
+    const { bookA, apple, consolidationB } = await seedTwoBooksWithSpellingAndConsolidation();
+
+    renderApp('/consolidation');
+    fireEvent.click(await screen.findByRole('button', { name: '管理未完成练习' }));
+    const sheet = await screen.findByRole('dialog', { name: '管理未完成今日巩固' });
+    await within(sheet).findByText('共 2 轮未完成练习');
+
+    // Open confirm on consolidation A (current book)
+    const rowA = within(sheet)
+      .getAllByRole('listitem')
+      .find((li) => li.textContent?.includes('当前词本'))!;
+    fireEvent.click(within(rowA).getByRole('button', { name: '放弃此轮' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: '放弃这轮今日巩固？' });
+    await within(confirmDialog).findByRole('button', { name: '确认放弃' });
+
+    // Other tab abandons consolidation B and removes apple from bookA
+    const prevB = await previewAbandonSession({
+      kind: 'consolidation',
+      sessionId: consolidationB.id,
+      expectedGeneration: 0,
+    });
+    await abandonConsolidationSession(
+      {
+        kind: 'consolidation',
+        sessionId: consolidationB.id,
+        confirmation: prevB.confirmation,
+        confirmed: true,
+      },
+      0,
+    );
+    await removeWordbookWords(bookA.id, [apple], 0);
+    const baseline = await snapshotDb();
+
+    const setActiveSpy = vi.spyOn(wordbooksService, 'setActiveWordbook');
+    const getConsSpy = vi.spyOn(consolidationSessionsService, 'getConsolidationSession');
+    const resumeConsSpy = vi.spyOn(consolidationSessionsService, 'resumeConsolidationSession');
+    const abandonConsSpy = vi.spyOn(sessionAbandonService, 'abandonConsolidationSession');
+    const listConsSpy = vi.spyOn(sessionAbandonService, 'listUnfinishedConsolidationSessions');
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    const staleSwitch = within(sheet).getByRole('button', { name: '切换至「词本乙」' });
+    const staleResume = within(sheet).getByRole('button', { name: '继续练习' });
+    const staleAbandon = within(sheet).getAllByRole('button', { name: '放弃此轮' })[0];
+    const cancelBtn = within(confirmDialog).getByRole('button', { name: '取消' });
+
+    act(() => {
+      fireEvent.click(cancelBtn);
+      fireEvent.click(staleSwitch);
+      fireEvent.click(staleResume);
+      fireEvent.click(staleAbandon);
+    });
+
+    expect(setActiveSpy).toHaveBeenCalledTimes(0);
+    expect(getConsSpy).toHaveBeenCalledTimes(0);
+    expect(resumeConsSpy).toHaveBeenCalledTimes(0);
+    expect(abandonConsSpy).toHaveBeenCalledTimes(0);
+    expect(screen.queryByRole('dialog', { name: '放弃这轮今日巩固？' })).toBeNull();
+
+    await within(sheet).findByText('共 1 轮未完成练习');
+    await within(sheet).findByText('无有效待办');
+    expect(within(sheet).queryByRole('button', { name: '切换至「词本乙」' })).toBeNull();
+    expect(within(sheet).queryByRole('button', { name: '继续练习' })).toBeNull();
+    expect(listConsSpy).toHaveBeenCalledTimes(1);
+    expectExact13TablesAndGenerationEqual(await snapshotDb(), baseline);
+  });
+
+  it('NB-13c, NB-13d, NB-13g: focus/pageshow/visible visibilitychange each trigger 1 coalesced refresh on cancel; hidden visibilitychange & no-event cancel perform 0 extra reads and allow immediate action', async () => {
+    await seedTwoBooksWithSpellingAndConsolidation();
+
+    renderApp('/spelling');
+    fireEvent.click(await screen.findByRole('button', { name: '管理未完成练习' }));
+    const sheet = await screen.findByRole('dialog', { name: '管理未完成拼写练习' });
+    await within(sheet).findByText('共 2 轮未完成练习');
+
+    const before = await snapshotDb();
+    const listSpy = vi.spyOn(sessionAbandonService, 'listUnfinishedSpellingSessions');
+    const setActiveSpy = vi.spyOn(wordbooksService, 'setActiveWordbook');
+
+    // NB-13g: Open confirm -> NO foreground event -> cancel -> 0 extra list reads & immediate reopen works!
+    fireEvent.click(within(sheet).getAllByRole('button', { name: '放弃此轮' })[0]);
+    let confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm).findByRole('button', { name: '确认放弃' });
+    fireEvent.click(within(confirm).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull());
+    expect(listSpy).toHaveBeenCalledTimes(0);
+
+    // Immediately reopen confirm (zero delay, zero extra read)
+    fireEvent.click(within(sheet).getAllByRole('button', { name: '放弃此轮' })[0]);
+    confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm).findByRole('button', { name: '确认放弃' });
+    expect(listSpy).toHaveBeenCalledTimes(0);
+
+    // NB-13c (hidden): visibilitychange with document.hidden === true must NOT trigger refresh on cancel
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    fireEvent.click(within(confirm).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull());
+    expect(listSpy).toHaveBeenCalledTimes(0);
+
+    // NB-13c (pageshow): triggers exactly 1 refresh on cancel and blocks same-tick click
+    fireEvent.click(within(sheet).getAllByRole('button', { name: '放弃此轮' })[0]);
+    confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm).findByRole('button', { name: '确认放弃' });
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+      fireEvent.click(within(confirm).getByRole('button', { name: '取消' }));
+      fireEvent.click(within(sheet).getByRole('button', { name: '切换至「词本乙」' }));
+    });
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(1));
+    await within(sheet).findByRole('button', { name: '刷新' });
+    await waitFor(() =>
+      expect((within(sheet).getAllByRole('button', { name: '放弃此轮' })[0] as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(setActiveSpy).toHaveBeenCalledTimes(0);
+
+    // NB-13c (visible visibilitychange): triggers exactly 1 refresh on cancel and blocks same-tick click
+    fireEvent.click(within(sheet).getAllByRole('button', { name: '放弃此轮' })[0]);
+    confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm).findByRole('button', { name: '确认放弃' });
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      fireEvent.click(within(confirm).getByRole('button', { name: '取消' }));
+      fireEvent.click(within(sheet).getByRole('button', { name: '切换至「词本乙」' }));
+    });
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2));
+    await within(sheet).findByRole('button', { name: '刷新' });
+    await waitFor(() =>
+      expect((within(sheet).getAllByRole('button', { name: '放弃此轮' })[0] as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(setActiveSpy).toHaveBeenCalledTimes(0);
+
+    // NB-13d: 5 burst foreground events during confirm -> coalesced into strictly 1 refresh on cancel!
+    fireEvent.click(within(sheet).getAllByRole('button', { name: '放弃此轮' })[0]);
+    confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm).findByRole('button', { name: '确认放弃' });
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('pageshow'));
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('pageshow'));
+    });
+    fireEvent.click(within(confirm).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(3));
+    await within(sheet).findByRole('button', { name: '刷新' });
+    // Flush microtasks to verify no duplicate 4th read fires
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(listSpy).toHaveBeenCalledTimes(3);
+    expectExact13TablesAndGenerationEqual(await snapshotDb(), before);
+  });
+
+  it('NB-13e, NB-13f: pending post-cancel refresh disables & blocks all stale actions until resolved; failed post-cancel refresh hides stale actions and recovers via read-only retry', async () => {
+    const { spellingB } = await seedTwoBooksWithSpellingAndConsolidation();
+
+    renderApp('/spelling');
+    fireEvent.click(await screen.findByRole('button', { name: '管理未完成练习' }));
+    const sheet = await screen.findByRole('dialog', { name: '管理未完成拼写练习' });
+    await within(sheet).findByText('共 2 轮未完成练习');
+
+    // Open confirm A
+    fireEvent.click(within(sheet).getAllByRole('button', { name: '放弃此轮' })[0]);
+    const confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm).findByRole('button', { name: '确认放弃' });
+
+    // Other tab abandons B
+    const prevB = await previewAbandonSession({
+      kind: 'spelling',
+      sessionId: spellingB.id,
+      expectedGeneration: 0,
+    });
+    await abandonSpellingSession(
+      { kind: 'spelling', sessionId: spellingB.id, confirmation: prevB.confirmation, confirmed: true },
+      0,
+    );
+    const baseline = await snapshotDb();
+
+    const realList = sessionAbandonService.listUnfinishedSpellingSessions;
+    const pendingPostCancel = deferred<Awaited<ReturnType<typeof realList>>>();
+    const listSpy = vi
+      .spyOn(sessionAbandonService, 'listUnfinishedSpellingSessions')
+      .mockImplementationOnce(() => pendingPostCancel.promise);
+    const setActiveSpy = vi.spyOn(wordbooksService, 'setActiveWordbook');
+    const resumeSpy = vi.spyOn(spellingSessionsService, 'resumeSpellingSession');
+    const abandonSpy = vi.spyOn(sessionAbandonService, 'abandonSpellingSession');
+
+    // NB-13e: focus during confirm, then cancel -> refresh hangs pending; all old buttons disabled & blocked
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    fireEvent.click(within(confirm).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull());
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(1));
+
+    const switchBtn = within(sheet).getByRole('button', { name: '切换至「词本乙」' }) as HTMLButtonElement;
+    const resumeBtn = within(sheet).getByRole('button', { name: '继续练习' }) as HTMLButtonElement;
+    const abandonBtn = within(sheet).getAllByRole('button', { name: '放弃此轮' })[0] as HTMLButtonElement;
+    expect(switchBtn.disabled).toBe(true);
+    expect(resumeBtn.disabled).toBe(true);
+    expect(abandonBtn.disabled).toBe(true);
+    fireEvent.click(switchBtn);
+    fireEvent.click(resumeBtn);
+    fireEvent.click(abandonBtn);
+    expect(setActiveSpy).toHaveBeenCalledTimes(0);
+    expect(resumeSpy).toHaveBeenCalledTimes(0);
+    expect(abandonSpy).toHaveBeenCalledTimes(0);
+    expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull();
+
+    // NB-13f: Reject pending post-cancel refresh -> stale buttons disappear, only read-only「重新读取」remains
+    await act(async () => {
+      pendingPostCancel.reject(new Error('post-cancel-refresh-failed'));
+      await Promise.resolve();
+    });
+    await within(sheet).findByText(/读取未完成轮次失败/);
+    expect(within(sheet).queryByRole('button', { name: '切换至「词本乙」' })).toBeNull();
+    expect(within(sheet).queryByRole('button', { name: '继续练习' })).toBeNull();
+    expect(within(sheet).queryByRole('button', { name: '放弃此轮' })).toBeNull();
+
+    // Manual read-only retry succeeds -> converges to latest 1 session and allows legal action
+    listSpy.mockImplementation(realList);
+    fireEvent.click(within(sheet).getByRole('button', { name: '重新读取' }));
+    await within(sheet).findByText('共 1 轮未完成练习');
+    expect(within(sheet).queryByRole('button', { name: '切换至「词本乙」' })).toBeNull();
+    const legalAbandon = within(sheet).getByRole('button', { name: '放弃此轮' }) as HTMLButtonElement;
+    expect(legalAbandon.disabled).toBe(false);
+    fireEvent.click(legalAbandon);
+    const legalConfirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(legalConfirm).findByRole('button', { name: '确认放弃' });
+    expectExact13TablesAndGenerationEqual(await snapshotDb(), baseline);
+  });
+
+  it('NB-13h, NB-13i: handleAfterAbandon covering prior focus causes 0 duplicate reads on close; new focus + DB change DURING handleAfterAbandon triggers 1 trailing refresh so list converges', async () => {
+    const { bookA, banana, today, spellingB } = await seedTwoBooksWithSpellingAndConsolidation();
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 2, 0));
+    await startSpellingSession(
+      {
+        requestId: createSpellingRequestId(),
+        wordbookId: bookA.id,
+        studyDate: today,
+        prompt: 'dictation',
+        selection: 'manual',
+        wordIds: [banana],
+      },
+      0,
+    );
+
+    renderApp('/spelling');
+    fireEvent.click(await screen.findByRole('button', { name: '管理未完成练习' }));
+    const sheet = await screen.findByRole('dialog', { name: '管理未完成拼写练习' });
+    await within(sheet).findByText('共 3 轮未完成练习');
+
+    // NB-13h: Focus during confirm -> user confirms & abandons first session -> handleAfterAbandon covers demand -> 0 duplicate reads on close!
+    const realList = sessionAbandonService.listUnfinishedSpellingSessions;
+    const listSpy = vi.spyOn(sessionAbandonService, 'listUnfinishedSpellingSessions');
+    const rowA1 = within(sheet)
+      .getAllByRole('listitem')
+      .find((li) => li.textContent?.includes('英文听写') && li.textContent?.includes('当前词本'))!;
+    fireEvent.click(within(rowA1).getByRole('button', { name: '放弃此轮' }));
+    let confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    const confirmBtn1 = await within(confirm).findByRole('button', { name: '确认放弃' });
+    await waitFor(() => expect((confirmBtn1 as HTMLButtonElement).disabled).toBe(false));
+
+    // Focus while confirm is open -> AbandonSessionSheet re-verifies preview, demand seq increments
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() =>
+      expect((within(confirm).getByRole('button', { name: '确认放弃' }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    const beforeAbandon1 = await snapshotDb();
+
+    fireEvent.click(within(confirm).getByRole('button', { name: '确认放弃' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull());
+    await within(sheet).findByText('共 2 轮未完成练习');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // Strictly 1 list reload (handleAfterAbandon), ZERO duplicate reload on handleCloseAbandon!
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // Verify only the single abandoned session row changed across all 13 tables + generation
+    const afterAbandon1 = await snapshotDb();
+    expect(afterAbandon1.generation).toBe(beforeAbandon1.generation);
+    for (const tableName of userTableNames) {
+      if (tableName === 'learningSessions') continue;
+      expect(afterAbandon1.tables[tableName]).toEqual(beforeAbandon1.tables[tableName]);
+    }
+
+    // NB-13i: Defer handleAfterAbandon reload for session A; while that reload is IN FLIGHT,
+    // another tab abandons B AND focus fires -> trailing reload MUST run after confirm closes!
+    listSpy.mockClear();
+    const staleAfterAbandonGate = deferred<Awaited<ReturnType<typeof realList>>>();
+    let holdNextList = false;
+    listSpy.mockImplementation((gen) => {
+      if (holdNextList) {
+        holdNextList = false;
+        return staleAfterAbandonGate.promise;
+      }
+      return realList(gen);
+    });
+
+    const rowA = within(sheet)
+      .getAllByRole('listitem')
+      .find((li) => li.textContent?.includes('当前词本'))!;
+    fireEvent.click(within(rowA).getByRole('button', { name: '放弃此轮' }));
+    confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    const confirmBtn2 = await within(confirm).findByRole('button', { name: '确认放弃' });
+    await waitFor(() => expect((confirmBtn2 as HTMLButtonElement).disabled).toBe(false));
+
+    holdNextList = true;
+    fireEvent.click(confirmBtn2);
+    // Wait until handleAfterAbandon starts its deferred list reload
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(1));
+
+    // Capture the pre-B-abandon list snapshot (still includes B!)
+    const snapshotStillContainingB = await realList(0);
+    expect(snapshotStillContainingB.sessions.some((s) => s.sessionId === spellingB.id)).toBe(true);
+
+    // NOW while handleAfterAbandon's reload is STILL in flight: another tab abandons B AND focus fires!
+    const prevB = await previewAbandonSession({
+      kind: 'spelling',
+      sessionId: spellingB.id,
+      expectedGeneration: 0,
+    });
+    await abandonSpellingSession(
+      { kind: 'spelling', sessionId: spellingB.id, confirmation: prevB.confirmation, confirmed: true },
+      0,
+    );
+    const baselineAfterB = await snapshotDb();
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    // Resolve stale handleAfterAbandon reload (still containing B) -> confirm closes -> trailing reload MUST run!
+    await act(async () => {
+      staleAfterAbandonGate.resolve(snapshotStillContainingB);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull());
+    // Trailing reload fires (call #2) and converges to 0 unfinished sessions!
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2));
+    await within(sheet).findByText('当前没有未完成的练习轮次');
+    expectExact13TablesAndGenerationEqual(await snapshotDb(), baselineAfterB);
+  });
+
+  it('NB-13j, NB-13k: onSessionResolvedExternally with concurrent other-session changes converges with 0 extra writes & no permanent lock; full restore after confirm-time focus locks terminal state permanently', async () => {
+    const { spellingA, spellingB } = await seedTwoBooksWithSpellingAndConsolidation();
+    const backup = await exportBackup();
+
+    renderApp('/spelling');
+    fireEvent.click(await screen.findByRole('button', { name: '管理未完成练习' }));
+    const sheet = await screen.findByRole('dialog', { name: '管理未完成拼写练习' });
+    await within(sheet).findByText('共 2 轮未完成练习');
+
+    // NB-13j: Open confirm A; other tab abandons BOTH A and B; trigger focus -> onSessionResolvedExternally!
+    const rowA = within(sheet)
+      .getAllByRole('listitem')
+      .find((li) => li.textContent?.includes('当前词本'))!;
+    fireEvent.click(within(rowA).getByRole('button', { name: '放弃此轮' }));
+    const confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm).findByRole('button', { name: '确认放弃' });
+
+    const prevA = await previewAbandonSession({ kind: 'spelling', sessionId: spellingA.id, expectedGeneration: 0 });
+    await abandonSpellingSession(
+      { kind: 'spelling', sessionId: spellingA.id, confirmation: prevA.confirmation, confirmed: true },
+      0,
+    );
+    const prevB = await previewAbandonSession({ kind: 'spelling', sessionId: spellingB.id, expectedGeneration: 0 });
+    await abandonSpellingSession(
+      { kind: 'spelling', sessionId: spellingB.id, confirmation: prevB.confirmation, confirmed: true },
+      0,
+    );
+    const baselineAfterExternal = await snapshotDb();
+    const abandonSpy = vi.spyOn(sessionAbandonService, 'abandonSpellingSession');
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await within(confirm).findByText(/该轮次已被放弃/);
+    fireEvent.click(within(confirm).getAllByRole('button', { name: '关闭' })[1]);
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '放弃这轮拼写练习？' })).toBeNull());
+    await within(sheet).findByText('当前没有未完成的练习轮次');
+    expect(abandonSpy).toHaveBeenCalledTimes(0);
+    expectExact13TablesAndGenerationEqual(await snapshotDb(), baselineAfterExternal);
+
+    // Close and reset DB to test NB-13k cleanly (foreground event during confirm + full restore G0->G1)
+    cleanup();
+    await resetDb();
+    await seedTwoBooksWithSpellingAndConsolidation();
+    const backup2 = await exportBackup();
+
+    renderApp('/spelling');
+    fireEvent.click(await screen.findByRole('button', { name: '管理未完成练习' }));
+    const sheet2 = await screen.findByRole('dialog', { name: '管理未完成拼写练习' });
+    await within(sheet2).findByText('共 2 轮未完成练习');
+
+    fireEvent.click(within(sheet2).getAllByRole('button', { name: '放弃此轮' })[0]);
+    const confirm2 = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm2).findByRole('button', { name: '确认放弃' });
+
+    // Defer AbandonSessionSheet's focus preview so user cancels confirm BEFORE confirm hits generation-changed,
+    // exercising UnfinishedSessionsSheet's post-cancel refresh hitting generation-changed directly!
+    const holdPreview = deferred<Awaited<ReturnType<typeof previewAbandonSession>>>();
+    vi.spyOn(sessionAbandonService, 'previewAbandonSession').mockImplementationOnce(() => holdPreview.promise);
+
+    // Full restore advances DB generation 0 -> 1, then focus fires during confirm
+    const prepared = await prepareRestore(await validateBackup(backup2.text));
+    expect(await restoreBackup(prepared, true)).toMatchObject({ status: 'restored' });
+    const afterRestore = await snapshotDb();
+    expect(afterRestore.generation).toBe(1);
+
+    const setActiveSpy = vi.spyOn(wordbooksService, 'setActiveWordbook');
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+      fireEvent.click(within(confirm2).getByRole('button', { name: '取消' }));
+      fireEvent.click(within(sheet2).getByRole('button', { name: '切换至「词本乙」' }));
+    });
+
+    await within(sheet2).findByRole('button', { name: '重新打开首页' });
+    expect(setActiveSpy).toHaveBeenCalledTimes(0);
+
+    // Subsequent focus events MUST NOT overwrite terminal generation-changed state
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(within(sheet2).getByRole('button', { name: '重新打开首页' })).toBeTruthy();
+    expectExact13TablesAndGenerationEqual(await snapshotDb(), afterRestore);
+    // Avoid unused variable warning on initial backup snapshot
+    expect(backup.text.length).toBeGreaterThan(0);
+  });
+
+  it('NB-13l: close/reopen, kind switch, late stale post-cancel refresh & StrictMode lifecycle isolation never stick refreshing/disabled or pollute new session', async () => {
+    await seedTwoBooksWithSpellingAndConsolidation();
+    const realSpellingList = sessionAbandonService.listUnfinishedSpellingSessions;
+
+    function LifecycleHarness() {
+      const [open, setOpen] = useState(true);
+      const [kind, setKind] = useState<'spelling' | 'consolidation'>('spelling');
+      return (
+        <StrictMode>
+          <ToastProvider>
+            <DataGenerationProvider restored={false}>
+              <button type="button" onClick={() => setOpen((v) => !v)}>
+                toggle-open
+              </button>
+              <button
+                type="button"
+                onClick={() => setKind((k) => (k === 'spelling' ? 'consolidation' : 'spelling'))}
+              >
+                toggle-kind
+              </button>
+              <UnfinishedSessionsSheet
+                open={open}
+                kind={kind}
+                expectedGeneration={0}
+                onClose={() => setOpen(false)}
+              />
+            </DataGenerationProvider>
+          </ToastProvider>
+        </StrictMode>
+      );
+    }
+
+    render(<LifecycleHarness />);
+    const sheet = await screen.findByRole('dialog', { name: '管理未完成拼写练习' });
+    await within(sheet).findByText('共 2 轮未完成练习');
+
+    // Open confirm, fire focus, then arm a deferred post-cancel refresh
+    fireEvent.click(within(sheet).getAllByRole('button', { name: '放弃此轮' })[0]);
+    const confirm = await screen.findByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await within(confirm).findByRole('button', { name: '确认放弃' });
+
+    const stalePostCancel = deferred<Awaited<ReturnType<typeof realSpellingList>>>();
+    const listSpy = vi
+      .spyOn(sessionAbandonService, 'listUnfinishedSpellingSessions')
+      .mockImplementationOnce(() => stalePostCancel.promise);
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    fireEvent.click(within(confirm).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(1));
+
+    // Switch kind to consolidation WHILE stalePostCancel is still pending!
+    fireEvent.click(screen.getByRole('button', { name: 'toggle-kind' }));
+    const consSheet = await screen.findByRole('dialog', { name: '管理未完成今日巩固' });
+    await within(consSheet).findByText('共 2 轮未完成练习');
+
+    // Late reject of stale spelling post-cancel refresh must NOT pollute consolidation sheet!
+    await act(async () => {
+      stalePostCancel.reject(new Error('stale-spelling-post-cancel-error'));
+      await Promise.resolve();
+    });
+    expect(within(consSheet).queryByText(/读取未完成轮次失败/)).toBeNull();
+    expect(within(consSheet).getByText('共 2 轮未完成练习')).toBeTruthy();
+
+    // Close and reopen consolidation sheet cleanly -> no stuck refreshing or disabled buttons
+    fireEvent.click(screen.getByRole('button', { name: 'toggle-open' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '管理未完成今日巩固' })).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'toggle-open' }));
+    const reopenedCons = await screen.findByRole('dialog', { name: '管理未完成今日巩固' });
+    await within(reopenedCons).findByText('共 2 轮未完成练习');
+    await waitFor(() =>
+      expect(
+        (within(reopenedCons).getAllByRole('button', { name: '放弃此轮' })[0] as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    expect(within(reopenedCons).getByRole('button', { name: '刷新' })).toBeTruthy();
   });
 });

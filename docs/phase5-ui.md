@@ -844,6 +844,17 @@
   - 新增 `src/pages/__tests__/session-abandon-review-fixes.test.tsx`（10 项覆盖 **A1–A12**、**B1–B8**、**C1–C4** 与 13 表/代次逐值零额外写入）；`session-abandon-management.test.tsx` 最小同步 1 处等待前台合并刷新完成后再触发 CE-22；`e2e/session-abandon-ui.spec.ts` 新增第 5 项双端浏览器 P1-1（NB-3）同事件循环拦截测试。
   - 5 套 session-abandon UI 专项连续 3 次 **28/28 × 3**，`TZ=UTC` **28/28**，`TZ=Asia/Shanghai` **28/28**；默认并行**连续 3 次全量 `npm test` 全部 76 文件 625/625 通过（0 失败、0 跳过）**；`npm run build` 通过；Chromium + WebKit 双端生产 PWA 回归合计 **102/102 通过（0 失败、0 跳过）**（`session-abandon-ui.spec.ts` **10/10**、`spelling-state-reset.spec.ts` **8/8**、`study-readonly-interfaces.spec.ts` **6/6**、`spelling-ui.spec.ts` **40/40**、`consolidation-ui.spec.ts` **14/14**、`word-note-conflict.spec.ts` **6/6**、`home-plan-refinement.spec.ts` **10/10**、`phase5-ui.spec.ts` `UI-P1-1` **8/8**）。
 
+### PR #29 第二轮最小定向修复（P1-NEW-1 / NB-13）
+
+- **修复基线**：分支 `ag/session-abandon-ui`，修复前 HEAD `2a08acd2753d1cb0fe267e8e056ee9c1b504062a`，原远端 CI `51901644259`，`main` 基线 `15b14a453059d24d1cd7cf17324e4ecfce9824ec`。首轮 P1-1、P2-1、P3-1 及 NB-11/NB-12/NB-14/NB-15 均已通过独立复验关闭；本轮产品代码严格限定仅修改 `src/components/UnfinishedSessionsSheet.tsx`。
+- **修复要点**：
+  - 引入单调刷新需求版本计数器 `refreshDemandSeqRef`、`attemptedDemandSeqRef` 与 `coveredDemandSeqRef`；有效前台事件（`focus` / `pageshow` / `!document.hidden` 的 `visibilitychange`）在判断 `abandonTargetRef` / `actionBusyRef` / `inFlightRef` 前即同步递增 `refreshDemandSeqRef`，确保确认弹层打开期间（含微任务调度后才发现确认已开启的路径）绝不丢失刷新需求。
+  - `canInitiateRowAction()` 同步校验 `refreshDemandSeqRef <= coveredDemandSeqRef && !pendingRefreshRef`；`handleCloseAbandon` 在存在未覆盖刷新需求时同步启动 `loadSessions({ silent: true })`（在首个 `await` 前置位 `inFlightRef` 与 `refreshing`），在同事件循环内阻断关闭确认后立即点击旧切本、拼写续练、巩固续练与再次打开放弃确认；无前台事件正常取消零额外读取立即恢复合法操作。
+  - `loadSessions` 启动前捕获 `myTargetDemandSeq` 并仅在成功时推进 `coveredDemandSeqRef`，确保 `handleAfterAbandon` 已覆盖的需求在关闭时不重复读取，读取在途新触发的前台变化在关闭后自动尾随补读一次不丢失；读取失败安全留在错误态仅提供只读重试，终端恢复与关闭/切类型/卸载/StrictMode 完整复位。
+- **定向与回归验证**：
+  - `src/pages/__tests__/session-abandon-review-fixes.test.tsx` 新增 7 组覆盖 **NB-13a 至 NB-13l**（合计 17 项）与 13 表/代次逐值零额外写入核验；`session-abandon-management.test.tsx` 最小同步 1 处等待确认期 `focus` 触发的关闭后补读完成；`e2e/session-abandon-ui.spec.ts` 新增第 6 项真实浏览器 NB-13 回归。
+  - `session-abandon-review-fixes.test.tsx` 连续 3 次 **17/17 × 3**，5 套 Session-Abandon UI 联合 **35/35**（含 `TZ=UTC` **35/35**）；默认并行**连续 3 次全量 `npm test` 全部 76 文件 632/632 通过（0 失败、0 跳过）**；`npm run build` 通过；Chromium + WebKit 双端生产 PWA 回归合计 **88/88 通过（0 失败、0 跳过）**：`session-abandon-ui.spec.ts` **12/12**、`spelling-state-reset.spec.ts` **8/8**、`study-readonly-interfaces.spec.ts` **6/6**、`spelling-ui.spec.ts` **40/40**、`consolidation-ui.spec.ts` **14/14**、`phase5-ui.spec.ts` `UI-P1-1` **8/8**。
+
 
 
 
