@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
+import { Button } from '../components/Button';
 import { IconButton } from '../components/IconButton';
 import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
@@ -96,7 +97,8 @@ export function StatisticsPage() {
       const targetY = overviewScrollY.current;
       if (typeof window.scrollTo === 'function') {
         window.scrollTo(0, targetY);
-        requestAnimationFrame(() => window.scrollTo(0, targetY));
+        const frame = requestAnimationFrame(() => window.scrollTo(0, targetY));
+        return () => cancelAnimationFrame(frame);
       }
     }
   }, [isWide, view]);
@@ -272,7 +274,12 @@ function StatisticsRead({
   onExportRecords: () => void;
 }) {
   const [revision, setRevision] = useState(0);
-  // A refresh temporarily unmounts the chart. Keep its position within this range only.
+  const context = useLocation().key + (isWide ? ':wide' : ':narrow');
+  const body = useRef<HTMLDivElement>(null);
+  const pending = useRef(false);
+  const focus = useRef<HTMLElement | null>(null);
+  const [layout, setLayout] = useState<{ context: string; height: number } | null>(null);
+  // A read error or opening a narrow detail view unmounts the chart.
   const trendPosition = useRef<TrendPosition | null>(null);
   const [result, setResult] = useState<ReadResult | null>(null);
   const [showZeroConsolidation, setShowZeroConsolidation] = useState(false);
@@ -286,8 +293,23 @@ function StatisticsRead({
     (patch: Partial<ForecastUiState>) => setForecastUi(prev => ({ ...prev, ...patch })),
     [],
   );
-  const refresh = useCallback(() => setRevision(value => value + 1), []);
+  const refresh = useCallback(() => {
+    if (pending.current) return;
+    pending.current = true;
+    const node = body.current;
+    if (node) {
+      setLayout({ context: node.dataset.context!, height: node.getBoundingClientRect().height });
+      const active = document.activeElement;
+      focus.current = active instanceof HTMLElement && node.contains(active) ? active : null;
+    }
+    setRevision(value => value + 1);
+  }, []);
   useStudyRefresh(refresh);
+
+  useLayoutEffect(() => {
+    setLayout(null);
+    focus.current = null;
+  }, [context]);
 
   useEffect(() => {
     if (revision === 0) return;
@@ -308,15 +330,29 @@ function StatisticsRead({
   }, [range, revision]);
 
   const current = result?.revision === revision ? result : null;
+  useLayoutEffect(() => {
+    if (!current) return;
+    pending.current = false;
+    const target = focus.current;
+    focus.current = null;
+    if (current.state === 'ready' && target?.isConnected && document.activeElement === document.body) {
+      target.focus({ preventScroll: true });
+    }
+  }, [current]);
+
+  // Keep the previous layout inert while refreshing this exact view. No window scrolling:
+  // the user can keep scrolling and the browser clamps naturally if the new content is shorter.
+  const sameView = layout?.context === context;
+  const data = result?.state === 'ready' && (current || sameView) ? result.data : null;
   const effectiveDate =
-    current?.state === 'ready'
-      ? resolveSelectedDate(current.data.history.from, current.data.history.through, selectedDate)
+    data
+      ? resolveSelectedDate(data.history.from, data.history.through, selectedDate)
       : selectedDate;
   const resolvedOffset =
-    current?.state === 'ready' && effectiveDate
+    data && effectiveDate
       ? offsetForStudyDate(
-          current.data.history.from,
-          current.data.history.through,
+          data.history.from,
+          data.history.through,
           effectiveDate,
           WINDOW_DAYS,
         )
@@ -354,7 +390,7 @@ function StatisticsRead({
       icon="refresh"
       aria-label="重新读取"
       onClick={refresh}
-      disabled={!current}
+      aria-disabled={!current}
     />
   );
 
@@ -398,39 +434,48 @@ function StatisticsRead({
           </div>
         )}
 
-        {!current && (
-          <p role="status" className={styles.statusMessage}>
-            正在读取学习统计…
-          </p>
-        )}
-        {current?.state === 'error' && (
-          <InlineMessage tone="error">读取学习统计失败。请重新读取。</InlineMessage>
-        )}
-        {current?.state === 'ready' && (
-          <StatisticsContent
-            trendPosition={trendPosition}
-            data={current.data}
-            view={view}
-            tab={tab}
-            metric={metric}
-            selectedDate={effectiveDate}
-            pageOffset={resolvedOffset}
-            isWide={isWide}
-            hideDetailTitle={isNarrowSubview}
-            showZeroConsolidation={showZeroConsolidation}
-            onShowZeroConsolidationChange={setShowZeroConsolidation}
-            forecastUi={forecastUi}
-            onForecastUiChange={updateForecastUi}
-            onRangeChange={onRangeChange}
-            onMetricChange={onMetricChange}
-            onSelectDate={onSelectDate}
-            onPageOffsetChange={handlePageOffsetChange}
-            onTabChange={onTabChange}
-            onOpenView={onOpenView}
-            onBackToOverview={onBackToOverview}
-            onExportRecords={onExportRecords}
-          />
-        )}
+        <div ref={body} className={styles.readBody} data-context={context}
+          style={!data && sameView ? { minHeight: layout.height } : undefined}>
+          {current?.state !== 'ready' && (
+            <div className={styles.readFeedback}>
+              {!current ? (
+                <p role="status" className={styles.statusMessage}>正在读取学习统计…</p>
+              ) : (
+                <>
+                  <InlineMessage tone="error">读取学习统计失败。请重新读取。</InlineMessage>
+                  <Button variant="secondary" onClick={refresh}>重试统计读取</Button>
+                </>
+              )}
+            </div>
+          )}
+          {data && (
+            <div className={styles.readContent} inert={!current} aria-hidden={!current}>
+              <StatisticsContent
+                trendPosition={trendPosition}
+                data={data}
+                view={view}
+                tab={tab}
+                metric={metric}
+                selectedDate={effectiveDate}
+                pageOffset={resolvedOffset}
+                isWide={isWide}
+                hideDetailTitle={isNarrowSubview}
+                showZeroConsolidation={showZeroConsolidation}
+                onShowZeroConsolidationChange={setShowZeroConsolidation}
+                forecastUi={forecastUi}
+                onForecastUiChange={updateForecastUi}
+                onRangeChange={onRangeChange}
+                onMetricChange={onMetricChange}
+                onSelectDate={onSelectDate}
+                onPageOffsetChange={handlePageOffsetChange}
+                onTabChange={onTabChange}
+                onOpenView={onOpenView}
+                onBackToOverview={onBackToOverview}
+                onExportRecords={onExportRecords}
+              />
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
