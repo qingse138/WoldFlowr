@@ -831,7 +831,18 @@
   - `e2e/session-abandon-ui.spec.ts`（已注册至 `playwright.pwa.config.ts`）：**8/8 通过**（Chromium 4/4、WebKit 4/4）。
   - `e2e/spelling-ui.spec.ts`：**40/40**、`e2e/consolidation-ui.spec.ts`：**14/14**、`e2e/spelling-state-reset.spec.ts`：**8/8**、`e2e/study-readonly-interfaces.spec.ts`：**6/6**、`e2e/word-note-conflict.spec.ts`：**6/6**、`e2e/study-experience-refinement.spec.ts`：**8/8**。
   - `e2e/phase5-ui.spec.ts`（`UI-P1-1`）：**8/8**、`e2e/wordbook-refinement.spec.ts`：**16/16**、`e2e/search-word-detail-refinement.spec.ts`：**10/10**、`e2e/home-plan-refinement.spec.ts`：**10/10**、`e2e/v4-migration-7906c4a.spec.ts`（`WORDFLOW_7906C4A_DIST`）：**8/8 零跳过**、`e2e/pwa-audit.spec.ts`：**18/18**、`e2e/backup.spec.ts`：**22 通过 / 12 历史归档跳过**。
-- **真机待验与 8D 交接**：桌面模拟与 Windows WebKit 不替代 iPhone / iPad Safari 真机软键盘、语音取消、PWA 切后台恢复与低内存实测；继续原样保留 8D 历史技术债清单（`PLAN-P3-1`、`IMPORT-P3-1`、`STAT-P3-NEW-1`、`STAT-P3-NEW-2`、既有测试稳定性清单含 `study-experience-refinement.test.tsx:627`、8B 永久回归覆盖缺口）留待后续 8D 独立处理。
+- **真机待验与 8D 交接**：桌面模拟与 Windows WebKit 不替代 iPhone / iPad Safari 真机软键盘、语音取消、PWA 切后台恢复与低内存实测；继续原样保留 8D 历史技术债清单（`PLAN-P3-1`、`IMPORT-P3-1`、`STAT-P3-NEW-1`、`STAT-P3-NEW-2`、既有测试稳定性清单含 `study-experience-refinement.test.tsx:627` 与 76 并发下偶发的 `search-word-detail-review-fixes.test.tsx:696`、8B 永久回归覆盖缺口）留待后续 8D 独立处理。
+
+### PR #29 首次独立审查最小定向修复（P1-1 / P2-1 / P3-1）
+
+- **修复基线**：分支 `ag/session-abandon-ui`，修复前 HEAD `212a66f10215d60510434cdc291f4f3c115fc299`，原远端 CI `51813724315`，`main` 基线 `15b14a453059d24d1cd7cf17324e4ecfce9824ec`。严格限定产品改动于 `src/components/UnfinishedSessionsSheet.tsx`、`src/components/AbandonSessionSheet.tsx`、`src/pages/SpellingPage.tsx`。
+- **修复要点**：
+  - **P1-1（NB-3）**：`UnfinishedSessionsSheet.tsx` 在 `focus`/`pageshow`/有效 `visibilitychange` 触发时于 `queueMicrotask` 和首个 `await` 之前同步置位 `foregroundPendingRef` 与 `refreshing`，并在 `handleSwitchWordbook`、`handleResumeSpelling`、`handleResumeConsolidation` 与双端「放弃此轮」入口统一执行 `canInitiateRowAction()` 同步校验（覆盖挂载、打开态、`actionBusyRef`、`inFlightRef`、`foregroundPendingRef`、代次终态、列表已核实状态与嵌套确认弹层互斥）；刷新期间禁用行内按钮、失败仅保留只读重试绝不重放旧点击、先发起的合法写事务遇前台刷新不取消并在结算后补读收敛。
+  - **P2-1**：`AbandonSessionSheet.tsx` 在 `[targetKind, targetSessionId]` 目标切换与卸载清理中复位 `submittingRef`/`activeOpSeqRef`/`verifyingRef`，在 `handleConfirm` 与 `verifyPostCommit` 中双重校验 `openSessionSeq === sessionSeqRef.current` 与序号，保持已提交 A 写事务的 `trackAppWrite` 保护与 A 迟到 `resolve`/`reject`/`finally` 完全隔离，普通父组件重渲染同目标不解除提交锁。
+  - **P3-1**：`SpellingPage.tsx` 新增 `sessionsInvalidated` 与 `expiredModeRef`，管理抽屉变更后父页刷新失败时立即隐藏未经核实的旧「未完成的练习」卡片（不误报已放弃失败、不误称「当前没有未完成轮次」、不重复调用 `abandonSpellingSession`），保留只读「重新读取」恢复剩余合法轮次，刷新期间遇完整恢复立即清除旧状态并进入 `expired` 终态。
+- **定向与回归验证**：
+  - 新增 `src/pages/__tests__/session-abandon-review-fixes.test.tsx`（10 项覆盖 **A1–A12**、**B1–B8**、**C1–C4** 与 13 表/代次逐值零额外写入）；`session-abandon-management.test.tsx` 最小同步 1 处等待前台合并刷新完成后再触发 CE-22；`e2e/session-abandon-ui.spec.ts` 新增第 5 项双端浏览器 P1-1（NB-3）同事件循环拦截测试。
+  - 5 套 session-abandon UI 专项连续 3 次 **28/28 × 3**，`TZ=UTC` **28/28**，`TZ=Asia/Shanghai` **28/28**；默认并行**连续 3 次全量 `npm test` 全部 76 文件 625/625 通过（0 失败、0 跳过）**；`npm run build` 通过；Chromium + WebKit 双端生产 PWA 回归合计 **102/102 通过（0 失败、0 跳过）**（`session-abandon-ui.spec.ts` **10/10**、`spelling-state-reset.spec.ts` **8/8**、`study-readonly-interfaces.spec.ts` **6/6**、`spelling-ui.spec.ts` **40/40**、`consolidation-ui.spec.ts` **14/14**、`word-note-conflict.spec.ts` **6/6**、`home-plan-refinement.spec.ts` **10/10**、`phase5-ui.spec.ts` `UI-P1-1` **8/8**）。
 
 
 

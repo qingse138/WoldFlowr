@@ -367,4 +367,108 @@ test.describe('阶段五第八批 C-2b：未完成轮次管理、放弃安全交
     await expect(abandonDialog.getByRole('button', { name: '确认放弃' })).toHaveCount(0);
     await assertUnchanged(page, beforeRestoredClick);
   });
+
+  test('5. P1-1 (NB-3)：管理列表 focus 与同事件循环点击旧切本/续练/放弃严格拦截并零写入（13 表与代次逐值核验）', async ({
+    page,
+    context,
+    pages,
+  }) => {
+    await setupFixtureAndInitialBook(page, pages, '同步护栏甲', ['abandon']);
+
+    // 创建第二个词本「同步护栏乙」并开启一轮拼写
+    await setupBook(page, pages, '同步护栏乙', ['ability']);
+
+    // 在「同步护栏乙」切为当前学习词本并开启一轮拼写
+    await go(page, pages, '/spelling');
+    await page.getByRole('button', { name: '切换词本' }).click();
+    const pickerYi = page.getByRole('dialog', { name: '切换当前单词本' });
+    await pickerYi.getByRole('option', { name: /同步护栏乙/ }).click();
+    await expect(pickerYi).toHaveCount(0);
+
+    await go(page, pages, '/books');
+    await page.getByRole('button', { name: '选择' }).click();
+    await page.getByRole('checkbox', { name: /ability/ }).check();
+    await page.getByRole('button', { name: '拼写所选' }).click();
+    await page.getByRole('button', { name: '开始练习', exact: true }).click();
+    await expect(page.getByRole('textbox', { name: '拼写答案' })).toBeVisible();
+
+    // 切回「同步护栏甲」并开启一轮拼写
+    await go(page, pages, '/spelling');
+    await page.getByRole('button', { name: '切换词本' }).click();
+    const pickerJia = page.getByRole('dialog', { name: '切换当前单词本' });
+    await pickerJia.getByRole('option', { name: /同步护栏甲/ }).click();
+    await expect(pickerJia).toHaveCount(0);
+
+    await go(page, pages, '/books');
+    await page.getByRole('button', { name: '选择' }).click();
+    await page.getByRole('checkbox', { name: /abandon/ }).check();
+    await page.getByRole('button', { name: '拼写所选' }).click();
+    await page.getByRole('button', { name: '开始练习', exact: true }).click();
+    await expect(page.getByRole('textbox', { name: '拼写答案' })).toBeVisible();
+
+    // 第 1 页打开管理列表，看到 2 轮（甲可继续，乙需切换词本）
+    await go(page, pages, '/spelling');
+    await page.getByRole('button', { name: '管理未完成练习' }).click();
+    const manageDialog = page.getByRole('dialog', { name: '管理未完成拼写练习' });
+    await expect(manageDialog.getByText('共 2 轮未完成练习')).toBeVisible();
+    await expect(manageDialog.getByRole('button', { name: '切换至「同步护栏乙」' })).toBeVisible();
+    await expect(manageDialog.getByRole('button', { name: '继续练习' })).toBeVisible();
+
+    // 第 2 页：放弃乙的轮次，并移出甲的唯一单词 abandon
+    const page2 = await context.newPage();
+    await go(page2, pages, '/spelling');
+    await page2.getByRole('button', { name: '管理未完成练习' }).click();
+    const manage2 = page2.getByRole('dialog', { name: '管理未完成拼写练习' });
+    const rowYi = manage2.getByRole('listitem').filter({ hasText: '同步护栏乙' });
+    await rowYi.getByRole('button', { name: '放弃此轮' }).click();
+    const abYi = page2.getByRole('dialog', { name: '放弃这轮拼写练习？' });
+    await abYi.getByRole('button', { name: '确认放弃' }).click();
+    await expect(abYi).toHaveCount(0);
+    await expect(manage2.getByText('共 1 轮未完成练习')).toBeVisible();
+
+    await go(page2, pages, '/books');
+    await page2.getByRole('button', { name: '选择' }).click();
+    await page2.getByRole('checkbox', { name: /abandon/ }).check();
+    await page2.getByRole('button', { name: '移出' }).click();
+    await page2.getByRole('dialog', { name: /移出/ }).getByRole('button', { name: '移出' }).click();
+    await expect(page2.getByText('abandon')).toHaveCount(0);
+    await page2.close();
+
+    // 拍下第 2 页改写后的 13 表与代次基线
+    const baseline = await readLearningData(page);
+
+    // 在第 1 页同一事件循环内同步触发 focus 并立即点击旧的切本、续练、放弃按钮！
+    const clickedButtons = await page.evaluate(() => {
+      const dialog = document.querySelector('[role="dialog"]');
+      if (!dialog) return 0;
+      const buttons = Array.from(dialog.querySelectorAll('button'));
+      const switchBtn = buttons.find((b) => b.textContent?.includes('切换至「同步护栏乙」'));
+      const resumeBtn = buttons.find((b) => b.textContent?.trim() === '继续练习');
+      const abandonBtn = buttons.find((b) => b.textContent?.trim() === '放弃此轮');
+      window.dispatchEvent(new Event('focus'));
+      let count = 0;
+      if (switchBtn) {
+        switchBtn.click();
+        count += 1;
+      }
+      if (resumeBtn) {
+        resumeBtn.click();
+        count += 1;
+      }
+      if (abandonBtn) {
+        abandonBtn.click();
+        count += 1;
+      }
+      return count;
+    });
+    expect(clickedButtons).toBe(3);
+
+    // 必须收敛为最新 1 轮（无可继续单词），未打开确认弹层，且 13 表与代次零额外写入！
+    await expect(manageDialog.getByText('共 1 轮未完成练习')).toBeVisible();
+    await expect(manageDialog.getByText('无可继续单词')).toBeVisible();
+    await expect(manageDialog.getByRole('button', { name: '切换至「同步护栏乙」' })).toHaveCount(0);
+    await expect(manageDialog.getByRole('button', { name: '继续练习' })).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: '放弃这轮拼写练习？' })).toHaveCount(0);
+    await assertUnchanged(page, baseline);
+  });
 });

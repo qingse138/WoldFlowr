@@ -65,13 +65,6 @@ function reopenAppHome() {
   window.location.reload();
 }
 
-function openWithFocus(action: () => void) {
-  return (event: MouseEvent<HTMLButtonElement>) => {
-    event.currentTarget.focus({ preventScroll: true });
-    action();
-  };
-}
-
 function spellingStatusTag(item: UnfinishedSpellingSessionItem) {
   switch (item.availabilityState) {
     case 'ready':
@@ -163,8 +156,11 @@ export function UnfinishedSessionsSheet({
   const sessionSeqRef = useRef(0);
   const fetchSeqRef = useRef(0);
   const inFlightRef = useRef(false);
+  const foregroundPendingRef = useRef(false);
   const pendingRefreshRef = useRef(false);
+  const pendingPostActionRefreshRef = useRef(false);
   const actionBusyRef = useRef(false);
+  const listVerifiedRef = useRef(false);
   const terminalRestoredRef = useRef<'pre-commit' | 'post-commit' | null>(null);
 
   const onChangedRef = useRef(onChanged);
@@ -179,7 +175,12 @@ export function UnfinishedSessionsSheet({
       sessionSeqRef.current += 1;
       fetchSeqRef.current += 1;
       inFlightRef.current = false;
+      foregroundPendingRef.current = false;
       pendingRefreshRef.current = false;
+      pendingPostActionRefreshRef.current = false;
+      actionBusyRef.current = false;
+      abandonTargetRef.current = null;
+      listVerifiedRef.current = false;
     };
   }, []);
 
@@ -188,7 +189,10 @@ export function UnfinishedSessionsSheet({
     terminalRestoredRef.current = mode;
     fetchSeqRef.current += 1;
     inFlightRef.current = false;
+    foregroundPendingRef.current = false;
     pendingRefreshRef.current = false;
+    pendingPostActionRefreshRef.current = false;
+    listVerifiedRef.current = false;
     setRefreshing(false);
     setActionNotice(null);
     setState({
@@ -210,16 +214,19 @@ export function UnfinishedSessionsSheet({
 
       if (inFlightRef.current && options.silent && !options.throwOnError) {
         pendingRefreshRef.current = true;
+        foregroundPendingRef.current = false;
         return;
       }
 
       const myFetchSeq = ++fetchSeqRef.current;
       inFlightRef.current = true;
+      foregroundPendingRef.current = false;
       pendingRefreshRef.current = false;
 
       if (options.silent) {
         setRefreshing(true);
       } else {
+        listVerifiedRef.current = false;
         setState({ kind: 'loading' });
       }
 
@@ -234,6 +241,7 @@ export function UnfinishedSessionsSheet({
           ) {
             return;
           }
+          listVerifiedRef.current = true;
           setState({
             kind: 'ready',
             spellingItems: list.sessions,
@@ -249,6 +257,7 @@ export function UnfinishedSessionsSheet({
           ) {
             return;
           }
+          listVerifiedRef.current = true;
           setState({
             kind: 'ready',
             spellingItems: [],
@@ -265,6 +274,7 @@ export function UnfinishedSessionsSheet({
           if (options.throwOnError) throw err;
           return;
         }
+        listVerifiedRef.current = false;
         if (err instanceof DataGenerationError && err.code === 'generation-changed') {
           if (!options.throwOnError) {
             enterRestoredTerminal('pre-commit', err.message);
@@ -282,18 +292,22 @@ export function UnfinishedSessionsSheet({
           openSessionSeq === sessionSeqRef.current &&
           myFetchSeq === fetchSeqRef.current
         ) {
-          inFlightRef.current = false;
-          if (aliveRef.current) {
-            setRefreshing(false);
-          }
           if (
             pendingRefreshRef.current &&
             aliveRef.current &&
             openRef.current &&
-            terminalRestoredRef.current === null
+            terminalRestoredRef.current === null &&
+            abandonTargetRef.current === null &&
+            !actionBusyRef.current
           ) {
             pendingRefreshRef.current = false;
+            inFlightRef.current = false;
             void loadSessions({ silent: true });
+          } else {
+            inFlightRef.current = false;
+            if (aliveRef.current && !foregroundPendingRef.current) {
+              setRefreshing(false);
+            }
           }
         }
       }
@@ -306,8 +320,12 @@ export function UnfinishedSessionsSheet({
     sessionSeqRef.current += 1;
     fetchSeqRef.current += 1;
     inFlightRef.current = false;
+    foregroundPendingRef.current = false;
     pendingRefreshRef.current = false;
+    pendingPostActionRefreshRef.current = false;
     actionBusyRef.current = false;
+    abandonTargetRef.current = null;
+    listVerifiedRef.current = false;
     terminalRestoredRef.current = null;
     setRefreshing(false);
     setVisibleCount(BATCH_SIZE);
@@ -327,14 +345,35 @@ export function UnfinishedSessionsSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, kind]);
 
-  // Bounded foreground refresh while open (paused when nested AbandonSessionSheet is open)
+  // Bounded foreground refresh while open (paused when nested AbandonSessionSheet is open).
+  // Establishes synchronous refresh protection BEFORE queueMicrotask or any await so
+  // same-event-loop focus + click races cannot dispatch stale actions.
   useEffect(() => {
     if (!open) return;
     let sameTickScheduled = false;
+    let cancelled = false;
 
     const onForeground = () => {
+      if (cancelled) return;
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (terminalRestoredRef.current !== null || actionBusyRef.current || abandonTargetRef.current !== null) return;
+      if (!aliveRef.current || !openRef.current) return;
+      if (terminalRestoredRef.current !== null || abandonTargetRef.current !== null) return;
+
+      // Never cancel an already-initiated legitimate write; queue a bounded read-only
+      // refresh once the active write settles.
+      if (actionBusyRef.current) {
+        pendingPostActionRefreshRef.current = true;
+        return;
+      }
+
+      if (inFlightRef.current) {
+        pendingRefreshRef.current = true;
+        return;
+      }
+
+      foregroundPendingRef.current = true;
+      setRefreshing(true);
+
       if (sameTickScheduled) return;
       sameTickScheduled = true;
       const scheduledSessionSeq = sessionSeqRef.current;
@@ -342,12 +381,33 @@ export function UnfinishedSessionsSheet({
       queueMicrotask(() => {
         sameTickScheduled = false;
         if (
+          cancelled ||
           !aliveRef.current ||
           !openRef.current ||
           scheduledSessionSeq !== sessionSeqRef.current ||
-          terminalRestoredRef.current !== null ||
-          actionBusyRef.current
+          terminalRestoredRef.current !== null
         ) {
+          if (!cancelled && scheduledSessionSeq === sessionSeqRef.current) {
+            foregroundPendingRef.current = false;
+            if (aliveRef.current && !inFlightRef.current) {
+              setRefreshing(false);
+            }
+          }
+          return;
+        }
+        if (actionBusyRef.current) {
+          foregroundPendingRef.current = false;
+          pendingPostActionRefreshRef.current = true;
+          if (aliveRef.current && !inFlightRef.current) {
+            setRefreshing(false);
+          }
+          return;
+        }
+        if (abandonTargetRef.current !== null) {
+          foregroundPendingRef.current = false;
+          if (aliveRef.current && !inFlightRef.current) {
+            setRefreshing(false);
+          }
           return;
         }
         void loadSessions({ silent: true });
@@ -358,14 +418,59 @@ export function UnfinishedSessionsSheet({
     window.addEventListener('pageshow', onForeground);
     document.addEventListener('visibilitychange', onForeground);
     return () => {
+      cancelled = true;
+      if (sameTickScheduled) {
+        sameTickScheduled = false;
+        foregroundPendingRef.current = false;
+      }
       window.removeEventListener('focus', onForeground);
       window.removeEventListener('pageshow', onForeground);
       document.removeEventListener('visibilitychange', onForeground);
     };
   }, [open, loadSessions]);
 
+  const canInitiateRowAction = () =>
+    aliveRef.current &&
+    openRef.current &&
+    !actionBusyRef.current &&
+    !inFlightRef.current &&
+    !foregroundPendingRef.current &&
+    terminalRestoredRef.current === null &&
+    abandonTargetRef.current === null &&
+    listVerifiedRef.current;
+
+  const handleOpenAbandon = (
+    nextTarget: AbandonSessionTarget,
+    event?: MouseEvent<HTMLButtonElement>,
+  ) => {
+    if (!canInitiateRowAction()) return;
+    event?.currentTarget.focus({ preventScroll: true });
+    abandonTargetRef.current = nextTarget;
+    setAbandonTarget(nextTarget);
+  };
+
+  const handleCloseAbandon = () => {
+    abandonTargetRef.current = null;
+    setAbandonTarget(null);
+  };
+
+  const handleManualRefresh = () => {
+    if (
+      !aliveRef.current ||
+      !openRef.current ||
+      actionBusyRef.current ||
+      inFlightRef.current ||
+      foregroundPendingRef.current ||
+      terminalRestoredRef.current !== null ||
+      abandonTargetRef.current !== null
+    ) {
+      return;
+    }
+    void loadSessions({ silent: true });
+  };
+
   const handleSwitchWordbook = async (wordbookId: WordbookId, wordbookName: string) => {
-    if (!onSwitchWordbook || actionBusyRef.current || terminalRestoredRef.current !== null) return;
+    if (!onSwitchWordbook || !canInitiateRowAction()) return;
     const openSessionSeq = sessionSeqRef.current;
     actionBusyRef.current = true;
     setSwitchingBookId(wordbookId);
@@ -374,12 +479,15 @@ export function UnfinishedSessionsSheet({
       await onSwitchWordbook(wordbookId);
       if (!aliveRef.current || openSessionSeq !== sessionSeqRef.current) return;
       // Re-read real persisted state before letting user decide to continue.
+      pendingPostActionRefreshRef.current = false;
       await loadSessions({ silent: true });
       if (!aliveRef.current || openSessionSeq !== sessionSeqRef.current) return;
-      setActionNotice({
-        tone: 'info',
-        text: `已切换当前词本为「${wordbookName}」，并已重新核对未完成轮次状态。`,
-      });
+      if (listVerifiedRef.current) {
+        setActionNotice({
+          tone: 'info',
+          text: `已切换当前词本为「${wordbookName}」，并已重新核对未完成轮次状态。`,
+        });
+      }
     } catch (err: unknown) {
       if (!aliveRef.current || openSessionSeq !== sessionSeqRef.current) return;
       if (err instanceof DataGenerationError && err.code === 'generation-changed') {
@@ -390,11 +498,22 @@ export function UnfinishedSessionsSheet({
         tone: 'error',
         text: `切换词本失败：${describeError(err)}`,
       });
+      pendingPostActionRefreshRef.current = false;
       void loadSessions({ silent: true });
     } finally {
       if (openSessionSeq === sessionSeqRef.current) {
         actionBusyRef.current = false;
         if (aliveRef.current) setSwitchingBookId(null);
+        if (
+          pendingPostActionRefreshRef.current &&
+          aliveRef.current &&
+          openRef.current &&
+          terminalRestoredRef.current === null &&
+          abandonTargetRef.current === null
+        ) {
+          pendingPostActionRefreshRef.current = false;
+          void loadSessions({ silent: true });
+        }
       }
     }
   };
@@ -404,8 +523,7 @@ export function UnfinishedSessionsSheet({
       !onResumeSpelling ||
       !item.canResumeDirectly ||
       item.availabilityState !== 'ready' ||
-      actionBusyRef.current ||
-      terminalRestoredRef.current !== null
+      !canInitiateRowAction()
     ) {
       return;
     }
@@ -425,11 +543,22 @@ export function UnfinishedSessionsSheet({
         tone: 'warning',
         text: describeError(err),
       });
+      pendingPostActionRefreshRef.current = false;
       void loadSessions({ silent: true });
     } finally {
       if (openSessionSeq === sessionSeqRef.current) {
         actionBusyRef.current = false;
         if (aliveRef.current) setBusySessionId(null);
+        if (
+          pendingPostActionRefreshRef.current &&
+          aliveRef.current &&
+          openRef.current &&
+          terminalRestoredRef.current === null &&
+          abandonTargetRef.current === null
+        ) {
+          pendingPostActionRefreshRef.current = false;
+          void loadSessions({ silent: true });
+        }
       }
     }
   };
@@ -439,8 +568,7 @@ export function UnfinishedSessionsSheet({
       !onResumeConsolidation ||
       !item.canResumeDirectly ||
       (item.availabilityState !== 'ready' && item.availabilityState !== 'awaiting-continuation') ||
-      actionBusyRef.current ||
-      terminalRestoredRef.current !== null
+      !canInitiateRowAction()
     ) {
       return;
     }
@@ -460,11 +588,22 @@ export function UnfinishedSessionsSheet({
         tone: 'warning',
         text: describeError(err),
       });
+      pendingPostActionRefreshRef.current = false;
       void loadSessions({ silent: true });
     } finally {
       if (openSessionSeq === sessionSeqRef.current) {
         actionBusyRef.current = false;
         if (aliveRef.current) setBusySessionId(null);
+        if (
+          pendingPostActionRefreshRef.current &&
+          aliveRef.current &&
+          openRef.current &&
+          terminalRestoredRef.current === null &&
+          abandonTargetRef.current === null
+        ) {
+          pendingPostActionRefreshRef.current = false;
+          void loadSessions({ silent: true });
+        }
       }
     }
   };
@@ -490,6 +629,7 @@ export function UnfinishedSessionsSheet({
     state.kind === 'ready' ? state.consolidationItems.slice(0, visibleCount) : [];
 
   const anyRowActionBusy = busySessionId !== null || switchingBookId !== null;
+  const rowActionsLocked = anyRowActionBusy || refreshing || abandonTarget !== null;
   const title = kind === 'spelling' ? '管理未完成拼写练习' : '管理未完成今日巩固';
 
   return (
@@ -500,7 +640,9 @@ export function UnfinishedSessionsSheet({
         busy={anyRowActionBusy || abandonTarget !== null}
         initialFocus={closeRef}
         onClose={() => {
-          if (!anyRowActionBusy && abandonTarget === null) onClose();
+          if (!actionBusyRef.current && !anyRowActionBusy && abandonTargetRef.current === null) {
+            onClose();
+          }
         }}
       >
         <div className={styles.body}>
@@ -566,8 +708,8 @@ export function UnfinishedSessionsSheet({
                 <Button
                   variant="plain"
                   compact
-                  disabled={refreshing || anyRowActionBusy}
-                  onClick={() => void loadSessions({ silent: true })}
+                  disabled={refreshing || anyRowActionBusy || abandonTarget !== null}
+                  onClick={handleManualRefresh}
                 >
                   {refreshing ? '刷新中…' : '刷新'}
                 </Button>
@@ -643,7 +785,7 @@ export function UnfinishedSessionsSheet({
                               variant="secondary"
                               compact
                               busy={isRowBusy}
-                              disabled={anyRowActionBusy}
+                              disabled={rowActionsLocked}
                               onClick={() => void handleResumeSpelling(item)}
                             >
                               继续练习
@@ -657,7 +799,7 @@ export function UnfinishedSessionsSheet({
                                 variant="secondary"
                                 compact
                                 busy={isSwitchingThisBook}
-                                disabled={anyRowActionBusy}
+                                disabled={rowActionsLocked}
                                 onClick={() =>
                                   void handleSwitchWordbook(item.wordbookId, item.wordbookName!)
                                 }
@@ -668,10 +810,13 @@ export function UnfinishedSessionsSheet({
                           <Button
                             variant="dangerTint"
                             compact
-                            disabled={anyRowActionBusy}
-                            onClick={openWithFocus(() =>
-                              setAbandonTarget({ kind: 'spelling', sessionId: item.sessionId }),
-                            )}
+                            disabled={rowActionsLocked}
+                            onClick={(event) =>
+                              handleOpenAbandon(
+                                { kind: 'spelling', sessionId: item.sessionId },
+                                event,
+                              )
+                            }
                           >
                             放弃此轮
                           </Button>
@@ -745,7 +890,7 @@ export function UnfinishedSessionsSheet({
                               variant="secondary"
                               compact
                               busy={isRowBusy}
-                              disabled={anyRowActionBusy}
+                              disabled={rowActionsLocked}
                               onClick={() => void handleResumeConsolidation(item)}
                             >
                               继续练习
@@ -759,7 +904,7 @@ export function UnfinishedSessionsSheet({
                                 variant="secondary"
                                 compact
                                 busy={isSwitchingThisBook}
-                                disabled={anyRowActionBusy}
+                                disabled={rowActionsLocked}
                                 onClick={() =>
                                   void handleSwitchWordbook(item.wordbookId, item.wordbookName!)
                                 }
@@ -770,10 +915,13 @@ export function UnfinishedSessionsSheet({
                           <Button
                             variant="dangerTint"
                             compact
-                            disabled={anyRowActionBusy}
-                            onClick={openWithFocus(() =>
-                              setAbandonTarget({ kind: 'consolidation', sessionId: item.sessionId }),
-                            )}
+                            disabled={rowActionsLocked}
+                            onClick={(event) =>
+                              handleOpenAbandon(
+                                { kind: 'consolidation', sessionId: item.sessionId },
+                                event,
+                              )
+                            }
                           >
                             放弃此轮
                           </Button>
@@ -801,9 +949,11 @@ export function UnfinishedSessionsSheet({
               ref={closeRef}
               type="button"
               className={styles.closeButton}
-              disabled={anyRowActionBusy}
+              disabled={anyRowActionBusy || abandonTarget !== null}
               onClick={() => {
-                if (!anyRowActionBusy) onClose();
+                if (!actionBusyRef.current && !anyRowActionBusy && abandonTargetRef.current === null) {
+                  onClose();
+                }
               }}
             >
               关闭
@@ -823,7 +973,7 @@ export function UnfinishedSessionsSheet({
         onGenerationChanged={(mode) => {
           enterRestoredTerminal(mode);
         }}
-        onClose={() => setAbandonTarget(null)}
+        onClose={handleCloseAbandon}
       />
     </>
   );

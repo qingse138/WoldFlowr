@@ -204,6 +204,9 @@ export function AbandonSessionSheet({
       previewLoadingRef.current = false;
       previewRef.current = null;
       pendingForegroundRefreshRef.current = false;
+      submittingRef.current = false;
+      activeOpSeqRef.current = null;
+      verifyingRef.current = false;
     };
   }, []);
 
@@ -388,6 +391,8 @@ export function AbandonSessionSheet({
     lastConfirmationRef.current = null;
     committedResultRef.current = null;
     restoredTerminalRef.current = null;
+    submittingRef.current = false;
+    activeOpSeqRef.current = null;
     verifyingRef.current = false;
     setPreview(null);
     setErrorMessage(null);
@@ -572,7 +577,7 @@ export function AbandonSessionSheet({
         }
         onCloseRef.current();
       } finally {
-        if (myVerifySeq === verifySeqRef.current) {
+        if (openSessionSeq === sessionSeqRef.current && myVerifySeq === verifySeqRef.current) {
           verifyingRef.current = false;
         }
       }
@@ -647,7 +652,7 @@ export function AbandonSessionSheet({
           ? await abandonSpellingSession(input, boundGeneration)
           : await abandonConsolidationSession(input, boundGeneration);
     } catch (err: unknown) {
-      if (activeOpSeqRef.current === myOpSeq) {
+      if (openSessionSeq === sessionSeqRef.current && activeOpSeqRef.current === myOpSeq) {
         activeOpSeqRef.current = null;
         submittingRef.current = false;
       }
@@ -689,7 +694,7 @@ export function AbandonSessionSheet({
       return;
     }
 
-    if (activeOpSeqRef.current === myOpSeq) {
+    if (openSessionSeq === sessionSeqRef.current && activeOpSeqRef.current === myOpSeq) {
       activeOpSeqRef.current = null;
       submittingRef.current = false;
     }

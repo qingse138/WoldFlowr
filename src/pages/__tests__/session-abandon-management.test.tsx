@@ -420,6 +420,12 @@ describe('8C-2b Management Lists, Availability, Read-Only Browsing & Foregrounds
     await waitFor(() => expect(listSpy.mock.calls.length).toBe(countAfterOpen + 1));
     // Must stay bounded (1 coalesced refresh, NOT 4!)
     expect(listSpy.mock.calls.length).toBe(countAfterOpen + 1);
+    // Wait for the coalesced foreground refresh to finish before starting the CE-22 confirmation flow
+    // (P1-1 intentionally blocks row actions while a foreground refresh is still in flight).
+    await within(sheet).findByRole('button', { name: '刷新' });
+    await waitFor(() =>
+      expect((within(sheet).getAllByRole('button', { name: '放弃此轮' })[0] as HTMLButtonElement).disabled).toBe(false),
+    );
     listSpy.mockRestore();
 
     // CE-22: focus + confirm click in SAME event loop tick -> 0 abandon writes!
