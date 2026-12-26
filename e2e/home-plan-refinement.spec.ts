@@ -320,3 +320,56 @@ test('PR #20 审查回归：草稿恢复原值不覆盖他页更新 + 同词本�
   await expect(button(page, /^今日巩固/)).not.toContainText('可巩固 1 词');
   await assertUnchanged(page, afterSilentRestore);
 });
+
+test('8D-1 CE-4/7 两次提交后代次读失败，另一页只改拼写，重新读取零写入', async ({ page, context, pages }) => {
+  await setupWithBook(page, pages);
+  const peer = await context.newPage();
+  await peer.clock.setFixedTime(AT);
+  await go(peer, pages);
+  await expect(button(peer, '调整计划')).toBeEnabled();
+  await button(page, '调整计划').click();
+  const dialog = page.getByRole('dialog', { name: '每日计划' });
+  await dialog.getByLabel('今日新词目标').fill('17');
+  await dialog.getByLabel('每日拼写目标').fill('23');
+  const before = await readLearningData(page);
+  const writes = await page.evaluateHandle(() => {
+    const put = IDBObjectStore.prototype.put;
+    const get = IDBObjectStore.prototype.get;
+    const counts = { plans: 0, failures: 0 };
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (this.name === 'user4_dailyPlans') counts.plans++;
+      return put.call(this, value, key);
+    };
+    IDBObjectStore.prototype.get = function (key) {
+      if (counts.plans === 2 && !counts.failures && this.name === 'runtimeState4' &&
+        key === 'generation' && this.transaction.mode === 'readonly' && this.transaction.objectStoreNames.length === 1) {
+        counts.failures++;
+        throw new DOMException('post-commit generation read', 'UnknownError');
+      }
+      return get.call(this, key);
+    };
+    return counts;
+  });
+  await button(dialog, '保存计划').click();
+  await expect(dialog.getByText(/计划修改已提交，但核对最新数据代次失败/)).toBeVisible();
+  const saved = await readLearningData(page);
+  expect(changedTables(before, saved)).toEqual(['dailyPlans']);
+  expect(saved.generation).toBe(before.generation);
+  expect(rows(saved, 'dailyPlans')).toMatchObject([{ studyDate: '2028-01-03', newWordTarget: 17, spellingTarget: 23 }]);
+  await button(peer, '调整计划').click();
+  const other = peer.getByRole('dialog', { name: '每日计划' });
+  await other.getByLabel('每日拼写目标').fill('35');
+  await button(other, '保存计划').click();
+  await expect(other).toHaveCount(0);
+  const latest = await readLearningData(page);
+  expect(latest).toEqual({ ...saved, stores: { ...saved.stores, dailyPlans: [
+    { ...rows(saved, 'dailyPlans')[0], spellingTarget: 35 },
+  ] } });
+  await button(dialog, '重新读取').click();
+  await expect(dialog.getByText(/部分提交项（每日拼写目标）已变更/)).toBeVisible();
+  await expect(dialog.getByLabel('今日新词目标')).toHaveValue('17');
+  await expect(dialog.getByLabel('每日拼写目标')).toHaveValue('35');
+  expect(await writes.jsonValue()).toEqual({ plans: 2, failures: 1 });
+  await assertUnchanged(page, latest);
+  await peer.close();
+});

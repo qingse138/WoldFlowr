@@ -786,3 +786,106 @@ test('PR #18 审查修复：返回保留范围、趋势翻页日期同步、宽�
   // Zero accidental writes across all 13 user logical tables and generation.
   expect(await readLearningData(page)).toEqual(baseline);
 });
+
+async function chartPosition(page: Page, date: string) {
+  const selected = trend(page).getByRole('button', { name: new RegExp(`^${date} `), pressed: true });
+  await expect(selected).toHaveCount(1);
+  await expect(trend(page).getByText(date, { exact: true })).toBeVisible();
+  return selected.evaluate(button => {
+    const chart = button.parentElement!;
+    const { left, right } = button.getBoundingClientRect();
+    const start = chart.getBoundingClientRect().left + chart.clientLeft;
+    const end = start + chart.clientWidth;
+    return {
+      date: button.getAttribute('aria-label')!.split(' ')[0],
+      start, end, left, right, scrollLeft: chart.scrollLeft,
+      overflow: chart.scrollWidth - chart.clientWidth,
+      visible: left >= start - 0.5 && right <= end + 0.5,
+    };
+  });
+}
+
+test('8D-1 CE-14/16/17/18 趋势首载、翻页、手动滚动及刷新只读', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await installStatisticsReadControl(page);
+  await page.clock.setFixedTime(fixedTime);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const baseline = await readLearningData(page);
+  expect(Object.keys(baseline.stores)).toHaveLength(13);
+  await openTabFromSettings(page, '统计');
+  const today = '2028-02-29';
+  const initial = await chartPosition(page, today);
+  console.log('7d', initial);
+  expect.soft(initial.visible).toBe(true);
+  await selectRange(page, '90d');
+  await expect(overview(page).getByText(/2027-12-02 至 2028-02-29/)).toBeVisible();
+  const long = await chartPosition(page, today);
+  console.log('90d', long);
+  expect(long.overflow).toBeGreaterThan(0);
+  expect(long.visible).toBe(true);
+
+  const selected = trend(page).getByRole('button', { pressed: true });
+  const chart = selected.locator('..');
+  const before = await page.evaluate(() => ({ y: scrollY, length: history.length, url: location.href }));
+  await chart.evaluate(node => { node.scrollLeft = 24; });
+  await expect.poll(() => chart.evaluate(node => node.scrollLeft)).toBe(24);
+  await expect(chart.locator('..')).toHaveAttribute('data-fade-right', 'true');
+  expect((await chartPosition(page, today)).visible).toBe(false);
+  const last = (await readStatisticsTrace(page)).at(-1)!.id;
+  await armStatisticsRead(page, 'hold-complete');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const pending = await waitForStatisticsRead(page, last, { range: '90d', outcome: 'complete' });
+  await expectLoading(page, '90d');
+  await releaseStatisticsRead(page, pending.id);
+  await expect(refresh(page)).toBeEnabled();
+  expect((await chartPosition(page, today)).scrollLeft).toBe(24);
+  expect(await page.evaluate(() => ({ y: scrollY, length: history.length, url: location.href }))).toEqual(before);
+  await trend(page).getByRole('button', { name: '更早日期' }).click();
+  await expect(page).toHaveURL(/date=2028-02-15/);
+  expect((await chartPosition(page, '2028-02-15')).visible).toBe(true);
+  await trend(page).getByRole('button', { name: '查看详细记录' }).click();
+  await expect(page.getByRole('table', { name: '每日学习数量' }).getByRole('row', { name: /^2028-02-15 / }))
+    .toHaveAttribute('data-selected', 'true');
+  await page.getByRole('button', { name: '统计总览' }).click();
+  await selectRange(page, 'all');
+  await expect(overview(page).getByText(/2028-02-29 至 2028-02-29/)).toBeVisible();
+  expect(await chartPosition(page, today)).toMatchObject({ visible: true, overflow: 0, scrollLeft: 0 });
+  expect(await readLearningData(page)).toEqual(baseline);
+});
+
+test('8D-1 CE-15/18 历史深链接、跨年、闰日、无记录、越界和宽窄切换', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await page.clock.setFixedTime(fixedTime);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const baseline = await readLearningData(page);
+  for (const [range, date, expected] of [
+    ['30d', '2028-02-23', '2028-02-23'],
+    ['90d', '2027-12-02', '2027-12-02'],
+    ['90d', '2027-12-31', '2027-12-31'],
+    ['90d', '2028-02-30', '2028-02-29'],
+    ['30d', '2027-01-01', '2028-02-29'],
+  ]) {
+    await page.goto(pages.url + `#/statistics?range=${range}&date=${date}`);
+    await expectRange(page, range as RangeKey);
+    if (date === '2028-02-30') await expect(page).not.toHaveURL(/date=/);
+    else await expect(page).toHaveURL(new RegExp('date=' + expected));
+    const position = await chartPosition(page, expected);
+    console.log(range, date, position);
+    expect(position.visible).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    expect(await readLearningData(page)).toEqual(baseline);
+  }
+  await page.reload();
+  expect((await chartPosition(page, '2028-02-29')).visible).toBe(true);
+  for (const width of [820, 1180, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect.poll(async () => (await chartPosition(page, '2028-02-29')).visible).toBe(true);
+    const resized = await chartPosition(page, '2028-02-29');
+    expect(resized.scrollLeft).toBe(resized.overflow);
+  }
+  expect(await readLearningData(page)).toEqual(baseline);
+});

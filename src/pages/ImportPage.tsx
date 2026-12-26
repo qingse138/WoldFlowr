@@ -54,6 +54,7 @@ import {
   type WordImportResult,
 } from '../services/word-import';
 import { getWordbook } from '../services/wordbooks';
+import { getDataGeneration } from '../services/data-generation';
 import type { CustomWord, Wordbook, WordbookId, WordId } from '../types';
 import styles from './ImportPage.module.css';
 
@@ -180,7 +181,7 @@ export function ImportPage() {
   const [targetBook, setTargetBook] = useState<Wordbook | null>(null);
   const [bookLoading, setBookLoading] = useState(true);
   const [bookLoadError, setBookLoadError] = useState<string | null>(null);
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerEpoch, setPickerEpoch] = useState<number | null>(null);
 
   const [tab, setTab] = useState<ImportTab>('manual');
   const [manualText, setManualText] = useState('');
@@ -250,7 +251,7 @@ export function ImportPage() {
     setSavingUnmatched(false);
     setPendingDeleteItem(null);
     setDeletingUnmatched(false);
-    setPickerOpen(false);
+    setPickerEpoch(null);
     setTargetBook(null);
     setBookLoadError(null);
 
@@ -902,7 +903,7 @@ export function ImportPage() {
           }
           onClick={() => {
             if (canSwitchTargetBook) {
-              setPickerOpen(true);
+              setPickerEpoch(pageEpochRef.current);
             }
           }}
         >
@@ -1464,14 +1465,20 @@ export function ImportPage() {
       </div>
 
       <WordbookPicker
-        open={pickerOpen && canSwitchTargetBook}
+        open={pickerEpoch !== null && canSwitchTargetBook}
         title="选择导入目标单词本"
         selectedId={targetBook.id}
-        onSelect={(picked) => {
-          if (!canSwitchTargetBook || operationLockRef.current !== null) return;
+        onSelect={async (picked) => {
+          // Creation and the subsequent book list refresh can outlive this route, even on A → B → A.
+          const isCurrent = () => aliveRef.current && pickerEpoch === pageEpochRef.current &&
+            canSwitchTargetBook && operationLockRef.current === null;
+          if (!isCurrent()) return;
+          if (await getDataGeneration() !== generation || !isCurrent()) return;
           void navigate(bookImportPath(picked.id), { replace: true });
         }}
-        onClose={() => setPickerOpen(false)}
+        onClose={() => {
+          if (aliveRef.current && pickerEpoch === pageEpochRef.current) setPickerEpoch(null);
+        }}
       />
 
       <ConfirmDialog

@@ -302,3 +302,54 @@ test('审查回归：B 安装失败不会抢占 A，启用 C 后 A 仍可进入�
   await page.goto(pages.url + '#/study');
   await expect(page.getByRole('heading', { name: 'abandon', exact: true })).toBeVisible();
 });
+
+test('8D-1 CE-8/11/13 导入页离开后保留创建写保护，完成后不导航、不切本、不导入', async ({ pages, page, context }) => {
+  await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  const before = await readLearningData(page);
+  expect(Object.keys(before.stores)).toHaveLength(13);
+  const original = before.stores.wordbooks[0] as { id: string };
+  const importUrl = pages.url + '#/books/' + original.id + '/import';
+  await page.goto(pages.url + '#/settings?panel=about');
+  pages.release = 'pwa-new';
+  await checkUpdate(page).click();
+  await expect(applyUpdate(page)).toBeEnabled();
+  const picker = page.getByRole('dialog', { name: '选择导入目标单词本' });
+  const open = async (name: string) => {
+    await page.goto(importUrl);
+    await page.getByRole('button', { name: /选择目标单词本，当前为 手机测试词本/ }).click();
+    await picker.getByLabel('新建单词本', { exact: true }).fill(name);
+  };
+  await open('离页创建');
+  const locker = await outsidePage(context, pages);
+  await lockStore(locker, 'wordbooks');
+  try {
+    await picker.getByRole('button', { name: '创建', exact: true }).click();
+    await expect(picker.getByRole('button', { name: '关闭' })).toBeDisabled();
+    await page.goto(pages.url + '#/settings?panel=about');
+    await expect(applyUpdate(page)).toBeDisabled();
+    await expect(software(page).getByText(/请等待保存、导入或恢复完成/)).toBeVisible();
+  } finally {
+    await releaseStore(locker);
+  }
+  await expect(applyUpdate(page)).toBeEnabled();
+  await expect(page).toHaveURL(/#\/settings\?panel=about/);
+  const verifyCreated = async (baseline: typeof before, name: string) => {
+    const after = await readLearningData(page);
+    const { wordbooks, ...other } = after.stores;
+    expect(after).toEqual({ ...baseline, stores: { ...baseline.stores, wordbooks } });
+    expect(wordbooks).toHaveLength(baseline.stores.wordbooks.length + 1);
+    expect(wordbooks).toEqual(expect.arrayContaining([...baseline.stores.wordbooks, expect.objectContaining({ name })]));
+    expect(other.settings).toEqual(before.stores.settings);
+    return after;
+  };
+  const away = await verifyCreated(before, '离页创建');
+  await open('正常创建');
+  await picker.getByRole('button', { name: '创建', exact: true }).click();
+  await expect(page.getByRole('button', { name: /选择目标单词本，当前为 正常创建/ })).toBeVisible();
+  const active = await verifyCreated(away, '正常创建');
+  const target = (active.stores.wordbooks as { id: string; name: string }[]).find(book => book.name === '正常创建')!;
+  expect(page.url()).toBe(pages.url + '#/books/' + target.id + '/import');
+});

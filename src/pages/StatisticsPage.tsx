@@ -13,6 +13,7 @@ import {
 } from '../services/learning-statistics';
 import type { StudyDate } from '../types';
 import { StatisticsContent } from './StatisticsContent';
+import type { TrendPosition } from './StatisticsOverview';
 import type { ForecastUiState } from './StatisticsSubViews';
 import {
   buildDateWindow,
@@ -271,6 +272,8 @@ function StatisticsRead({
   onExportRecords: () => void;
 }) {
   const [revision, setRevision] = useState(0);
+  // A refresh temporarily unmounts the chart. Keep its position within this range only.
+  const trendPosition = useRef<TrendPosition | null>(null);
   const [result, setResult] = useState<ReadResult | null>(null);
   const [showZeroConsolidation, setShowZeroConsolidation] = useState(false);
   const [forecastUi, setForecastUi] = useState<ForecastUiState>({
@@ -405,6 +408,7 @@ function StatisticsRead({
         )}
         {current?.state === 'ready' && (
           <StatisticsContent
+            trendPosition={trendPosition}
             data={current.data}
             view={view}
             tab={tab}

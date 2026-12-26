@@ -1,0 +1,265 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, useLocation, useNavigate, type NavigateFunction } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '../../App';
+import { bookImportPath } from '../../components/format';
+import { db } from '../../db/instance';
+import { hasAppWrites } from '../../lib/app-writes';
+import { createBackupService } from '../../services/backup';
+import { backupTableNames } from '../../services/backup-format';
+import * as generation from '../../services/data-generation';
+import * as recall from '../../services/daily-recall-plan';
+import * as spelling from '../../services/spelling-sessions';
+import * as books from '../../services/wordbooks';
+import { renderApp, resetDb, seedDictionary } from './helpers';
+import { dictionaryInitController } from './mock-dictionary-init';
+
+vi.mock('../../services/dictionary-init', async () => (await import('./mock-dictionary-init')).dictionaryInitMock);
+
+async function snapshot() {
+  expect(backupTableNames).toHaveLength(13);
+  const entries = await Promise.all(backupTableNames.map(async name => [name, await db[name].toArray()] as const));
+  return { tables: Object.fromEntries(entries), generation: await generation.readDataGeneration(db) };
+}
+
+// The service instance performs the full replacement without notifying this page.
+async function prepareSilentRestore() {
+  const service = createBackupService(db);
+  const backup = await service.validateBackup((await service.exportBackup()).text);
+  return async () => {
+    const preparation = await service.prepareRestore(backup);
+    expect((await service.restoreBackup(preparation, true)).status).toBe('restored');
+    expect(await generation.readDataGeneration(db)).toBe(1);
+  };
+}
+
+beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2028, 1, 29, 13));
+  await resetDb();
+  await db.runtimeState.put({ id: 'generation', value: 0 });
+  const activeVersion = await seedDictionary([{ word: 'apple' }]);
+  dictionaryInitController.reset({ availability: { status: 'available', activeVersion } });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe('8D-1 已提交计划的只读核对', () => {
+  it.each([
+    ['CE-1 相同', /刚才提交的修改已生效/],
+    ['CE-1 核对后再刷新', /刚才提交的修改已生效/],
+    ['CE-2 全变', /此前提交已完成.*全部.*已变更.*最新计划/],
+    ['CE-3 其他字段', /刚才提交的修改已生效/],
+    ['CE-4 部分变化', /此前提交已完成.*部分.*每日拼写目标.*已变更.*最新计划/],
+    ['CE-5 跨日', /2028-02-29.*提交已完成.*新学习日.*2028-03-01/],
+    ['CE-6 无广播恢复', /先前提交的修改可能已被恢复覆盖/],
+    ['CE-6 代次暂不可用', /刚才提交的修改已生效/],
+  ] as const)('%s，CE-7 不重放任一写入', async (scenario, message) => {
+    const user = userEvent.setup();
+    await books.createWordbook('计划本');
+    const before = await snapshot();
+    const restore = await prepareSilentRestore();
+    const day = '2028-02-29';
+    const single = scenario === 'CE-2 全变';
+    const otherRecall = recall.updateDailyRecallPlan;
+    const otherSpelling = spelling.updateDailySpellingPlan;
+    const read = generation.getDataGeneration;
+    let failNext = false;
+    vi.spyOn(generation, 'getDataGeneration').mockImplementation(async () => {
+      if (!failNext) return read();
+      failNext = false;
+      throw new generation.DataGenerationError('generation-unavailable');
+    });
+    const first = vi.spyOn(recall, 'updateDailyRecallPlan').mockImplementation(async (...args) => {
+      const result = await otherRecall(...args);
+      failNext = single;
+      return result;
+    });
+    const second = vi.spyOn(spelling, 'updateDailySpellingPlan').mockImplementation(async (...args) => {
+      const result = await otherSpelling(...args);
+      failNext = true;
+      return result;
+    });
+    renderApp('/');
+    const edit = await screen.findByRole('button', { name: '调整计划' }) as HTMLButtonElement;
+    await waitFor(() => expect(edit.disabled).toBe(false));
+    await user.click(edit);
+    const dialog = within(await screen.findByRole('dialog', { name: '每日计划' }));
+    const input = dialog.getByLabelText('今日新词目标') as HTMLInputElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    const original = (await recall.getDailyRecallPlan()).targets;
+    fireEvent.change(input, { target: { value: '17' } });
+    if (!single) fireEvent.change(dialog.getByLabelText('每日拼写目标'), { target: { value: '23' } });
+    const save = dialog.getByRole('button', { name: '保存计划' }) as HTMLButtonElement;
+    await user.click(save);
+    await dialog.findByText(/计划修改已提交，但核对最新数据代次失败/);
+    expect(save.disabled).toBe(true);
+    expect(await snapshot()).toEqual({ ...before, tables: { ...before.tables, dailyPlans: [
+      { studyDate: day, ...original, newWordTarget: 17, spellingTarget: single ? 0 : 23 },
+    ] } });
+
+    if (single) await otherRecall({ newWordTarget: 31 }, day, 0);
+    if (scenario === 'CE-3 其他字段') await otherRecall({ reviewTarget: 52 }, day, 0);
+    if (scenario === 'CE-4 部分变化') await otherSpelling(35, day, 0);
+    if (scenario === 'CE-5 跨日') vi.setSystemTime(new Date(2028, 2, 1, 13));
+    if (scenario === 'CE-6 无广播恢复') await restore();
+    const committed = await snapshot();
+    const retry = () => user.click(dialog.getByRole('button', { name: '重新读取' }));
+    if (scenario === 'CE-6 代次暂不可用') {
+      failNext = true;
+      await retry();
+      await waitFor(() => expect(failNext).toBe(false));
+      expect(dialog.getByText(/无法确认本地数据代次/)).toBeTruthy();
+      expect(save.disabled).toBe(true);
+      expect(await snapshot()).toEqual(committed);
+    }
+    await retry();
+    await dialog.findByText(message);
+    if (single || scenario === 'CE-4 部分变化' || scenario === 'CE-5 跨日' || scenario === 'CE-6 无广播恢复') {
+      expect(dialog.queryByText(/刚才提交的修改已生效/)).toBeNull();
+    }
+    if (scenario === 'CE-6 无广播恢复') {
+      expect(save.disabled).toBe(true);
+      expect(dialog.queryByRole('button', { name: '重新读取' })).toBeNull();
+    } else {
+      const latest = await recall.getDailyRecallPlan();
+      expect(input.value).toBe(String(latest.targets.newWordTarget));
+      expect((dialog.getByLabelText('今日复习上限') as HTMLInputElement).value).toBe(String(latest.targets.reviewTarget));
+      expect((dialog.getByLabelText('每日拼写目标') as HTMLInputElement).value)
+        .toBe(String((await spelling.getDailySpellingPlan()).spellingTarget));
+    }
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(single ? 0 : 1);
+    expect(await snapshot()).toEqual(committed);
+    if (scenario === 'CE-1 核对后再刷新') {
+      await otherSpelling(42, day, 0);
+      const updated = await snapshot();
+      fireEvent.focus(window);
+      await dialog.findByText('已完成 0 · 当前目标 42');
+      expect(dialog.queryByText(/刚才提交的修改已生效/)).toBeNull();
+      expect(first).toHaveBeenCalledTimes(1);
+      expect(second).toHaveBeenCalledTimes(1);
+      expect(await snapshot()).toEqual(updated);
+    }
+  });
+});
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { resolve, promise };
+}
+
+describe('8D-1 导入目标创建', () => {
+  it.each([
+    'CE-8 创建中离页', 'CE-9 刷新中离页', 'CE-10 A→B', 'CE-10 A→B→A',
+    'CE-10 离页再进A', 'CE-10 A→B迟到失败', 'CE-11 留在A', 'CE-12 刷新中恢复', 'CE-12 创建前恢复', 'CE-13 失败后离页',
+  ])('%s，CE-13 连续提交仅一次', async scenario => {
+    const user = userEvent.setup();
+    const a = await books.createWordbook('甲本');
+    const b = await books.createWordbook('乙本');
+    const before = await snapshot();
+    const restore = await prepareSilentRestore();
+    const create = books.createWordbook;
+    const list = books.listWordbooks;
+    const entered = deferred();
+    const gate = deferred();
+    const holdRefresh = scenario === 'CE-9 刷新中离页' || scenario === 'CE-12 刷新中恢复';
+    const failure = scenario.includes('失败');
+    const leaveAfterFailure = scenario === 'CE-13 失败后离页';
+    let waiting = false;
+    const createSpy = vi.spyOn(books, 'createWordbook').mockImplementation(async (...args) => {
+      if (!holdRefresh) {
+        entered.resolve();
+        await gate.promise;
+      }
+      if (failure) throw new Error('创建写入失败');
+      const created = await create(...args);
+      waiting = holdRefresh;
+      return created;
+    });
+    vi.spyOn(books, 'listWordbooks').mockImplementation(async () => {
+      if (waiting) {
+        waiting = false;
+        entered.resolve();
+        await gate.promise;
+      }
+      return list();
+    });
+    let navigate!: NavigateFunction;
+    function Probe() {
+      navigate = useNavigate();
+      return <output data-testid="path">{useLocation().pathname}</output>;
+    }
+    const pathA = bookImportPath(a.id);
+    const pathB = bookImportPath(b.id);
+    render(<MemoryRouter initialEntries={[pathA]}><Probe /><App /></MemoryRouter>);
+    const path = () => screen.getByTestId('path').textContent;
+    const go = async (target: string) => {
+      await act(async () => { await navigate(target); });
+      expect(path()).toBe(target);
+    };
+    const targetButton = (name: string) => screen.findByRole('button', { name: '选择目标单词本，当前为 ' + name });
+    await user.click(await targetButton('甲本'));
+    const picker = within(await screen.findByRole('dialog', { name: '选择导入目标单词本' }));
+    await user.type(picker.getByLabelText('新建单词本'), failure ? '甲本' : '新目标');
+    const form = picker.getByRole('button', { name: '创建' }).closest('form')!;
+    act(() => { fireEvent.submit(form); fireEvent.submit(form); });
+    await entered.promise;
+    expect(hasAppWrites()).toBe(true);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    if (!holdRefresh) expect(await snapshot()).toEqual(before);
+    if (scenario.includes('离页') && !failure) await go('/search');
+    if (scenario === 'CE-10 离页再进A') await go(pathA);
+    if (scenario.includes('A→B')) {
+      await go(pathB);
+      await targetButton('乙本');
+      if (scenario.endsWith('→A')) await go(pathA);
+    }
+    if (scenario.startsWith('CE-10')) {
+      await targetButton(path() === pathA ? '甲本' : '乙本');
+      await user.click(screen.getByText('批量粘贴'));
+      await user.type(screen.getByLabelText('粘贴单词列表'), 'apple banana');
+      await screen.findByText('识别到 2 个单词');
+    }
+    if (scenario.startsWith('CE-12')) await restore();
+    const priorPath = path();
+    const baseline = await snapshot();
+    gate.resolve();
+    await waitFor(() => expect(hasAppWrites()).toBe(false));
+    if (leaveAfterFailure) {
+      expect(await picker.findByRole('alert')).toBeTruthy();
+      await go('/search');
+    }
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    const after = await snapshot();
+    if (scenario.startsWith('CE-12') || failure) {
+      expect(after).toEqual(baseline);
+    } else {
+      const created = (await list()).filter(book => book.name === '新目标');
+      expect(created).toHaveLength(1);
+      const rows = [a, b, created[0]].sort((x, y) => x.id.localeCompare(y.id));
+      expect(after).toEqual({ ...before, tables: { ...before.tables, wordbooks: rows } });
+      if (holdRefresh) expect(after).toEqual(baseline);
+      if (scenario === 'CE-11 留在A') {
+        expect(path()).toBe(bookImportPath(created[0].id));
+        await targetButton('新目标');
+        return;
+      }
+    }
+    expect(path()).toBe(leaveAfterFailure ? '/search' : priorPath);
+    if (scenario.startsWith('CE-10')) {
+      expect(screen.getByDisplayValue('apple banana')).toBeTruthy();
+      expect(screen.getByText('识别到 2 个单词')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      await targetButton(priorPath === pathA ? '甲本' : '乙本');
+    }
+    expect(screen.queryByText(/已创建|创建成功|导入成功|创建写入失败/)).toBeNull();
+  });
+});

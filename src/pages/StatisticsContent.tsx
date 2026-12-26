@@ -4,7 +4,7 @@ import { Icon } from '../components/Icon';
 import { SegmentedControl } from '../components/SegmentedControl';
 import type { LearningStatisticsSnapshot, StatisticsRange } from '../services/learning-statistics';
 import type { StudyDate } from '../types';
-import { StatisticsOverview } from './StatisticsOverview';
+import { StatisticsOverview, type StatisticsOverviewProps } from './StatisticsOverview';
 import {
   StatisticsBooksView,
   StatisticsForecastView,
@@ -26,6 +26,7 @@ import {
 import styles from './StatisticsPage.module.css';
 
 export interface StatisticsContentProps {
+  trendPosition?: StatisticsOverviewProps['trendPosition'];
   data: LearningStatisticsSnapshot;
   view?: StatisticsView | null;
   tab?: RecordsTab;
@@ -54,6 +55,7 @@ export function StatisticsContent({
   tab: controlledTab,
   metric: controlledMetric,
   selectedDate: controlledDate,
+  trendPosition,
   pageOffset: controlledOffset,
   isWide = false,
   hideDetailTitle = false,
@@ -146,6 +148,7 @@ export function StatisticsContent({
     <div className={isWide ? styles.workspaceWide : styles.workspaceNarrow}>
       {showOverview && (
         <StatisticsOverview
+          trendPosition={trendPosition}
           data={data}
           metric={metric}
           onMetricChange={handleMetricChange}
