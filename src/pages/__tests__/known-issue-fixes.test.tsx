@@ -263,3 +263,191 @@ describe('8D-1 导入目标创建', () => {
     expect(screen.queryByText(/已创建|创建成功|导入成功|创建写入失败/)).toBeNull();
   });
 });
+
+
+describe('PR30 导入目标提交后核对', () => {
+  async function setup() {
+    const a = await books.createWordbook('甲本');
+    const b = await books.createWordbook('同名');
+    const restore = await prepareSilentRestore();
+    const before = await snapshot();
+    const create = vi.spyOn(books, 'createWordbook');
+    let navigate!: NavigateFunction;
+    function Probe() {
+      navigate = useNavigate();
+      return <output data-testid="path">{useLocation().pathname}</output>;
+    }
+    const pathA = bookImportPath(a.id);
+    const pathB = bookImportPath(b.id);
+    render(<MemoryRouter initialEntries={[pathA]}><Probe /><App /></MemoryRouter>);
+    const path = () => screen.getByTestId('path').textContent;
+    const go = async (url: string) => act(async () => { await navigate(url); });
+    const open = async () => {
+      fireEvent.click(await screen.findByRole('button', { name: '选择目标单词本，当前为 甲本' }));
+      await screen.findByRole('option', { name: '同名' });
+    };
+    await open();
+    const checks = vi.spyOn(generation, 'getDataGeneration');
+    function submit() {
+      const field = screen.getByLabelText('新建单词本');
+      fireEvent.change(field, { target: { value: '同名' } });
+      const form = field.closest('form')!;
+      act(() => { fireEvent.submit(form); fireEvent.submit(form); });
+    }
+    async function committed(call = 0) {
+      const created = await create.mock.results[call].value;
+      const rows = [a, b, created].sort((x, y) => x.id.localeCompare(y.id));
+      expect(await snapshot()).toEqual({ ...before, tables: { ...before.tables, wordbooks: rows } });
+      return created as typeof a;
+    }
+    return { before, pathA, pathB, path, go, open, create, checks, submit, committed, restore };
+  }
+
+  const retry = () => screen.getByRole('button', { name: '重新核对并选择' });
+  const settled = () => waitFor(() => expect(hasAppWrites()).toBe(false));
+  const unavailable = () => new generation.DataGenerationError('generation-unavailable');
+
+  it.each([
+    'IR-1/5/6/9/13 连续失败后选中真实 ID', 'IR-2 代次不可用', 'IR-3 已完整恢复',
+    'IR-4 恢复与异常交错', 'IR-7 删除', 'IR-8 改名', 'IR-12 列表失败', '选择目标读取失败',
+  ])('%s', async scenario => {
+    const { path, pathA, create, checks, submit, committed, restore } = await setup();
+    const gate = deferred();
+    if (scenario.startsWith('IR-3')) {
+      checks.mockImplementationOnce(async () => { await gate.promise; return generation.readDataGeneration(db); });
+    } else if (scenario.startsWith('IR-2')) {
+      checks.mockRejectedValueOnce(unavailable());
+    } else if (scenario.startsWith('IR-12')) {
+      vi.spyOn(books, 'listWordbooks').mockRejectedValueOnce(new Error('list'));
+    } else if (scenario.startsWith('选择')) {
+      vi.spyOn(books, 'getWordbook').mockRejectedValueOnce(new Error('target'));
+    } else {
+      checks.mockRejectedValueOnce(new Error('read'));
+    }
+    submit();
+    if (scenario.startsWith('IR-3')) {
+      await waitFor(() => expect(checks).toHaveBeenCalledOnce());
+      await committed();
+      await restore();
+      gate.resolve();
+    }
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(scenario.startsWith('IR-3') ? '数据已恢复，先前创建' : '词本「同名」已创建');
+    expect(alert.textContent).not.toContain('操作失败');
+    expect(screen.queryByLabelText('新建单词本')).toBeNull();
+    expect(path()).toBe(pathA);
+    await settled();
+    expect(create).toHaveBeenCalledOnce();
+    if (scenario.startsWith('IR-2')) expect(alert.textContent).toContain('代次暂不可用');
+    if (scenario.startsWith('IR-12')) expect(alert.textContent).toContain('刷新词本列表失败');
+    if (scenario.startsWith('选择')) expect(alert.textContent).toContain('暂时无法选择');
+    const created = scenario.startsWith('IR-3') ? null : await committed();
+    if (scenario.startsWith('IR-4')) await restore();
+    if (scenario.startsWith('IR-7')) await books.deleteWordbook(created!.id);
+    if (scenario.startsWith('IR-8')) await books.renameWordbook(created!.id, '新名称');
+    const baseline = await snapshot();
+    if (scenario.includes('连续失败') || scenario.startsWith('IR-4')) {
+      expect(alert.textContent).toContain('暂时无法核对');
+      checks.mockRejectedValueOnce(unavailable());
+      const action = retry();
+      act(() => { fireEvent.click(action); fireEvent.click(action); fireEvent.doubleClick(action); });
+      await screen.findByText(/代次暂不可用/);
+      expect(checks).toHaveBeenCalledTimes(2);
+      expect(alert.textContent).not.toContain('数据已恢复');
+      expect(await snapshot()).toEqual(baseline);
+    }
+    if (created) fireEvent.click(retry());
+    if (scenario.includes('恢复') || scenario.includes('删除')) {
+      await screen.findByText(scenario.includes('删除') ? /目标词本已不存在/ : /数据已恢复，先前创建/);
+      expect(screen.queryByRole('button', { name: '重新核对并选择' })).toBeNull();
+      expect(path()).toBe(pathA);
+      if (scenario.includes('删除')) {
+        fireEvent.click(screen.getByRole('button', { name: '返回选择已有词本' }));
+        fireEvent.click(await screen.findByRole('option', { name: '同名' }));
+        await screen.findByRole('button', { name: '选择目标单词本，当前为 同名' });
+      } else {
+        expect(screen.getByRole('link', { name: /重新打开单词本/ })).toBeTruthy();
+        expect(baseline.generation).toBe(1);
+      }
+    } else {
+      await screen.findByRole('button', { name: '选择目标单词本，当前为 ' + (scenario.includes('改名') ? '新名称' : '同名') });
+      expect(path()).toBe(bookImportPath(created!.id));
+      if (scenario.includes('连续失败')) expect(checks).toHaveBeenCalledTimes(3);
+    }
+    expect(create).toHaveBeenCalledOnce();
+    expect(await snapshot()).toEqual(baseline);
+  });
+
+  it('IR-10/14 已有词本选择读取失败不误报创建，重选不写入', async () => {
+    const { path, pathA, pathB, checks, create, before } = await setup();
+    checks.mockRejectedValueOnce(new Error('read'));
+    const option = screen.getByRole('option', { name: '同名' });
+    fireEvent.click(option);
+    expect((await screen.findByRole('alert')).textContent).not.toContain('已创建');
+    expect(path()).toBe(pathA);
+    fireEvent.click(option);
+    await waitFor(() => expect(path()).toBe(pathB));
+    expect(create).not.toHaveBeenCalled();
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('IR-11/14 创建事务回滚，允许用户重新创建同名词本', async () => {
+    const { before, path, create, submit, committed } = await setup();
+    const abort = () => { throw new Error('abort creating'); };
+    db.wordbooks.hook('creating', abort);
+    try {
+      submit();
+      expect((await screen.findByRole('alert')).textContent).not.toContain('已创建');
+      expect(await snapshot()).toEqual(before);
+    } finally {
+      db.wordbooks.hook('creating').unsubscribe(abort);
+    }
+    submit();
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 同名' });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(path()).toBe(bookImportPath((await committed(1)).id));
+  });
+
+  it('IR-13/14 退出部分成功后允许另一次明确的同名创建', async () => {
+    const { before, path, create, submit, checks, committed } = await setup();
+    checks.mockRejectedValueOnce(unavailable());
+    submit();
+    await screen.findByText(/代次暂不可用/);
+    const first = await committed();
+    await userEvent.setup().keyboard('{Enter}{Enter}');
+    expect(create).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: '返回选择已有词本' }));
+    submit();
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 同名' });
+    expect(create).toHaveBeenCalledTimes(2);
+    const second = await create.mock.results[1].value;
+    expect(first.id).not.toBe(second.id);
+    expect(path()).toBe(bookImportPath(second.id));
+    const rows = [...before.tables.wordbooks, first, second].sort((x, y) => x.id.localeCompare(y.id));
+    expect(await snapshot()).toEqual({ ...before, tables: { ...before.tables, wordbooks: rows } });
+  });
+
+  it.each(['离页重入', 'A→B→A'])('IR-12 列表失败迟到，%s 保留新输入和选择器', async scenario => {
+    const { path, pathA, pathB, create, submit, committed, go } = await setup();
+    const gate = deferred();
+    const list = vi.spyOn(books, 'listWordbooks').mockImplementationOnce(async () => {
+      await gate.promise;
+      throw new Error('late');
+    });
+    submit();
+    await waitFor(() => expect(list).toHaveBeenCalledOnce());
+    await committed();
+    const baseline = await snapshot();
+    await go(scenario === 'A→B→A' ? pathB : '/search');
+    await go(pathA);
+    fireEvent.click(await screen.findByRole('button', { name: '选择目标单词本，当前为 甲本' }));
+    fireEvent.change(screen.getByLabelText('新建单词本'), { target: { value: '新输入' } });
+    gate.resolve();
+    await settled();
+    expect(path()).toBe(pathA);
+    expect(screen.getByDisplayValue('新输入')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(create).toHaveBeenCalledOnce();
+    expect(await snapshot()).toEqual(baseline);
+  });
+});

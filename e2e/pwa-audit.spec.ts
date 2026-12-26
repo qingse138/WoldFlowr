@@ -353,3 +353,57 @@ test('8D-1 CE-8/11/13 导入页离开后保留创建写保护，完成后不导�
   const target = (active.stores.wordbooks as { id: string; name: string }[]).find(book => book.name === '正常创建')!;
   expect(page.url()).toBe(pages.url + '#/books/' + target.id + '/import');
 });
+
+test('PR30 IR-1/5/6/9/13 建本成功后代次读取失败，只读重核选择准确 ID', async ({ page, pages }) => {
+  await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  const before = await readLearningData(page);
+  expect(Object.keys(before.stores)).toHaveLength(13);
+  const original = before.stores.wordbooks[0] as { id: string; name: string };
+  const url = pages.url + '#/books/' + original.id + '/import';
+  await page.goto(pages.url + '#/books');
+  await page.goto(url);
+  await page.getByRole('button', { name: /选择目标单词本/ }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('新建单词本', { exact: true }).fill(original.name);
+  const calls = await page.evaluateHandle(() => {
+    const add = IDBObjectStore.prototype.add;
+    const get = IDBObjectStore.prototype.get;
+    const counts = { creates: 0, checks: 0 };
+    IDBObjectStore.prototype.add = function (value, key) {
+      if (this.name === 'user4_wordbooks') counts.creates++;
+      return add.call(this, value, key);
+    };
+    IDBObjectStore.prototype.get = function (key) {
+      if (counts.creates && this.name === 'runtimeState4' && key === 'generation' &&
+          this.transaction.mode === 'readonly' && this.transaction.objectStoreNames.length === 1) {
+        if (++counts.checks <= 2) throw new DOMException('injected verification failure', 'UnknownError');
+      }
+      return get.call(this, key);
+    };
+    return counts;
+  });
+  await dialog.getByRole('button', { name: '创建', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toBeVisible();
+  const committed = await readLearningData(page);
+  const created = (committed.stores.wordbooks as typeof original[]).find(book => book.id !== original.id)!;
+  expect(created.name).toBe(original.name);
+  expect(committed).toEqual({ ...before, stores: { ...before.stores, wordbooks: expect.arrayContaining([original, created]) } });
+  expect(committed.stores.wordbooks).toHaveLength(2);
+  console.log('IR-1', await dialog.getByRole('alert').innerText(), await calls.jsonValue());
+  expect(await dialog.getByRole('alert').innerText()).toContain('已创建');
+  await expect(dialog.getByLabel('新建单词本', { exact: true })).toHaveCount(0);
+  const retry = dialog.getByRole('button', { name: '重新核对并选择' });
+  await retry.click();
+  await expect(retry).toBeEnabled();
+  expect(await calls.jsonValue()).toEqual({ creates: 1, checks: 2 });
+  expect(await readLearningData(page)).toEqual(committed);
+  expect(page.url()).toBe(url);
+  await retry.click();
+  await expect(page).toHaveURL(pages.url + '#/books/' + created.id + '/import');
+  await expect(page.getByRole('button', { name: /选择目标单词本/ })).toBeVisible();
+  expect(await calls.jsonValue()).toEqual({ creates: 1, checks: 3 });
+  expect(await readLearningData(page)).toEqual(committed);
+});
