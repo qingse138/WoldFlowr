@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import Dexie from 'dexie';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db } from '../../db/instance';
@@ -9,9 +10,11 @@ import { SettingsProvider, useSettings } from '../../hooks/useSettings';
 import * as clock from '../../lib/clock';
 import { exportBackup, prepareRestore, restoreBackup, validateBackup } from '../../services/backup';
 import { getDataGeneration } from '../../services/data-generation';
+import * as dataGeneration from '../../services/data-generation';
 import * as learningStatistics from '../../services/learning-statistics';
 import { createWordbook, setActiveWordbook } from '../../services/wordbooks';
 import { StatisticsPage } from '../StatisticsPage';
+import { parseStatisticsRange, parseStatisticsView, VIEW_TITLES } from '../statistics-utils';
 import { resetDb } from './helpers';
 
 const FIXED_TIME = new Date(2028, 1, 29, 13, 0, 0);
@@ -102,13 +105,26 @@ function LocationProbe() {
   );
 }
 
-async function waitForReady() {
+async function waitForReady(expected: 'ready' | 'error' = 'ready') {
   await screen.findByTestId('settings-ready');
   // Flush any useStudyRefresh effect triggered by settings hydration or range remount before checking idle state.
   await act(async () => {});
   await waitFor(() => {
-    expect(screen.queryByText('正在读取学习统计…')).toBeNull();
-    expect((screen.getByRole('button', { name: '重新读取' }) as HTMLButtonElement).disabled).toBe(false);
+    const url = new URL(screen.getByTestId('location').textContent!, 'https://example.test');
+    const range = parseStatisticsRange(url.searchParams.get('range'));
+    const view = parseStatisticsView(url.searchParams.get('view'));
+    const shell = within(document.querySelector<HTMLElement>(`[data-statistics-range="${range}"]`)!);
+    expect(shell.queryByText('正在读取学习统计…')).toBeNull();
+    expect((shell.getByRole('button', { name: '重新读取' }) as HTMLButtonElement).disabled).toBe(false);
+    const content = shell.queryByRole('region', { name: view ? VIEW_TITLES[view] : '区间摘要' });
+    if (expected === 'error') {
+      expect(shell.getByRole('alert').textContent).toBe('读取学习统计失败。请重新读取。');
+      expect(content).toBeNull();
+      expect(shell.queryByRole('region', { name: '学习趋势' })).toBeNull();
+    } else {
+      expect(shell.queryByText('读取学习统计失败。请重新读取。')).toBeNull();
+      expect(content).toBeTruthy();
+    }
   });
 }
 
@@ -482,14 +498,13 @@ describe('StatisticsPage 统计中心与四个独立子视图', () => {
   it('读取失败后可重新读取，快速范围往返隔离旧快照，真实 IndexedDB 恢复后自动更新统计', async () => {
     const user = userEvent.setup();
     const realSubscribe = learningStatistics.subscribeLearningStatistics;
-    let failNext = true;
+    let failing = true;
     const heldCallbacks = new Map<string, (snapshot: learningStatistics.LearningStatisticsSnapshot) => void>();
     let holdRange: string | null = null;
 
     const spy = vi.spyOn(learningStatistics, 'subscribeLearningStatistics').mockImplementation(
       (range, onSnapshot, onError) => {
-        if (failNext) {
-          failNext = false;
+        if (failing) {
           queueMicrotask(() => onError(new Error('Injected failure')));
           return () => {};
         }
@@ -504,10 +519,13 @@ describe('StatisticsPage 统计中心与四个独立子视图', () => {
     renderStatistics();
 
     // 1. Initial read failure & manual retry.
+    await waitForReady('error');
     await waitFor(() => {
       expect(screen.getByRole('alert').textContent).toContain('读取学习统计失败');
     });
+    failing = false;
     await user.click(screen.getByRole('button', { name: '重新读取' }));
+    await waitForReady();
     await waitFor(() => {
       expect(screen.getByText('所选范围暂无学习记录')).toBeTruthy();
     });
@@ -553,11 +571,46 @@ describe('StatisticsPage 统计中心与四个独立子视图', () => {
     const preparation = await prepareRestore(validated);
     const restored = await restoreBackup(preparation, true);
     expect(restored.status).toBe('restored');
+    const restoredBaseline = await readAllUserData();
 
     await waitFor(() => {
       expect(screen.queryByText('所选范围暂无学习记录')).toBeNull();
       expect(within(screen.getByRole('region', { name: '区间摘要' })).getByText('1 词')).toBeTruthy();
     });
+    await waitForReady();
+    expect(await readAllUserData()).toEqual(restoredBaseline);
+  });
+
+  it('8D-1 CE-19/20 真实只读事务连续中止，手动重读和已有快照刷新均区分成功与失败', async () => {
+    const user = userEvent.setup();
+    const baseline = await readAllUserData();
+    let fail = true;
+    let aborted = 0;
+    const read = dataGeneration.readDataGeneration;
+    vi.spyOn(dataGeneration, 'readDataGeneration').mockImplementation(async database => {
+      const tx = Dexie.currentTransaction;
+      const value = await read(database);
+      if (fail && tx?.mode === 'readonly' && tx.storeNames.includes('user4_recallReviews')
+        && tx.storeNames.includes('user4_consolidationRatings')) {
+        aborted++;
+        tx.abort();
+      }
+      return value;
+    });
+    renderStatistics();
+    await waitForReady('error');
+    expect(aborted).toBeGreaterThan(0);
+    expect(await readAllUserData()).toEqual(baseline);
+    const retry = () => user.click(screen.getByRole('button', { name: '重新读取' }));
+    for (const abort of [true, false, true, false]) {
+      const previous = aborted;
+      fail = abort;
+      await retry();
+      await waitForReady(abort ? 'error' : 'ready');
+      if (abort) expect(aborted).toBeGreaterThan(previous);
+      else expect(screen.getByText('所选范围暂无学习记录')).toBeTruthy();
+      expect(await readAllUserData()).toEqual(baseline);
+    }
   });
 
   it('P2-1：窄屏子视图内切换时间范围后返回总览保留新范围，深链接返回不离开应用，且零写入', async () => {

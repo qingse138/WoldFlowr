@@ -786,3 +786,367 @@ test('PR #18 审查修复：返回保留范围、趋势翻页日期同步、宽�
   // Zero accidental writes across all 13 user logical tables and generation.
   expect(await readLearningData(page)).toEqual(baseline);
 });
+
+async function chartPosition(page: Page, date: string) {
+  const selected = trend(page).getByRole('button', { name: new RegExp(`^${date} `), pressed: true });
+  await expect(selected).toHaveCount(1);
+  await expect(trend(page).getByText(date, { exact: true })).toBeVisible();
+  return selected.evaluate(button => {
+    const chart = button.parentElement!;
+    const { left, right } = button.getBoundingClientRect();
+    const start = chart.getBoundingClientRect().left + chart.clientLeft;
+    const end = start + chart.clientWidth;
+    return {
+      date: button.getAttribute('aria-label')!.split(' ')[0],
+      start, end, left, right, scrollLeft: chart.scrollLeft,
+      overflow: chart.scrollWidth - chart.clientWidth,
+      visible: left >= start - 0.5 && right <= end + 0.5,
+    };
+  });
+}
+
+test('8D-1 CE-14/16/17/18 趋势首载、翻页、手动滚动及刷新只读', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await installStatisticsReadControl(page);
+  await page.clock.setFixedTime(fixedTime);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const baseline = await readLearningData(page);
+  expect(Object.keys(baseline.stores)).toHaveLength(13);
+  await openTabFromSettings(page, '统计');
+  const today = '2028-02-29';
+  const initial = await chartPosition(page, today);
+  console.log('7d', initial);
+  expect.soft(initial.visible).toBe(true);
+  await selectRange(page, '90d');
+  await expect(overview(page).getByText(/2027-12-02 至 2028-02-29/)).toBeVisible();
+  const long = await chartPosition(page, today);
+  console.log('90d', long);
+  expect(long.overflow).toBeGreaterThan(0);
+  expect(long.visible).toBe(true);
+
+  const selected = trend(page).getByRole('button', { pressed: true });
+  const chart = selected.locator('..');
+  await chart.evaluate(node => node.scrollIntoView({ block: 'center' }));
+  const before = await page.evaluate(() => ({ y: scrollY, length: history.length, url: location.href }));
+  expect(before.y).toBeGreaterThan(0);
+  await chart.evaluate(node => { node.scrollLeft = 24; });
+  await expect.poll(() => chart.evaluate(node => node.scrollLeft)).toBe(24);
+  await expect(chart.locator('..')).toHaveAttribute('data-fade-right', 'true');
+  expect((await chartPosition(page, today)).visible).toBe(false);
+  const last = (await readStatisticsTrace(page)).at(-1)!.id;
+  await armStatisticsRead(page, 'hold-complete');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const pending = await waitForStatisticsRead(page, last, { range: '90d', outcome: 'complete' });
+  await expectLoading(page, '90d');
+  await releaseStatisticsRead(page, pending.id);
+  await expect(refresh(page)).toBeEnabled();
+  expect((await chartPosition(page, today)).scrollLeft).toBe(24);
+  expect(await page.evaluate(() => ({ y: scrollY, length: history.length, url: location.href }))).toEqual(before);
+  await trend(page).getByRole('button', { name: '更早日期' }).click();
+  await expect(page).toHaveURL(/date=2028-02-15/);
+  expect((await chartPosition(page, '2028-02-15')).visible).toBe(true);
+  await trend(page).getByRole('button', { name: '查看详细记录' }).click();
+  await expect(page.getByRole('table', { name: '每日学习数量' }).getByRole('row', { name: /^2028-02-15 / }))
+    .toHaveAttribute('data-selected', 'true');
+  await page.getByRole('button', { name: '统计总览' }).click();
+  await selectRange(page, 'all');
+  await expect(overview(page).getByText(/2028-02-29 至 2028-02-29/)).toBeVisible();
+  expect(await chartPosition(page, today)).toMatchObject({ visible: true, overflow: 0, scrollLeft: 0 });
+  expect(await readLearningData(page)).toEqual(baseline);
+});
+
+test('8D-1 CE-15/18 历史深链接、跨年、闰日、无记录、越界和宽窄切换', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await page.clock.setFixedTime(fixedTime);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const baseline = await readLearningData(page);
+  for (const [range, date, expected] of [
+    ['30d', '2028-02-23', '2028-02-23'],
+    ['90d', '2027-12-02', '2027-12-02'],
+    ['90d', '2027-12-31', '2027-12-31'],
+    ['90d', '2028-02-30', '2028-02-29'],
+    ['30d', '2027-01-01', '2028-02-29'],
+  ]) {
+    await page.goto(pages.url + `#/statistics?range=${range}&date=${date}`);
+    await expectRange(page, range as RangeKey);
+    if (date === '2028-02-30') await expect(page).not.toHaveURL(/date=/);
+    else await expect(page).toHaveURL(new RegExp('date=' + expected));
+    const position = await chartPosition(page, expected);
+    console.log(range, date, position);
+    expect(position.visible).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    expect(await readLearningData(page)).toEqual(baseline);
+  }
+  await page.reload();
+  expect((await chartPosition(page, '2028-02-29')).visible).toBe(true);
+  for (const width of [820, 1180, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect.poll(async () => (await chartPosition(page, '2028-02-29')).visible).toBe(true);
+    const resized = await chartPosition(page, '2028-02-29');
+    expect(resized.scrollLeft).toBe(resized.overflow);
+  }
+  expect(await readLearningData(page)).toEqual(baseline);
+});
+
+async function readingPosition(page: Page) {
+  return page.evaluate(() => {
+    const bar = document.querySelector<HTMLElement>('section[aria-label="学习趋势"] button[aria-pressed=true]');
+    const chart = bar?.parentElement;
+    const rect = bar?.getBoundingClientRect();
+    const frame = chart?.getBoundingClientRect();
+    const active = document.activeElement;
+    return {
+      y: scrollY, height: document.documentElement.scrollHeight, x: chart?.scrollLeft ?? null,
+      bar: rect ? [rect.left, rect.top, rect.right, rect.bottom] : null,
+      frame: frame ? [frame.left, frame.right] : null,
+      url: location.href, length: history.length,
+      focus: active?.getAttribute('aria-label') ?? active?.tagName,
+    };
+  });
+}
+
+async function positionTrend(page: Page) {
+  const bar = trend(page).getByRole('button', { pressed: true });
+  await expect(bar).toBeVisible();
+  await bar.evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    window.scrollTo({ top: scrollY + rect.top + (rect.height - innerHeight) / 2, behavior: 'instant' });
+    node.parentElement!.scrollLeft = 27;
+  });
+  const pos = await readingPosition(page);
+  expect(pos.y).toBeGreaterThan(0);
+  expect(pos.x).toBe(await bar.evaluate(node => Math.min(27, node.parentElement!.scrollWidth - node.parentElement!.clientWidth)));
+  return pos;
+}
+
+async function holdRefresh(page: Page, trigger: 'focus' | 'visibilitychange' | 'pageshow' | 'manual', abort = false) {
+  const after = (await readStatisticsTrace(page)).at(-1)!.id;
+  await armStatisticsRead(page, abort ? 'hold-abort' : 'hold-complete');
+  if (trigger === 'manual') await refresh(page).evaluate((button: HTMLButtonElement) => button.click());
+  else await page.evaluate(type => {
+    (type === 'visibilitychange' ? document : window).dispatchEvent(new Event(type));
+  }, trigger);
+  const held = await waitForStatisticsRead(page, after, { range: '90d', outcome: abort ? 'abort' : 'complete' });
+  await expectLoading(page, '90d');
+  return held.id;
+}
+
+test.describe('PR30 统计阅读位置', () => {
+  test.beforeEach(async ({ page, pages }) => {
+    pages.dictionary = buildRealDictFixture();
+    await installStatisticsReadControl(page);
+    await page.clock.setFixedTime(fixedTime);
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto(pages.url + '#/settings?panel=all');
+    await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+    await page.goto(pages.url + '#/statistics?range=90d');
+    await expectCounts(page, 0, 0, 0);
+  });
+
+  test('SR-1/2/3 非零阅读位置在前台和手动读取期间保持', async ({ page }) => {
+    const baseline = await readLearningData(page);
+    expect(Object.keys(baseline.stores)).toHaveLength(13);
+    for (const type of ['focus', 'pageshow', 'visibilitychange', 'manual'] as const) {
+      const before = await positionTrend(page);
+      expect(before.x).toBe(27);
+      const id = await holdRefresh(page, type);
+      const during = await readingPosition(page);
+      await releaseStatisticsRead(page, id);
+      await expect(refresh(page)).toBeEnabled();
+      const after = await readingPosition(page);
+      console.log('SR', type, JSON.stringify({ before, during, after }));
+      expect(during).toEqual(before);
+      expect(after).toEqual(before);
+      expect(await readLearningData(page)).toEqual(baseline);
+    }
+  });
+
+
+  test('SR-4/9/12 合并前台请求，保留读取中的键盘滚动，内容缩短时自然夹紧', async ({ page }) => {
+    const baseline = await readLearningData(page);
+    const before = await positionTrend(page);
+    const count = (await readStatisticsTrace(page)).length;
+    const id = await holdRefresh(page, 'focus');
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('pageshow'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.keyboard.press('End');
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(before.height - 568);
+    const during = await readingPosition(page);
+    expect(during.y).toBeGreaterThan(before.y);
+    await releaseStatisticsRead(page, id);
+    await expectCounts(page, 0, 0, 0);
+    const after = await readingPosition(page);
+    console.log('SR4', JSON.stringify({ before, during, after }));
+    expect(after).toEqual(during);
+    expect(await readStatisticsTrace(page)).toHaveLength(count + 1);
+    expect(await readLearningData(page)).toEqual(baseline);
+
+    await seedOrClearRecall(page, true);
+    const scored = await readLearningData(page);
+    expect(scored).toEqual({ ...baseline, stores: { ...baseline.stores, recallReviews: [expect.objectContaining({ id: 'audit-score' })] } });
+    const pending = await holdRefresh(page, 'pageshow');
+    const held = await readingPosition(page);
+    expect(held).toEqual(after);
+    await releaseStatisticsRead(page, pending);
+    await expectCounts(page, 1, 0, 0);
+    const shorter = await readingPosition(page);
+    console.log('SR9', JSON.stringify({ before: after, during: held, after: shorter }));
+    expect(shorter.height).toBeLessThan(held.height);
+    expect(shorter.y).toBe(shorter.height - 568);
+    expect(shorter.x).toBe(held.x);
+    expect(await readLearningData(page)).toEqual(scored);
+  });
+
+  test('SR-5 中止后清除业务内容，原位置可见错误和只读重试', async ({ page }) => {
+    const baseline = await readLearningData(page);
+    const before = await positionTrend(page);
+    const id = await holdRefresh(page, 'focus', true);
+    const during = await readingPosition(page);
+    expect(during).toEqual(before);
+    await releaseStatisticsRead(page, id);
+    await expectReadError(page);
+    await expect(page.getByRole('alert')).toBeInViewport();
+    const retry = page.getByRole('button', { name: '重试统计读取' });
+    await expect(retry).toBeInViewport();
+    const error = await readingPosition(page);
+    expect(error).toEqual({ ...before, x: null, bar: null, frame: null });
+    expect(await readLearningData(page)).toEqual(baseline);
+    await armStatisticsRead(page, 'hold-complete');
+    await retry.click();
+    const pending = await waitForStatisticsRead(page, id, { range: '90d', outcome: 'complete' });
+    await expectLoading(page, '90d');
+    const retrying = await readingPosition(page);
+    expect(retrying.y).toBe(before.y);
+    await releaseStatisticsRead(page, pending.id);
+    await expectCounts(page, 0, 0, 0);
+    const after = await readingPosition(page);
+    console.log('SR5', JSON.stringify({ before, during, error, retrying, after }));
+    expect(after).toEqual(before);
+    expect(await readLearningData(page)).toEqual(baseline);
+  });
+
+  test('SR-6/7/8 范围、日期、子视图和离页隔离旧成功与旧错误', async ({ page, pages }) => {
+    const baseline = await readLearningData(page);
+    for (const abort of [false, true]) {
+      const before = await positionTrend(page);
+      const id = await holdRefresh(page, 'focus', abort);
+      const during = await readingPosition(page);
+      expect(during).toEqual(before);
+      await rangeGroup(page).getByRole('radio', { name: '30天' }).evaluate((button: HTMLButtonElement) => button.click());
+      await expectRange(page, '30d');
+      await expectCounts(page, 0, 0, 0);
+      const next = await positionTrend(page);
+      await page.evaluate(() => scrollBy(0, 93));
+      const newer = await readingPosition(page);
+      expect(newer.y).toBe(next.y + 93);
+      await releaseStatisticsRead(page, id);
+      await expectCounts(page, 0, 0, 0);
+      const after = await readingPosition(page);
+      console.log('SR7', abort, JSON.stringify({ before, during, after }));
+      expect(after).toEqual(newer);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      await rangeGroup(page).getByRole('radio', { name: '90天' }).evaluate((button: HTMLButtonElement) => button.click());
+      await expectRange(page, '90d');
+      await expectCounts(page, 0, 0, 0);
+    }
+    const before = await positionTrend(page);
+    const id = await holdRefresh(page, 'pageshow');
+    await page.evaluate(() => { location.hash = '/statistics?range=90d&view=records&date=2028-02-15'; });
+    await expect(page.getByRole('button', { name: '统计总览' })).toBeVisible();
+    await releaseStatisticsRead(page, id);
+    await expect(page.getByRole('table', { name: '每日学习数量' }).getByRole('row', { name: /^2028-02-15 / }))
+      .toHaveAttribute('data-selected', 'true');
+    expect((await readingPosition(page)).y).toBe(0);
+    await page.getByRole('button', { name: '统计总览' }).click();
+    expect((await chartPosition(page, '2028-02-15')).visible).toBe(true);
+    await positionTrend(page);
+    const late = await holdRefresh(page, 'focus', true);
+    await page.goto(pages.url + '#/settings?panel=all');
+    await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+    await page.evaluate(() => scrollTo(0, 123));
+    const other = await readingPosition(page);
+    expect(other.y).toBe(123);
+    await releaseStatisticsRead(page, late);
+    expect(await readingPosition(page)).toEqual(other);
+    await page.goto(before.url);
+    expect((await chartPosition(page, '2028-02-29')).visible).toBe(true);
+    expect((await readingPosition(page)).y).not.toBe(before.y);
+    expect(await readLearningData(page)).toEqual(baseline);
+  });
+
+  test('SR-10 五种视口、焦点和选中日期，读取中跨断点不恢复旧位置', async ({ page }) => {
+    const baseline = await readLearningData(page);
+    for (const width of [320, 390, 820, 1180, 1440]) {
+      await page.setViewportSize({ width, height: 568 });
+      await expect.poll(async () => (await chartPosition(page, '2028-02-29')).visible).toBe(true);
+      const bar = trend(page).getByRole('button', { pressed: true });
+      await bar.focus();
+      const before = await positionTrend(page);
+      const id = await holdRefresh(page, 'focus');
+      const during = await readingPosition(page);
+      await releaseStatisticsRead(page, id);
+      await expect(refresh(page)).toBeEnabled();
+      const after = await readingPosition(page);
+      console.log('SR10', width, JSON.stringify({ before, during, after }));
+      // The old chart is inert while pending. Focus must not move to a different control.
+      expect(during).toEqual({ ...before, focus: 'BODY' });
+      expect(after).toEqual(before);
+      await expect(bar).toBeFocused();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      // Restore the selected column to the visible area for the next viewport.
+      await bar.evaluate(node => node.scrollIntoView({ inline: 'nearest', block: 'center' }));
+    }
+    await positionTrend(page);
+    const id = await holdRefresh(page, 'focus');
+    await page.setViewportSize({ width: 320, height: 568 });
+    await expect(overview(page)).toHaveCount(0);
+    await releaseStatisticsRead(page, id);
+    expect((await chartPosition(page, '2028-02-29')).visible).toBe(true);
+    expect(await readLearningData(page)).toEqual(baseline);
+  });
+
+  test('SR-11 详细记录刷新与总览前进后退保留各自导航语义', async ({ page }) => {
+    const baseline = await readLearningData(page);
+    const before = await positionTrend(page);
+    await trend(page).getByRole('button', { name: '查看详细记录' }).evaluate((button: HTMLButtonElement) => button.click());
+    const back = page.getByRole('button', { name: '统计总览' });
+    await expect(back).toBeVisible();
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(0);
+    await page.evaluate(() => scrollTo(0, 234));
+    const detail = await readingPosition(page);
+    expect(detail.y).toBe(234);
+    expect(detail.length).toBe(before.length + 1);
+    const last = (await readStatisticsTrace(page)).at(-1)!.id;
+    await armStatisticsRead(page, 'hold-complete');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    const pending = await waitForStatisticsRead(page, last, { range: '90d', outcome: 'complete' });
+    const during = await readingPosition(page);
+    await releaseStatisticsRead(page, pending.id);
+    await expect(refresh(page)).toBeEnabled();
+    const after = await readingPosition(page);
+    console.log('SR11', JSON.stringify({ before: detail, during, after }));
+    expect(during).toEqual(detail);
+    expect(after).toEqual(detail);
+    // Leave detail at its top so native history restoration and a fresh detail entry agree.
+    await page.evaluate(() => scrollTo(0, 0));
+    await page.evaluate(() => history.back());
+    await expect(trend(page)).toBeVisible();
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(before.y);
+    await page.evaluate(() => history.forward());
+    await expect(back).toBeVisible();
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(0);
+    await back.click();
+    await expect(trend(page)).toBeVisible();
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(before.y);
+    expect(page.url()).toBe(before.url);
+    expect(await page.evaluate(() => history.length)).toBe(detail.length);
+    expect(await readLearningData(page)).toEqual(baseline);
+  });
+});

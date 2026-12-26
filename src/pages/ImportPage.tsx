@@ -9,7 +9,7 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from 'react';
-import { useNavigate, useParams } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -25,6 +25,7 @@ import { Icon } from '../components/Icon';
 import { InlineMessage } from '../components/InlineMessage';
 import { NavBar } from '../components/NavBar';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { Sheet } from '../components/Sheet';
 import { Spinner } from '../components/Spinner';
 import { Tag } from '../components/Tag';
 import { TextArea, TextField } from '../components/TextField';
@@ -54,6 +55,7 @@ import {
   type WordImportResult,
 } from '../services/word-import';
 import { getWordbook } from '../services/wordbooks';
+import { DataGenerationError, getDataGeneration, type DataGeneration } from '../services/data-generation';
 import type { CustomWord, Wordbook, WordbookId, WordId } from '../types';
 import styles from './ImportPage.module.css';
 
@@ -169,6 +171,20 @@ function describeImportFileError(err: unknown, ext: string): string {
   return describeError(err);
 }
 
+type CreatedTarget = { book: Wordbook; generation: DataGeneration };
+type TargetRecovery = CreatedTarget & {
+  problem: 'list' | 'unverified' | 'unavailable' | 'selection' | 'missing' | 'restored';
+};
+
+const targetMessages = {
+  list: '刷新词本列表失败，请重新核对，无需重复创建。',
+  unverified: '暂时无法核对当前数据，请重新核对，无需重复创建。',
+  unavailable: '当前数据代次暂不可用，无法确认词本是否仍在，请重新核对，无需重复创建。',
+  selection: '暂时无法选择该目标，请重新核对，无需重复创建。',
+  missing: '该目标词本已不存在，请选择其他词本。',
+  restored: '数据已恢复，先前创建的词本可能已被覆盖。请重新打开单词本核对。',
+};
+
 export function ImportPage() {
   const generation = useDataGeneration();
   const { bookId } = useParams();
@@ -180,7 +196,9 @@ export function ImportPage() {
   const [targetBook, setTargetBook] = useState<Wordbook | null>(null);
   const [bookLoading, setBookLoading] = useState(true);
   const [bookLoadError, setBookLoadError] = useState<string | null>(null);
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerEpoch, setPickerEpoch] = useState<number | null>(null);
+  const [recovery, setRecovery] = useState<TargetRecovery | null>(null);
+  const [checkingTarget, setCheckingTarget] = useState(false);
 
   const [tab, setTab] = useState<ImportTab>('manual');
   const [manualText, setManualText] = useState('');
@@ -250,7 +268,9 @@ export function ImportPage() {
     setSavingUnmatched(false);
     setPendingDeleteItem(null);
     setDeletingUnmatched(false);
-    setPickerOpen(false);
+    setPickerEpoch(null);
+    setRecovery(null);
+    setCheckingTarget(false);
     setTargetBook(null);
     setBookLoadError(null);
 
@@ -885,6 +905,61 @@ export function ImportPage() {
   const displayedBookId = result ? result.bookId : targetBook.id;
   const displayedBookName = result ? result.bookName : targetBook.name;
   const canSwitchTargetBook = result === null && !anyAsyncBusy;
+  const pickerCurrent = () => aliveRef.current && pickerEpoch === pageEpochRef.current && canSwitchTargetBook;
+
+  // The write has already committed. Both the initial continuation and retries only read.
+  async function verifyCreated(target: CreatedTarget) {
+    if (!pickerCurrent() || operationLockRef.current !== null) return;
+    const token = Symbol();
+    operationLockRef.current = token;
+    const current = () => pickerCurrent() && operationLockRef.current === token;
+    setCheckingTarget(true);
+    let problem: TargetRecovery['problem'] = 'list';
+    try {
+      const refreshed = await refresh();
+      if (!current()) return;
+      // The first check can itself stall while another page deletes the book.
+      // Read the ID afterwards, then guard against a restore during that lookup.
+      problem = 'unverified';
+      const beforeLookup = await getDataGeneration();
+      if (!current()) return;
+      if (beforeLookup !== target.generation) {
+        setRecovery({ ...target, problem: 'restored' });
+        return;
+      }
+      problem = 'selection';
+      const latest = await getWordbook(target.book.id);
+      if (!current()) return;
+      problem = 'unverified';
+      const live = await getDataGeneration();
+      if (!current()) return;
+      if (live !== target.generation) {
+        setRecovery({ ...target, problem: 'restored' });
+      } else if (!latest) {
+        setRecovery({ ...target, problem: 'missing' });
+      } else if (!refreshed) {
+        setRecovery({ ...target, problem: 'list' });
+      } else {
+        problem = 'selection';
+        await navigate(bookImportPath(latest.id), { replace: true });
+        if (current()) {
+          setRecovery(null);
+          setPickerEpoch(null);
+        }
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof DataGenerationError) {
+        problem = error.code === 'generation-changed' ? 'restored' : 'unavailable';
+      }
+      setRecovery({ ...target, problem });
+    } finally {
+      if (operationLockRef.current === token) {
+        operationLockRef.current = null;
+        if (pickerCurrent()) setCheckingTarget(false);
+      }
+    }
+  }
 
   return (
     <>
@@ -902,7 +977,7 @@ export function ImportPage() {
           }
           onClick={() => {
             if (canSwitchTargetBook) {
-              setPickerOpen(true);
+              setPickerEpoch(pageEpochRef.current);
             }
           }}
         >
@@ -1463,16 +1538,57 @@ export function ImportPage() {
         )}
       </div>
 
-      <WordbookPicker
-        open={pickerOpen && canSwitchTargetBook}
-        title="选择导入目标单词本"
-        selectedId={targetBook.id}
-        onSelect={(picked) => {
-          if (!canSwitchTargetBook || operationLockRef.current !== null) return;
-          void navigate(bookImportPath(picked.id), { replace: true });
-        }}
-        onClose={() => setPickerOpen(false)}
-      />
+      {recovery ? (
+        <Sheet
+          open
+          title="核对导入目标"
+          busy={checkingTarget}
+          onClose={() => {
+            if (operationLockRef.current !== null) return;
+            setRecovery(null);
+            setPickerEpoch(null);
+          }}
+        >
+          <div className={styles.form}>
+            <InlineMessage tone="error">
+              {recovery.problem !== 'restored' && <>词本「{recovery.book.name}」已创建。</>}
+              {targetMessages[recovery.problem]}
+            </InlineMessage>
+            {recovery.problem === 'restored' ? (
+              <Link to="/books" target="_blank" rel="noopener noreferrer">在新页面重新打开单词本</Link>
+            ) : (
+              <>
+                {recovery.problem !== 'missing' && (
+                  <Button busy={checkingTarget} onClick={() => void verifyCreated(recovery)}>
+                    重新核对并选择
+                  </Button>
+                )}
+                <Button variant="secondary" disabled={checkingTarget} onClick={() => {
+                  if (operationLockRef.current === null) setRecovery(null);
+                }}>
+                  返回选择已有词本
+                </Button>
+              </>
+            )}
+          </div>
+        </Sheet>
+      ) : (
+        <WordbookPicker
+          open={pickerEpoch !== null && canSwitchTargetBook}
+          title="选择导入目标单词本"
+          selectedId={targetBook.id}
+          onCreated={(book, originalGeneration) => verifyCreated({ book, generation: originalGeneration })}
+          onSelect={async (picked) => {
+            const isCurrent = () => pickerCurrent() && operationLockRef.current === null;
+            if (!isCurrent()) return;
+            if (await getDataGeneration() !== generation || !isCurrent()) return;
+            void navigate(bookImportPath(picked.id), { replace: true });
+          }}
+          onClose={() => {
+            if (aliveRef.current && pickerEpoch === pageEpochRef.current) setPickerEpoch(null);
+          }}
+        />
+      )}
 
       <ConfirmDialog
         open={pendingDeleteItem !== null}

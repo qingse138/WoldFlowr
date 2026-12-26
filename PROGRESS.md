@@ -2,6 +2,17 @@
 
 ## 当前进度
 
+- **[PR #30](https://github.com/qingse138/WoldFlowr/pull/30) 首次独立审查后定向修复**。从 `be5c06d4c08ed8b6d64e4f54d4c5bae6024b61de` 继续原分支，原四项已通过独立验证。NEW-P2-1 由导入页接管创建提交后的刷新、按 ID 查找和代次核对，避免将读取失败误报为创建失败。共用选择器仅新增可选的创建后回调。NEW-P3-1 在同页刷新期间保留不可交互的布局，失败移除旧内容并提供视口内重试。普通刷新不写窗口滚动位置。详见 [IR、SR 复现、矩阵与几何数据](docs/phase5-ui.md#phase5-8d1-review)。仍为草稿，等待独立定向复验。
+- **待办边界**。原 8D-2 清单增加 `session-abandon-review-fixes.test.tsx:866`，B 关闭回调可能先于 A 外围写保护结算，未证实永久泄漏。本次不处理历史偶发、8B 既有覆盖缺口或真机待验。未改核心服务、算法、数据库、PWA 写保护、依赖、CI、导航及主题。
+
+- **定向复验依据**。最终 9 文件 102 项连续三轮通过，覆盖 UTC 与 Asia/Shanghai。全量前两组依次通过 666、665、665 和 666、666、665 项。修正 CE-11 等待路由就绪的断言顺序，两次命中历史词本用例第 389 行。最终默认并行全量连续三轮均为 77 文件 666/666，生产构建通过。生产 PWA Chromium 42/42、WebKit 41/42，WebKit 离线初始化超时单独复跑 1/1。另跑拼写和巩固选择器双端各 2/2。首轮失败及原因见上方矩阵，未增加跳过或重试配置。
+
+### 8D-1 首次送审记录
+
+- **阶段五第八批 8D-1 · 已知问题与统计测试**（`ag/phase5-known-issue-fixes`）。PR #29 已合并，`main` 与 `origin/main` 均为 `098cf868c4e9be4ee2f8075d2f5c1e59edb8109e`，[CI 51916866917](https://github.com/qingse138/WoldFlowr/actions/runs/51916866917) 和 [Pages 51916866913](https://github.com/qingse138/WoldFlowr/actions/runs/51916866913) 均成功。8C-2b 未完成轮次管理及拼写重置联动已随该 PR 交付。
+- **本轮边界**。计划核对按事务返回的日期、字段和值显示结果，导入页隔离迟到回调，趋势图只在需要时横向定位选中日期，统计测试区分真实失败与有效内容。未改共用选择器、服务、算法、持久化、依赖、工作流与公共契约。详见 [8D-1 复现和回归记录](docs/phase5-ui.md#phase5-8d1)。待独立审查，未合并，未进入后续批次。
+- **8D-1 验证**。相关 7 文件 74 项连续 3 轮通过（UTC、Asia/Shanghai）。默认并行首次三轮 651/651、650/651、651/651，第二轮命中既有 `study-experience-refinement.test.tsx:627`，DOM 仍显示「正在加载释义…」时同步查找「熟练」。单文件复跑 7/7，后续独立三轮均为 77 文件 651/651，历史问题保留至 8D-2。生产构建通过，普通 E2E 6/6。生产 PWA 联合运行 Chromium 与 WebKit 各 68/68，补充双页计划专项各 1/1，含该专项的最终 Chromium 选集另跑 69/69，均无跳过。未替代真机验收。
+
 - **PR #29（阶段五第八批 C-2b）第二轮最小定向修复（P1-NEW-1 / NB-13，分支 `ag/session-abandon-ui`，待修复基线 `2a08acd2753d1cb0fe267e8e056ee9c1b504062a`，原远端 CI `51901644259`，main 基线 `15b14a453059d24d1cd7cf17324e4ecfce9824ec`）**：首轮 P1-1、P2-1、P3-1 及 NB-11/NB-12/NB-14/NB-15 均已通过独立复验正式关闭；本轮严格限定产品代码仅修改 `src/components/UnfinishedSessionsSheet.tsx`，修复确认弹层打开期间前台事件被静默丢弃的问题（P1-NEW-1 / NB-13），未修改数据库 v4（原生 40）、Backup v5、13 张用户逻辑表、`runtimeState4.generation`、`runDataWrite`、核心服务、公共类型、FSRS-6、`AbandonSessionSheet`、`SpellingPage`、`ConsolidationPage`、`SpellingResetSheet`、项目依赖或全局导航/主题，前端零 Dexie 直接导入。
   1. **P1-NEW-1（NB-13，确认弹层期间前台刷新需求版本化保留与关闭同步护栏）**：在 `UnfinishedSessionsSheet.tsx` 引入单调刷新需求版本计数器 `refreshDemandSeqRef`、`attemptedDemandSeqRef` 与 `coveredDemandSeqRef`（并移除 `abandonTargetRef` 渲染期覆写）；`onForeground` 在 `focus`/`pageshow`/有效 `visibilitychange`（`!document.hidden`）触发时于判断 `abandonTargetRef` / `actionBusyRef` / `inFlightRef` 之前同步递增 `refreshDemandSeqRef`，使确认弹层开启期间或微任务调度后发现确认已开启的路径均永不丢弃刷新需求；`canInitiateRowAction()` 同步校验 `refreshDemandSeqRef <= coveredDemandSeqRef && !pendingRefreshRef`；`handleCloseAbandon` 在存在未覆盖刷新需求时立即同步发起 `loadSessions({ silent: true })`（首个 `await` 前即置位 `inFlightRef` 与 `refreshing`，同事件循环内关闭确认 + 点击旧切本/拼写续练/巩固续练/再次放弃严格拦截零写入），无前台事件正常取消零额外读取立即恢复合法操作；`loadSessions` 在启动前捕获 `myTargetDemandSeq` 仅于成功时推进 `coveredDemandSeqRef`，从而既避免 `handleAfterAbandon` 已覆盖需求时在关闭期重复读取，又确保读取在途新触发的前台变化在关闭后补读一次不丢失；读取失败保留错误态与只读重试不陷入自动循环，`enterRestoredTerminal`/关闭/切类型/卸载/StrictMode 完整复位。
   2. **验证结果**：在 `src/pages/__tests__/session-abandon-review-fixes.test.tsx` 新增 7 组确定性测试覆盖 **NB-13a 至 NB-13l**（合计 17 项），同步 1 处 `session-abandon-management.test.tsx:457` 等待确认期 `focus` 触发的关闭后补读完成，并在 `e2e/session-abandon-ui.spec.ts` 新增第 6 项真实浏览器 NB-13 回归；`session-abandon-review-fixes.test.tsx` 连续 3 次 **17/17 × 3**，5 套 Session-Abandon UI 联合 **35/35**（含 `TZ=UTC` **35/35**）；默认并行**连续 3 次全量 `npm test` 全部 76 文件 632/632 通过（0 失败、0 跳过）**；`npm run build` 通过；Chromium + WebKit 双端生产 PWA 回归合计 **88/88 通过（0 失败、0 跳过）**：`session-abandon-ui.spec.ts` **12/12**、`spelling-state-reset.spec.ts` **8/8**、`study-readonly-interfaces.spec.ts` **6/6**、`spelling-ui.spec.ts` **40/40**、`consolidation-ui.spec.ts` **14/14**、`phase5-ui.spec.ts` `UI-P1-1` **8/8**。详见 [docs/phase5-ui.md](docs/phase5-ui.md)。
@@ -516,9 +527,9 @@
 
 - 跨标签页界面刷新依赖兼容构建、同一存储分区与 BroadcastChannel。缺少界面通知的新版页面保留原代次，旧操作失败后须重新打开。
 - 后续安排单独词本导出和学习记录导出。
-- PR #18 已确认的非阻塞技术债（仅登记，本轮未改动统计模块）：
-  - **STAT-P3-NEW-1**：长区间趋势图首次加载未自动滚动至选中日期。
-  - **STAT-P3-NEW-2**：`waitForReady` 缺少直接检查读取失败提示的断言。
+- PR #18 已登记问题（8D-1 已修复，待独立审查）：
+  - **STAT-P3-NEW-1**。父层已解析有效日期，旧的空日期分支无法定位。改为根据选中柱和图表可视区域定位，并在同一窗口和宽度的刷新中保留手动位置。
+  - **STAT-P3-NEW-2**。`waitForReady` 过去只检查加载结束和按钮可用。现在按 URL 对应视图检查内容，失败时直接断言统计错误提示和旧内容消失。
 - 阶段五第二批（单词本）只读统计边界登记（未修改公共接口）：`WordbookStats` 当前提供 `total / learned / unlearned / practiced / unpracticed`，不包含「待复习（`due`）」「已熟练（`mastered`）」「拼写错误（`spellingIncorrect`）」全本计数；界面按约定不伪造计数，若后续需要为这三项补充全本计数，须先经批准扩展只读接口。
 - 阶段五第二批（单词本）批量写服务跨事务边界登记（未修改公共接口）：`copyWordbookWords`、`moveWordbookWords` 与 `removeWordbookWords` 按 `(sourceId, destinationId, wordIds, generation)` 执行，不携带筛选条件或学习状态前置令牌（区别于 `resetWordRecall` 的 `confirmation`）。前端在提交前对所有未提交意图执行同步集合/查询/代次/列表稳定校验并阻断过期意图；若已合法提交后另一标签页在事务执行前移除来源词本成员，服务端以 `missing > 0` 返回，前端已如实展示缺失数量与实际成功数量。若未来要求在复制/移动事务内强校验学习筛选条件，须另行批准扩展服务接口。
 - PR #19 明确延期的非阻塞体验技术债（仅登记，本轮未做额外视觉重构）：
@@ -528,20 +539,20 @@
 - 既有保留技术债台账（仅登记，阶段五第六批不修改前序已验收模块与核心接口）：
   - **SPELLING-P3-1**（**已正式关闭** — PR #26 独立复验通过并已合并至 `7822f7f7e23a4dc031e65d4823be3c25fdf66a17`，main CI `51315641588` 成功）：已完成拼写轮次在 `SpellingRoundPage.tsx` 中补齐 `wordbookId` 对账，首次 `SettingsProvider` 水合期间若发生他页切本或原词本删除，立即清除最后一题旧反馈并更新总结资格，同本正常完成保留反馈且切回原词本不复活已清除反馈，无意外写入。
   - **NOTE-P1-1**（**已正式关闭** — PR #25 独立审查通过并已合并至 `01d579d3b8a08ff867b954300189b14292ec7559`）：`saveWordNote` 已升级为同一 `runDataWrite` 写事务内基于完整快照的条件写入，`QuickNoteSheet` 与 `WordDetailPage` 已全面接入显式快照与冲突只读核对。
-  - **PLAN-P3-1**（8D 待处理）：计划保存后代次复核失败，随后跨日或他页修改，重新读取成功后的固定提示文案不够精确；实际数据正确且无额外写入。
-  - **IMPORT-P3-1**（8D 待处理）：`ImportPage` 在创建目标词本期间离页，迟到 `onSelect` 回调可能重新导航至导入页。
-  - **8C-2 衔接事项（活跃轮次管理）**：8C-2a 已完成数据库 v4（`user4_*`/`runtimeState4`）、备份格式 v5、拼写与巩固轮次不可逆 `abandoned` 终态、未完成轮次只读查询与原子放弃公共服务、8C-1 阻断联动解除及 `7906c4a` 跨版本 PWA 隔离验证；正式用户管理入口（拼写/巩固未完成轮次管理、非当前本/往日/已删本/额度耗尽残留断点管理、危险确认弹层及 8C-1 受阻引导）留待 **8C-2b** 经批准后实施。
+  - **PLAN-P3-1**（8D-1 已修复，待审查）。布尔状态无法判断目标是否仍有效。按提交字段核对，区分同日一致、部分变化、全部变化、跨日、代次变化和暂不可读，重读零重复提交。
+  - **IMPORT-P3-1**（8D-1 已修复，待审查）。原选择回调没有校验页面会话。导入页在打开选择器时绑定页面序号，选择时复核存活状态、序号、操作锁和持久代次，保留已确认的在途写保护。
+  - **8C-2 衔接已完成**。8C-2a 交付数据库 v4（`user4_*`/`runtimeState4`）、备份格式 v5、拼写与巩固轮次不可逆 `abandoned` 终态、未完成轮次只读查询与原子放弃公共服务、8C-1 阻断联动解除及 `7906c4a` 跨版本 PWA 隔离验证。8C-2b 正式管理入口、非当前本及残留断点管理、危险确认弹层及 8C-1 受阻引导已随 PR #29 合并。
   - **8C-2a 后续工程观察事项（P3-2C 登记，本轮暂不重构实现或调整 CI workflow）**：
     - 数据库迁移 `copyTableInBatches` 使用全表 `primaryKeys()` 产生的临时主键数组内存峰值；
     - 面向十万级以上大规模记录的未来迁移游标分页优化；
     - 真实 iPhone / iPad 低剩余存储空间下的 `v3 → v4` 升级性能与临界配额表现（待真机验收）；
     - 历史构建（含 `7906c4a` 及更早基线）跨版本迁移专项在 CI 中的常态化执行方案。
   - **NB-14 大规模历史评分索引查询待验事项（真机验收）**：针对 8C-1 `> 64` 批量目标在快照校验时扫描 `spellingReviews` `[wordId+reviewedAt]` 复合索引键（`.keys()`）的路径，项目经理裁定本轮不重构核心查询架构；Windows / Node + fake-indexeddb 补充实测 `50,000` 条历史评分下 100 词预览 `358.3 ms` / 重置 `333.3 ms`、`100,000` 条历史评分下 100 词预览 `688.0 ms` / 重置 `674.7 ms`（单目标 `<= 64` 走索引区间 `.count()` 仅 `2.5–3.7 ms`），零超时、零截断，真实移动端（iPhone / iPad Safari）在该历史规模下的内存占用与延迟表现登记至后续真机验收。
-  - **8D 历史测试稳定性与覆盖缺口待排查清单**：
+  - **8D-2 历史测试稳定性与后续覆盖缺口清单**（本轮不修复）：
     - `independent-data-export-review-fixes.test.tsx:153`（PR #26 独立审查期间发现）：默认并行全量运行时偶发等待「改用下载」超时，留待 8D 专项排查。
     - `search-word-detail-review-fixes.test.tsx:696` 偶发异步等待问题。
-    - `wordbook-review-fixes.test.tsx` 的 `banana` 选择等待偶发超时。
-    - WebKit 既有偶发离线初始化及备份超时。
+    - `wordbook-review-fixes.test.tsx:389` 的 `banana` 选择等待偶发超时，以及 `study-experience-refinement.test.tsx:627` 偶发等待问题。
+    - WebKit 既有离线初始化、备份及巩固导航偶发超时。
     - 8B 部分测试标题与实际覆盖范围不完全一致，登记留至 8D 补齐永久回归。
 - 阶段五后续待办：
   - **8C / 8D 及真机验收（保留）**：后续 8C、8D 事项及真实 iPhone / iPad Safari 与主屏幕 Web App 下的系统分享保存到「文件 App」、主屏幕 PWA 离线冷启动、卸载重装后的完整恢复、iOS 存储持久化实际表现及系统本地英美音语音包均留待后续批次与真机验收，桌面 WebKit 自动化不替代真机验证。
