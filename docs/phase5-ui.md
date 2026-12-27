@@ -1042,3 +1042,154 @@ K 为 `src/pages/__tests__/known-issue-fixes.test.tsx`，A 为 `e2e/pwa-audit.sp
 - 8D-2 继续保留上述三处、`study-experience-refinement.test.tsx:627` 的释义异步时序、`session-abandon-review-fixes.test.tsx:866` 的外围写保护结算顺序（未证实永久泄漏），以及 WebKit 离线初始化、备份和巩固导航偶发超时。未修改这些测试、写保护、全局并行度或超时。未重复无关历史迁移、全量备份、截图及全量学习专项。桌面 WebKit 不替代 iPhone 真机验收。
 - 本轮生产 PWA 的 DR-1、2 双端各通过两条，创建各 1 次。统计创建后的单表 generation 只读请求，自动共 4 次，手动共 5 次（含一次故障）。均已计入恢复 A 时的读取。WebKit SR-10 独立 5/5，Chromium 专项 49/49。双端汇总和最新 CI 在 [PR #30](https://github.com/qingse138/WoldFlowr/pull/30) 更新。
 - SR-10 实测宽 320 / 390 / 820 / 1180 / 1440、高 568。前、中、后 Chromium 的 scrollY 各为 557 / 550 / 353 / 507 / 507，WebKit 各为 557 / 549 / 352 / 506 / 506。双端 scrollLeft 为 27 / 27 / 20 / 27 / 27，文档高度为 1915 / 1818 / 1388 / 2497 / 2388。320 下手动横滚后选中柱矩形 [628,211,674,357]，图表可视区 [29,291]，保持用户横滚。地址 #/statistics?range=90d、历史长度 3 不变，选中柱 → BODY → 选中柱。用户主动将焦点移至刷新按钮时保留新焦点。
+
+## 阶段五第八批 8D-2a 自动化稳定性与 8B 永久回归
+
+[PR #30](https://github.com/qingse138/WoldFlowr/pull/30) 已合并，8D-1 验收结束。分支 `ag/phase5-test-stability` 从 `2e77a4a135e0a839e3de354a2b3bc2bfbfbaa98c` 建立。[main CI](https://github.com/qingse138/WoldFlowr/actions/runs/52085701486) 与 [Pages](https://github.com/qingse138/WoldFlowr/actions/runs/52085701483) 均成功。只修改测试及交接文档。正式页面、服务、SW、依赖、配置、公共契约及数据库不变。
+
+### T-1 至 T-6 的时序和反例
+
+临时副本在相同的受控挂起点执行旧判断，五项均如预期失败。只筛选这五项，另外 52 项未选中。副本已移除，永久测试保留了中间状态与释放后的断言。这些探针证明旧判断存在时间窗口，不能据此反推每次历史 CI 的具体耗时或调度。
+
+| 项目与测试位置 | 旧判断为什么失败 | 永久检查 |
+| --- | --- | --- |
+| T-1 [放弃轮次](../src/pages/__tests__/session-abandon-review-fixes.test.tsx#L730) | A 真实落库后挂起外层任务，B 已关闭。旧判断期望 false，实际 true。 | 分别等待两次受保护调用返回的 Promise。A 先结束时 B 仍锁定，B 先结束时 A 仍受保护。A 迟到成功或抛错后都只回调 B 一次，全部结算才为 false。校验目标顺序、同目标重渲染、重复点击和其他会话原值。原 B3/B5/B6 的 A→B→A 与旧回调隔离保留。 |
+| T-2 [分享降级](../src/pages/__tests__/independent-data-export-review-fixes.test.tsx#L143) | 分享挂起时没有“改用下载”。旧查询绑定捕获的区域，结果更新后可能失效，未证明历史每次都替换过 DOM。 | 点击同步调用 share，受控完成后从当前文档获取结果，核对分享反馈与可用下载按钮。切到 B 并生成文件后再返回 A 的分享结果，B 无旧状态。保留取消、失败、下载、前台复核与过期锁定。 |
+| T-3 [部分保存重试](../src/pages/__tests__/search-word-detail-review-fixes.test.tsx#L690) | 原提示和新提示共享“词条已保存。加入…失败”。真实重试失败后的代次读取仍在途，旧按钮存在且禁用。 | 挂起真实代次读取的返回，结算后原入口消失，另选词本和查看已保存词条可用，保留恢复优先级和旧请求隔离。 |
+| T-4 [复制后选择](../src/pages/__tests__/wordbook-review-fixes.test.tsx#L378) | 复制提示早于列表刷新结束。点击禁用入口后找不到 banana 复选框。 | 阻塞 listLearningWords 返回，核对成功数、已移出数、成员与禁用状态。刷新后 apple 消失，入口启用，单击后在批量选择区核对已选 0，再选择 banana、cherry。保留后续移动与重复项校验。 |
+| T-5 [巩固释义](../src/pages/__tests__/study-experience-refinement.test.tsx#L623) | banana 标题与翻面均完成，词条释义区仍在加载，找不到“熟练”。 | 独立挂起真实详情读取，确认仅 1 条评分。释义区出现香蕉后核对当前标题及评分，验证 Good、Easy 与总结。另以他页正式评分推进 apple，旧详情返回后 banana 内容及数据不变。 |
+| T-6 [统计离页](../e2e/statistics.spec.ts#L1035) | 软件离线状态先就绪，StoragePersistence 仍在读取 persisted()。既有反例高度 4668→4710，滚动 123、历史 5、焦点 BODY、URL 不变。 | 等持久化状态进入四个终态之一再建立基线。释放旧统计请求，比较完整 readingPosition，并确认趋势区和每日学习表均未恢复。保留范围、日期和子视图旧成功及错误隔离。 |
+
+### T-8 逐项审计
+
+测试标题中的 CE 编号是线索。下表按实际操作和断言归属，位置指向本批文件。S 为服务，U 为界面，P 为生产浏览器。原有测试中有些标题同时列出多项，不能以同一标题代替跨层验证。
+
+- [S1 · src/services/study-readonly-interfaces.test.ts L78](../src/services/study-readonly-interfaces.test.ts#L78)　CE-1 / CE-2 / CE-3 / CE-4：拼写轮次只读回顾严格基于 spellingReviews，跳过项不误计，错词不受后续轮次篡改且不暴露错误输入
+- [S2 · src/services/study-readonly-interfaces.test.ts L256](../src/services/study-readonly-interfaces.test.ts#L256)　CE-6：今日巩固只读回顾准确保留同一词多次合法评分，不修改任何背诵/拼写/巩固表
+- [S3 · src/services/study-readonly-interfaces.test.ts L344](../src/services/study-readonly-interfaces.test.ts#L344)　CE-8 / CE-9 / CE-15：按 WordId 查询所属词本支持多词本、无学习卡、自定义词、大小写严格不串词与代次校验
+- [S4 · src/services/study-readonly-interfaces.test.ts L396](../src/services/study-readonly-interfaces.test.ts#L396)　CE-13 / CE-14：离线词典本地真实词条数多版本隔离、导入中、失败残留、真实零条、未激活与零写入
+- [S5 · src/services/study-readonly-interfaces.test.ts L465](../src/services/study-readonly-interfaces.test.ts#L465)　性能与只读安全验证：38,243 条词典多版本并存计数、2,000 条无关历史评分隔离及多词本共享成员查询
+- [U1 · src/pages/__tests__/study-readonly-interfaces.test.tsx L176](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L176)　CE-1 / CE-2 / CE-3 / CE-4 / CE-16：拼写总结展示真实错词、不暴露错误输入、排除移出项、切本/删本禁启、重练复用 startSpellingSession 且支持局部失败重试
+- [U2 · src/pages/__tests__/study-readonly-interfaces.test.tsx L307](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L307)　CE-5 / CE-7：拼写练习已答词表零已答空状态、提交后更新、打开关闭保留输入草稿与提示、且不泄露当前待答词和后续队列
+- [U3 · src/pages/__tests__/study-readonly-interfaces.test.tsx L383](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L383)　CE-6 / CE-7：今日巩固真实已练习词表区分评分数与词数、体现重复双态、未翻面不泄露当前词释义，且总结页可查看
+- [U4 · src/pages/__tests__/study-readonly-interfaces.test.tsx L449](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L449)　CE-8 / CE-9 / CE-10 / CE-11 / CE-12：词条详情所属词本、大小写隔离、前台刷新、A→B→A 迟到隔离、及笔记编辑期间保留草稿与 8A 并发保护
+- [U5 · src/pages/__tests__/study-readonly-interfaces.test.tsx L550](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L550)　CE-11：A→B→A 旧 %s 与 finally 不覆盖新归属、不解除新请求合并
+- [U6 · src/pages/__tests__/study-readonly-interfaces.test.tsx L600](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L600)　CE-12：归属刷新保留原 expected，预检后他页抢写触发真实 NOTE_CHANGED
+- [U7 · src/pages/__tests__/study-readonly-interfaces.test.tsx L640](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L640)　CE-16：归属读取失败不阻塞词条与笔记，局部重读恢复真实成员
+- [U8 · src/pages/__tests__/study-readonly-interfaces.test.tsx L659](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L659)　CE-13 / CE-14 / CE-16：设置离线词典真实本地词条数、离线冷启动、新版本导入中保留旧数、激活后更新、读取失败只读重试且不重复计数
+- [U9 · src/pages/__tests__/study-readonly-interfaces.test.tsx L722](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L722)　CE-4 / CE-15：旧重练按钮遇到 %s，真实服务拒绝越界创建
+- [U10 · src/pages/__tests__/study-readonly-interfaces.test.tsx L774](../src/pages/__tests__/study-readonly-interfaces.test.tsx#L774)　CE-15：无广播完整恢复推进持久代次后，旧页面只读查询与旧错词重练意图全部安全锁定
+- [P1 · e2e/study-readonly-interfaces.spec.ts L42](../e2e/study-readonly-interfaces.spec.ts#L42)　1. 拼写已答词表（跳过项不误计、输入草稿保留、不泄露未答答案）与本轮错词重练（13 表零意外写入）
+- [P2 · e2e/study-readonly-interfaces.spec.ts L131](../e2e/study-readonly-interfaces.spec.ts#L131)　2. 今日巩固重复评分真实已练习词表与未翻面防泄密 + 离线词典冷启动本地真实词条数
+- [P3 · e2e/study-readonly-interfaces.spec.ts L241](../e2e/study-readonly-interfaces.spec.ts#L241)　3. 词条详情多词本归属、跨页更新、归属刷新不丢笔记草稿，以及无广播完整恢复后旧代次隔离
+
+| 要求 | 用例 | 已执行的业务操作和原有断言 | 原缺口与本批补充 |
+| --- | --- | --- | --- |
+| CE-1 跳过不计已答 | S1、P1 | 答题前移出 banana，下一题是 cherry，已答列表无 banana。P1 他页移出 ability 后只计 abandon。 | 原操作充分。U1 移出的 cherry 已经答过，只证明重练过滤。 |
+| CE-2 原轮次历史 | S1 | 第二轮把 apple、date 都拼对并核对最新卡为 correct，回读首轮两项仍在错词。 | 保留真实两轮与同词多记录反例。 |
+| CE-3 评分分类 | S1、U1、U2 | 显式空答案、拼错、提示后对、无提示对，错词只收 Again。 | 增加已答逐项 Again、Hard、Again、Good 顺序断言和提示后对界面。 |
+| CE-4 重练 | U1、U9、P1 | 移出一项，真实 startSpellingSession 使用 manual、原本、原代次、单词数组且无 limit，切本后不可重练。 | 增加新会话精确增量、删本仍可看两项历史、点击后移出成员返回 null、切本或删本拒绝 book-changed。 |
+| CE-5 词表保留状态 | U2、P1 | 打开关闭空列表和已答列表，保留两题输入草稿。 | 补首字母实际提示、operationId、完整断点和已加载的答案反馈逐字比对。 |
+| CE-6 重复评分 | S2、U3、P2 | 服务中途 3 次 2 词与最终 4 次 2 词，核对 Again→Hard→Good 和待练、重复标记。原 UI、PWA 到 2 次 2 词。 | UI 完成后展开总结，核对 3 次 2 词及各词次数。P2 对 abandon 再评 Hard，继续巩固后仍需重复，2 词 3 次。 |
+| CE-7 遮挡 | U2、U3、P1、P2 | 已答面板不含待答和后续词，未翻面隐藏当前释义，翻面后可见。 | 补真实重复后再遮挡。T-5 另验证加载期不可评。 |
+| CE-8 真实归属 | S3、U4、P3 | 无学习卡时加入多个词本，检查成员 ID、顺序与当前本。P3 通过选择器加入第二本。 | 原有真实成员查询充分，U7 覆盖局部恢复。 |
+| CE-9 身份 | S3、U4 | apple、Apple、自定义 CustomTerm 和无成员词分别读取，归属不串词。 | 自定义项由 S3 验证，U4 中仅创建 CustomOnly 不计作归属证明。 |
+| CE-10 前台刷新 | U4、U5、P3 | 外部重命名、移出，连续 focus、pageshow、visibilitychange 同批读一次。P3 真实第二页改名。 | 原删除后重挂页面。改为页面保持打开，删除后 focus 到空归属。另验在途事件只合并出一次尾随读。 |
+| CE-11 快速切词 | U4、U5 | 原 U4 只到 A→B，旧 A 返回不污染 B。 | 新增 A→B→A，旧 A 成功或失败时新 A 仍加载，旧 finally 不释放新读取锁。连续事件总调用为 4，最终仅新名称。 |
+| CE-12 笔记并发 | U4、U6、P3 | 归属刷新后保留草稿，他页已改笔记时写前检查阻断。 | 原提示不足以证明事务冲突。U6 核验原 expected，挂起预检后的真实保存，他页先提交，原事务拒绝 NOTE_CHANGED，草稿及他页值保留，无自动重试。 |
+| CE-13 仅激活版本 | S4、S5 | 多版本及 pending 分片并存，只统计激活的 3 条。 | 补真实第一片提交、第二片数量错误、激活失败，残留 1 条时激活版本仍为 0。 |
+| CE-14 计数状态 | S4、U8、P2 | 未激活为 unavailable，真实零为 0，导入 45,000 目标时保留旧 5 条，激活后 2 条。 | 原 P2 拦截 manifest 后刷新。再关闭页面、上下文断网、新开页面核验 navigator.onLine 为 false 与真实条数。 |
+| CE-15 代次 | S3、S5、U9、U10、P2、P3 | 独立备份服务无广播完整恢复，同一会话 ID、代次 0→1。P2/P3 直接推进代次，仅模拟失效。 | 断言真实旧启动 generation-changed，缺行时 generation-unavailable。三种带代次只读查询在同 ID 下逐一拒绝，逐表核对。 |
+| CE-16 局部重试 | U1、U2、U3、U7、U8 | 拼写总结与离线计数失败后可重读。 | 增加拼写已答、巩固已练习、归属独立失败和真实重读，保留草稿、继续答题与总结。直接核对 initializeDictionary 调用数不增。 |
+
+**数据边界**　比对 customWords、wordNotes、wordbooks、wordbookMembers、recallCards、recallReviews、spellingCards、spellingReviews、dailyPlans、learningSessions、settings、consolidationSessions、consolidationRatings 和 runtimeState4.generation。无写入断言从合法他页操作或故障注入之后开始。缺代次行时直接核对仍缺失。T-1 只改变目标两行 learningSessions，T-4 只增加目标本 banana 成员，T-5 只允许本轮巩固会话与评分变化。重练只增加一个真实 learningSessions 记录。导出、只读重试、迟到回调和被拒绝的旧意图无额外写入。完整恢复由 backup.spec.ts 的真实导出、全新设备预览、逐表替换及失败回滚覆盖。
+
+### T-7 WebKit 失败阶段和证据
+
+`playwright.pwa.config.ts` 使用原有单 worker、90 秒用例和 15 秒 expect 配置。检查了 `e2e/pwa-server.ts` 的 worker 临时目录、三个生产构建和两类 harness。每例使用独立端口及浏览器上下文，服务端退出时关闭连接，worker 结束时移除自有目录。初始页面通过 IndexedDB 导入本地词典，`AppUpdateCard` 要求 `shellReady && dictionary.localReady`。控制器身份与壳状态由 `app-updates.ts` 查询。单独收到 sw.js 或词典返回 200 都不能证明离线可用。
+
+| 首次失败 | Trace、网络和 DOM | 处置 |
+| --- | --- | --- |
+| WebKit 生产组 pwa.spec.ts L104 | 导航后约 5.45 秒才请求 sw.js，清单、两个分片、脚本均 200。最终 DOM 显示 60 条、当前版本已激活，软件区仍为“正在准备应用资源”，检查按钮禁用。15 秒内未达联合条件。 | 只对该断言失败增加服务器请求、注册范围、安装/等待/激活、控制器和缓存名附件，随后原样抛出。原 Trace 未记录完整 Worker 内部请求，无法推断具体卡在注册、激活还是壳查询。 |
+| WebKit 专项第 3 轮 consolidation-ui.spec.ts L393 | 导航后约 10.67 秒才请求 manifest，20.81 秒请求 sw.js，均 200。Trace 未见完成分片请求，软件区仍在准备。 | 尚未进入跨学习日业务。没有证据表明按钮选择器失效。保留原断言。 |
+| 同轮 consolidation-ui.spec.ts L350，生产组 P2 离线新页 | 两者已通过初始离线状态。断网后新文档请求分别约 5060、5018 ms 后失败，状态 -1，控制台报 Response served by service worker is an error。发生在进入路由前。 | 单列离线重开风险。未能区分浏览器、资源竞争和正式 SW 行为。保留断网与新页导航，不用联网兜底，不改 SW。 |
+| 候选更新单测第 3 次 | Vite 报同一工程另一构建进程 PID 9208，pwa-old 构建尚未开始，未进入业务断言。 | 独立 Playwright 命令重叠，临时产物目录不同也会共用项目锁。后续错开构建命令，不绕锁，不改配置。 |
+
+最初的多条验证命令有时间重叠。只能确认构建争锁，未证明其导致浏览器内超时。已检查 `consolidation-ui.spec.ts:229` 通过首页入口、断点、总结、直达链接返回首页的导航链路及备份文件各阶段。未在没有证据的情况下改写共享辅助函数。后续若再现，应先保存失败附件与 Trace，再区分未受控、安装中和已经受控但离线导航失败。
+
+### 调试记录与复现
+
+- 临时五项旧判断反例见前表。第一次修改后筛选 10 项有 8 通过、2 失败，另 46 未选。T-4 页面有两处“已选 0”，T-5 侧栏合法显示上一题苹果释义，改为查询批量控制区及当前释义区。第一次加入逐表差异的 7 文件联合跑 72 通过、3 失败，T-1 种子已有 4 个其他会话，改为从提交前所有行推导预期差异。定向复核三种顺序 3 通过，16 未选。
+- 8B 开发期首次 10 通过、1 失败，反馈区“正在读取…”变成“n. 苹果”，改为等释义就绪。扩展后 13 通过、5 失败，空笔记按钮应为“添加笔记”，resetDb 保留代次，缺失行影响后四例。每例显式初始化隔离代次。再跑 16 通过、2 失败，自动归属刷新已恢复列表、切本时旧按钮已被禁用。改为局部故障维持至手动重读，点击后才放行真实重练事务。与巩固联合 26 通过。
+- 8B 联合首轮 18 通过，第二轮 UTC 17 通过、1 失败。删本提示已到但点击后 DOM 只有总结，没有错词弹层。仅检查按钮再跑 UTC 同样 17 通过、1 失败。探针记录两次真实回顾，单文件 13 通过，联合 18 通过。改为等待前台快照衔接的回顾、当前按钮可用再点击一次。随后三轮各 18 通过。新增事务冲突及代次拒绝核验后三轮各 19 通过，再明确三种重练拒绝结果后三轮各 19 通过。
+- 开发期 typecheck 曾提示浏览器数据库行是 unknown，已明确会话 ID 类型。未添加跳过、固定等待、自动重试、生产后门或超时调整。P3 原来的 200 ms 等待已去掉。
+- 历史五文件按 UTC、Asia/Shanghai、UTC、Asia/Shanghai、UTC 顺序联合执行。初版每轮 56 通过，补换题后每轮 57 通过。最终分开控制提交与释放并核对加入调用后，再独立记录五轮。8B 最终专项按 UTC、Asia/Shanghai、UTC，三轮分别用时 5.02、5.02、4.97 秒，均 2 文件 19 通过、0 失败、0 跳过。
+
+复现时依次运行下列命令，每次等前一条命令退出。历史五文件重复五轮，8B 三轮，完整 Vitest 连续十轮。生产 WebKit 备份、巩固及 SR-6/7/8 单独重复五轮。各次使用独立日志和 Playwright 输出目录。不要同时启动两条 Vite 构建。
+
+```powershell
+npm test -- session-abandon-review-fixes independent-data-export-review-fixes search-word-detail-review-fixes wordbook-review-fixes study-experience-refinement
+npm test -- study-readonly-interfaces
+npm test
+npm run build
+npm run test:e2e
+npm run test:e2e:pwa -- '(^|[\\/])(statistics|study-readonly-interfaces|backup|consolidation-ui|pwa)\.spec\.ts$'
+npm run test:e2e:pwa -- --project=pwa-webkit 'backup\.spec|consolidation-ui\.spec|statistics\.spec' -g 'SR-6/7/8|backup.spec|consolidation-ui.spec'
+```
+
+### 8D-2a 本地验证账本
+
+五个历史文件最终联合五轮，每轮 57 通过、0 失败、0 跳过。依次耗时 7.16、7.24、6.99、7.25、7.21 秒。以下每轮均为默认并行完整 `npm test`，77 文件，未改测试超时或并行度。前 8 轮为补充事务冲突前的 698 项。最终 699 项保留原 688 项，T-1 参数化净增 2 项，T-5 增加 1 项，8B 新增 A→B→A 两项、并发笔记一项、归属独立重试一项、重练异常四项。
+
+| 轮次 | 通过 | 失败 | 跳过 | 耗时 |
+| --- | --- | --- | --- | --- |
+| 1 | 698 | 0 | 0 | 17.41s |
+| 2 | 698 | 0 | 0 | 18.24s |
+| 3 | 698 | 0 | 0 | 19.17s |
+| 4 | 698 | 0 | 0 | 17.93s |
+| 5 | 698 | 0 | 0 | 22.62s |
+| 6 | 698 | 0 | 0 | 19.40s |
+| 7 | 698 | 0 | 0 | 24.05s |
+| 8 | 697 | 1 | 0 | 20.01s |
+| 9 | 699 | 0 | 0 | 15.11s |
+| 10 | 699 | 0 | 0 | 15.22s |
+| 11 | 699 | 0 | 0 | 15.50s |
+| 12 | 699 | 0 | 0 | 15.67s |
+| 13 | 699 | 0 | 0 | 15.70s |
+| 14 | 699 | 0 | 0 | 15.74s |
+| 15 | 699 | 0 | 0 | 16.21s |
+| 16 | 699 | 0 | 0 | 16.15s |
+| 17 | 699 | 0 | 0 | 16.04s |
+| 18 | 699 | 0 | 0 | 15.83s |
+
+第 8 轮 `src/lib/study-day.test.ts:11` 首次失败。Node 环境同步启动 America/New_York 子进程校验 DST，耗时 7071 ms 超过 5000 ms，无 DOM，也没有日期值错误。与独立浏览器任务重叠，未确认具体阻塞点。超出本批允许修改的范围，未改动。浏览器退出后单文件 UTC 5/5（277 ms）、Asia/Shanghai 5/5（283 ms）。第 9 至 18 轮独立于浏览器任务运行。部分 jsdom 输出含未实现整页导航提示，保留原日志。
+
+### 浏览器逐次结果
+
+以下数字分别表示通过、失败、跳过。每组独立报告，不跨轮累计。备份每端每轮 6 个既有跳过，缺少 `WORDFLOW_D790364_DIST`、`WORDFLOW_8EF536F_DIST`、`WORDFLOW_C68E674_DIST` 和 `WORDFLOW_2FC2A99_DIST`。后两者还各用于一次数据库枚举升级。没有新增跳过。
+
+| 首次生产 PWA 文件 | Chromium | WebKit |
+| --- | --- | --- |
+| statistics.spec.ts | 25 / 0 / 0 | 25 / 0 / 0 |
+| study-readonly-interfaces.spec.ts | 3 / 0 / 0 | 2 / 1 / 0 |
+| consolidation-ui.spec.ts | 7 / 0 / 0 | 7 / 0 / 0 |
+| backup.spec.ts | 11 / 0 / 6 | 11 / 0 / 6 |
+| pwa.spec.ts | 6 / 0 / 0 | 5 / 1 / 0 |
+
+Chromium 首组 52 / 0 / 6。WebKit 的备份和巩固取下表首轮，另三文件联合 32 / 2 / 0。独立验证新增的 8B 浏览器操作时双端各 3 / 0 / 0。增加诊断后的 pwa.spec.ts 双端各 6 / 0 / 0。候选更新另开独立命令的五次结果为通过、通过、构建锁失败、通过、通过。上述失败见 T-7。
+
+| WebKit 独立轮次 | 备份 | 巩固 | SR-6/7/8 | 该轮合计 |
+| --- | --- | --- | --- | --- |
+| 1 | 11 / 0 / 6 | 7 / 0 / 0 | 1 / 0 / 0 | 19 / 0 / 6 |
+| 2 | 11 / 0 / 6 | 7 / 0 / 0 | 1 / 0 / 0 | 19 / 0 / 6 |
+| 3 | 11 / 0 / 6 | 5 / 2 / 0 | 1 / 0 / 0 | 17 / 2 / 6 |
+| 4 | 11 / 0 / 6 | 7 / 0 / 0 | 1 / 0 / 0 | 19 / 0 / 6 |
+| 5 | 11 / 0 / 6 | 7 / 0 / 0 | 1 / 0 / 0 | 19 / 0 / 6 |
+
+SR-6/7/8 五轮各 1 项通过，耗时依次 6.6、6.6、11.3、6.6、6.6 秒。巩固 L229 的导航五轮均通过，备份全部未跳过项五轮均通过，原导航与备份超时未复现。独立运行 `npm run build` 通过，预缓存 13 项，保留 Vite 超过 500 kB 提示。`npm run test:e2e` 首次 6 通过、0 失败、0 跳过，含 Edge 全词典导入。
+
+与其他任务错开后，单独运行 `npm run test:e2e:pwa -- --project=pwa-webkit pwa.spec.ts:100 study-readonly-interfaces.spec.ts:131` 五次，候选更新和真实断网新页每轮均 2 通过、0 失败、0 跳过，耗时依次 36.5、37.1、37.1、37.7、36.7 秒。未重试失败的同一运行，前述失败结论保留。不能由此认定 WebKit 问题已解决。
+
+### 本批停止位置
+
+仅提交 Draft PR 等待独立审查。8D-2b 保留 FINAL-P3-1 无草稿创建目标后旧代次导航、FINAL-P3-2 CSV 重新解析期间短暂显示旧成员计数、PERF-1 WebKit 大规模导入草稿成员核对。未重建历史构建、未开展全量截图、8D-3 综合审查、iPhone/iPad 真机验收或主题设计。桌面 WebKit 结果不替代真机。
