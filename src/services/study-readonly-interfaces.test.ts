@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { userTableNames, WordFlowDatabase, type UserTableName } from '../db/database';
+import { activateDictionaryVersion, commitDictionaryShard, stageDictionaryVersion } from '../db/dictionary-import';
 import { createWordId, normalizeWordForMatch } from '../lib/word-identity';
 import type { DictionaryEntry, SpellingReview, WordId } from '../types';
 import type { SpellingSession } from '../types/spelling';
@@ -43,11 +44,16 @@ async function seedDictionary(database: WordFlowDatabase, version: string, entri
   }
 }
 
-async function snapshotUserStorage(database: WordFlowDatabase) {
+async function snapshotTables(database: WordFlowDatabase) {
   const tables = {} as Record<UserTableName, unknown[]>;
   for (const name of userTableNames) {
     tables[name] = await database[name].toArray();
   }
+  return tables;
+}
+
+async function snapshotUserStorage(database: WordFlowDatabase) {
+  const tables = await snapshotTables(database);
   const generation = await readDataGeneration(database);
   return { tables, generation };
 }
@@ -180,6 +186,7 @@ describe('阶段五第八批 B：五项核心只读服务契约、代次安全�
     expect(review.totalReviewCount).toBe(4);
     expect(review.uniqueAnsweredCount).toBe(4);
     expect(review.answered.map((item) => item.wordId)).toEqual([wApple, wCherry, wDate, wElder]);
+    expect(review.answered.map(item => item.rating)).toEqual(['Again', 'Hard', 'Again', 'Good']);
     expect(review.answered.some((item) => item.wordId === wBanana)).toBe(false);
     // 确认返回对象中不暴露用户错误拼写答案字段
     for (const item of review.answered) {
@@ -405,6 +412,18 @@ describe('阶段五第八批 B：五项核心只读服务契约、代次安全�
       entryCount: 0,
     });
 
+    // A committed first shard survives a rejected second shard and failed activation.
+    await stageDictionaryVersion(database, await database.dictionaryImports.get('builtin'), 'failed', [
+      { id: 'first', entryCount: 1 }, { id: 'second', entryCount: 1 },
+    ]);
+    await commitDictionaryShard(database, 'failed', 'first', [makeDictEntry('partial', '残留')]);
+    await expect(commitDictionaryShard(database, 'failed', 'second', [])).rejects.toThrow(/entry count/);
+    await expect(activateDictionaryVersion(database, 'failed')).rejects.toThrow(/incomplete/);
+    expect(await database.dictionary.count()).toBe(1);
+    expect(await statsService.getLocalDictionaryStats()).toEqual({
+      status: 'available', activeVersion: 'v1', entryCount: 0,
+    });
+
     // 3. v1 有 3 条，同时 v2（正在导入中 pending）有 2 条，旧版 v0 残留 4 条 -> 仅计 v1 的 3 条
     await seedDictionary(database, 'v0', [
       makeDictEntry('old1', '旧1'),
@@ -619,6 +638,18 @@ describe('阶段五第八批 B：五项核心只读服务契约、代次安全�
     // 13 表、持久代次、dictionary 与 dictionaryImports 严格零变化
     expect(await snapshotUserStorage(database)).toEqual(beforeUser);
     expect(await snapshotDictionaryStorage(database)).toEqual(beforeDict);
+
+    // CE-15: keep the same real session IDs while the generation changes or disappears.
+    for (const code of ['generation-changed', 'generation-unavailable']) {
+      if (code === 'generation-changed') await database.runtimeState.put({ id: 'generation', value: 1 });
+      else await database.runtimeState.delete('generation');
+      const state = await database.runtimeState.toArray();
+      await expect(spelling.getSpellingRoundReview(targetSpId, 0)).rejects.toMatchObject({ code });
+      await expect(consolidation.getConsolidationRoundReview(targetConId, 0)).rejects.toMatchObject({ code });
+      await expect(wordbooks.listWordbooksForWord(sharedWord, 0)).rejects.toMatchObject({ code });
+      expect(await snapshotTables(database)).toEqual(beforeUser.tables);
+      expect(await database.runtimeState.toArray()).toEqual(state);
+    }
 
     console.info(
       `[8B ReadOnly Perf] dict-38243+2000: ${tDict.toFixed(1)}ms | wordbooks-5x200: ${tBooks.toFixed(1)}ms | spelling-review(+2k noise): ${tSp.toFixed(1)}ms | consolidation-review(+2k noise): ${tCon.toFixed(1)}ms`,
