@@ -408,3 +408,94 @@ test('PR30 IR-1/5/6/9/13 建本成功后代次读取失败，只读重核选择�
   expect(await calls.jsonValue()).toEqual({ creates: 1, checks: 4 });
   expect(await readLearningData(page)).toEqual(committed);
 });
+
+
+for (const manual of [false, true]) {
+  test('R2 ' + (manual ? 'DR-2' : 'DR-1') + '/3/11 最后核对期间删除目标，保留 CSV 并恢复原本', async ({ page, context, pages }) => {
+    await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+    await openShell(page, pages);
+    await page.goto(pages.url + '#/');
+    await createBook(page);
+    const before = await readLearningData(page);
+    expect(Object.keys(before.stores)).toHaveLength(13);
+    const a = before.stores.wordbooks[0] as { id: string; name: string };
+    const pathA = pages.url + '#/books/' + a.id + '/import';
+    await page.goto(pages.url + '#/books');
+    await page.goto(pathA);
+    await page.getByRole('radio', { name: '文件' }).click();
+    await page.getByLabel('选择导入文件').setInputFiles({
+      name: 'proof.csv', mimeType: 'text/csv', buffer: Buffer.from('Word\nbanana'),
+    });
+    const preview = async () => {
+      await expect(page.getByText('proof.csv', { exact: true })).toBeVisible();
+      await expect(page.getByRole('cell', { name: 'banana' })).toBeVisible();
+      await expect(page.getByText(/识别到 1 个单词/)).toBeVisible();
+      await expect(page.getByRole('button', { name: '开始导入' })).toBeEnabled();
+    };
+    await preview();
+    await page.getByRole('button', { name: /选择目标单词本/ }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('新建单词本', { exact: true }).fill('待删除');
+    // Delay delivery of the last readonly result, leaving the IDB transaction free to finish.
+    const gate = await page.evaluateHandle(manual => {
+      const add = IDBObjectStore.prototype.add;
+      const get = IDBObjectStore.prototype.get;
+      const state = { creates: 0, reads: 0, held: false, release: () => {} };
+      IDBObjectStore.prototype.add = function (value, key) {
+        if (this.name === 'user4_wordbooks') state.creates++;
+        return add.call(this, value, key);
+      };
+      IDBObjectStore.prototype.get = function (key) {
+        if (state.creates && this.name === 'runtimeState4' && key === 'generation' &&
+            this.transaction.mode === 'readonly' && this.transaction.objectStoreNames.length === 1) {
+          state.reads++;
+          if (manual && state.reads === 1) throw new DOMException('retry', 'UnknownError');
+          if (state.reads === (manual ? 3 : 2)) {
+            const req = get.call(this, key);
+            Object.defineProperty(req, 'onsuccess', { set(handler: (event: Event) => void) {
+              req.addEventListener('success', event => {
+                state.held = true;
+                state.release = () => handler.call(req, event);
+              }, { once: true });
+            } });
+            return req;
+          }
+        }
+        return get.call(this, key);
+      };
+      return state;
+    }, manual);
+    await dialog.getByRole('button', { name: '创建', exact: true }).click();
+    if (manual) await dialog.getByRole('button', { name: '重新核对并选择' }).click();
+    await expect.poll(() => gate.evaluate(state => state.held)).toBe(true);
+    const created = await readLearningData(page);
+    const b = (created.stores.wordbooks as typeof a[]).find(book => book.id !== a.id)!;
+    expect(b.name).toBe('待删除');
+    expect(created.stores.wordbooks).toHaveLength(2);
+    expect(created).toEqual({ ...before, stores: { ...before.stores, wordbooks: expect.arrayContaining([a, b]) } });
+    const peer = await context.newPage();
+    await peer.goto(pages.url + '#/books?book=' + b.id);
+    await expect(peer.getByRole('button', { name: '切换浏览单词本：待删除' })).toBeVisible();
+    await peer.getByRole('button', { name: '单词本更多操作' }).click();
+    await peer.getByRole('dialog').getByRole('button', { name: '删除单词本' }).click();
+    await peer.getByRole('dialog', { name: '删除「待删除」？' }).getByRole('button', { name: '删除单词本' }).click();
+    await expect(peer.getByRole('button', { name: '切换浏览单词本：手机测试词本' })).toBeVisible();
+    const deleted = await readLearningData(peer);
+    expect(deleted).toEqual(before);
+    await page.bringToFront();
+    await gate.evaluate(state => state.release());
+    await expect(page.getByText('目标词本已不可用')).toBeVisible();
+    expect(page.url()).toBe(pathA);
+    expect(await readLearningData(page)).toEqual(deleted);
+    const restoreDraft = page.getByRole('button', { name: '返回原目标并保留草稿' });
+    await expect(restoreDraft).toBeVisible();
+    await restoreDraft.click();
+    await expect(page).toHaveURL(pathA);
+    await preview();
+    await expect(page.getByText('可新增 1 个单词，目标已有 0 个')).toBeVisible();
+    const counts = await gate.evaluate(({ creates, reads }) => ({ creates, reads }));
+    console.log('DR', manual, page.url(), counts);
+    expect(counts).toEqual({ creates: 1, reads: manual ? 5 : 4 });
+    expect(await readLearningData(page)).toEqual(deleted);
+  });
+}

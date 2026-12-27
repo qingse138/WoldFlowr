@@ -13,6 +13,7 @@ import * as generation from '../../services/data-generation';
 import * as recall from '../../services/daily-recall-plan';
 import * as spelling from '../../services/spelling-sessions';
 import * as books from '../../services/wordbooks';
+import * as imports from '../../services/word-import';
 import { renderApp, resetDb, seedDictionary } from './helpers';
 import { dictionaryInitController } from './mock-dictionary-init';
 
@@ -499,5 +500,254 @@ describe('PR30 导入目标提交后核对', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(create).toHaveBeenCalledOnce();
     expect(await snapshot()).toEqual(baseline);
+  });
+});
+
+
+describe('PR30 第二轮导入草稿保护', () => {
+  const button = (name: string) => screen.getByRole('button', { name });
+  const target = (name: string) => screen.findByRole('button', { name: '选择目标单词本，当前为 ' + name });
+  const recover = () => fireEvent.click(button('返回原目标并保留草稿'));
+  const retry = () => fireEvent.click(button('重新核对并选择'));
+
+  async function csv(name = 'proof.csv', word = 'banana') {
+    fireEvent.click(screen.getByRole('radio', { name: '文件' }));
+    const bytes = new TextEncoder().encode('编号;英文列\n1;' + word);
+    const file = new File([bytes], name, { type: 'text/csv' });
+    if (typeof file.arrayBuffer !== 'function') {
+      Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.buffer });
+    }
+    fireEvent.change(screen.getByLabelText('选择导入文件'), { target: { files: [file] } });
+    fireEvent.click(screen.getByRole('radio', { name: '分号' }));
+    fireEvent.click(screen.getByRole('radio', { name: '首行是表头' }));
+    fireEvent.click(await screen.findByRole('radio', { name: '英文列' }));
+    await screen.findByText(/共 1 行数据 · 识别到 1 个单词/);
+    return file;
+  }
+
+  async function setup({ paste = false, manual = false, failLoad = false } = {}) {
+    const a = await books.createWordbook('甲本');
+    const c = await books.createWordbook('同名');
+    await books.addWordbookWords(c.id, ['word:v1:apple']);
+    const baseline = await snapshot();
+    let navigate!: NavigateFunction;
+    function Path() {
+      navigate = useNavigate();
+      return <output data-testid="draft-path">{useLocation().pathname}</output>;
+    }
+    const pathA = bookImportPath(a.id);
+    const pathC = bookImportPath(c.id);
+    render(<MemoryRouter initialEntries={[pathA]}><Path /><App /></MemoryRouter>);
+    const path = () => screen.getByTestId('draft-path').textContent;
+    const go = async (url: string) => act(async () => { await navigate(url); });
+    await target('甲本');
+    const fileImport = vi.spyOn(imports, 'importWordFile');
+    const textImport = vi.spyOn(imports, 'importWordInput');
+    if (paste) {
+      fireEvent.click(screen.getByRole('radio', { name: '批量粘贴' }));
+      fireEvent.change(screen.getByLabelText('粘贴单词列表'), { target: { value: 'apple apple banana' } });
+      await screen.findByText('识别到 3 个单词');
+    } else {
+      await csv();
+    }
+    fireEvent.click(await target('甲本'));
+    await screen.findByRole('option', { name: '同名' });
+    const create = vi.spyOn(books, 'createWordbook');
+    const get = books.getWordbook;
+    const lookup = vi.spyOn(books, 'getWordbook').mockImplementationOnce(get);
+    if (failLoad) lookup.mockRejectedValueOnce(new Error('read destination'));
+    const gate = deferred();
+    const entered = deferred();
+    const read = generation.getDataGeneration;
+    const checks = vi.spyOn(generation, 'getDataGeneration');
+    if (manual) checks.mockRejectedValueOnce(new Error('first read'));
+    checks.mockImplementationOnce(read).mockImplementationOnce(async () => {
+      const captured = await read();
+      entered.resolve();
+      await gate.promise;
+      return captured;
+    });
+    fireEvent.change(screen.getByLabelText('新建单词本'), { target: { value: '同名' } });
+    fireEvent.click(button('创建'));
+    if (manual) {
+      await screen.findByText(/无需重复创建/);
+      retry();
+    }
+    await entered.promise;
+    const b = await create.mock.results[0].value as typeof a;
+    expect(lookup).toHaveBeenCalledWith(b.id);
+    expect(checks).toHaveBeenCalledTimes(manual ? 3 : 2);
+    expect(hasAppWrites()).toBe(!manual);
+    expect(await snapshot()).toEqual({ ...baseline, tables: { ...baseline.tables,
+      wordbooks: [a, b, c].sort((x, y) => x.id.localeCompare(y.id)) } });
+    const release = async (waitForWrites = true) => {
+      await act(async () => { gate.resolve(); });
+      if (waitForWrites) await waitFor(() => expect(hasAppWrites()).toBe(false));
+    };
+    async function unchanged(after: Awaited<ReturnType<typeof snapshot>>) {
+      expect(await snapshot()).toEqual(after);
+      expect(create).toHaveBeenCalledOnce();
+      expect(textImport).not.toHaveBeenCalled();
+      expect(fileImport).not.toHaveBeenCalled();
+    }
+    return { a, b, c, pathA, pathC, path, go, release, unchanged, checks, fileImport, create };
+  }
+
+  it.each([false, true])('DR-1/2/3/11 最后核对期间删除，手动=%s，保留文件和 CSV 选项', async manual => {
+    const t = await setup({ manual });
+    await books.deleteWordbook(t.b.id);
+    const deleted = await snapshot();
+    await t.release();
+    await screen.findByText('目标词本已不可用');
+    expect(t.path()).toBe(t.pathA);
+    recover();
+    await target('甲本');
+    expect(screen.getByText('proof.csv')).toBeTruthy();
+    expect(screen.getByRole('cell', { name: 'banana' })).toBeTruthy();
+    for (const name of ['分号', '首行是表头', '英文列']) {
+      expect(screen.getByRole('radio', { name }).getAttribute('aria-checked')).toBe('true');
+    }
+    expect(await screen.findByText('可新增 1 个单词，目标已有 0 个')).toBeTruthy();
+    expect((button('开始导入') as HTMLButtonElement).disabled).toBe(false);
+    await t.unchanged(deleted);
+  });
+
+  it.each([false, true])('DR-4/5/6 粘贴草稿按真实成员重算，原本也被删=%s', async removeA => {
+    const t = await setup({ paste: true });
+    await books.deleteWordbook(t.b.id);
+    if (removeA) await books.deleteWordbook(t.a.id);
+    const deleted = await snapshot();
+    await t.release();
+    await screen.findByText('目标词本已不可用');
+    recover();
+    if (removeA) {
+      await screen.findByText(/原目标也已不可用/);
+      fireEvent.click(button('重新选择目标词本'));
+      fireEvent.click(await screen.findByRole('option', { name: /同名/ }));
+    }
+    await target(removeA ? '同名' : '甲本');
+    expect(t.path()).toBe(removeA ? t.pathC : t.pathA);
+    expect(screen.getByDisplayValue('apple apple banana')).toBeTruthy();
+    expect(await screen.findByText(removeA ? '可新增 1 个单词，目标已有 1 个' : '可新增 2 个单词，目标已有 0 个')).toBeTruthy();
+    await t.unchanged(deleted);
+  });
+
+  it('DR-7 最后核对期间改名，沿用创建返回的 ID 和真实新名', async () => {
+    const t = await setup();
+    await books.renameWordbook(t.b.id, '改名后');
+    const renamed = await snapshot();
+    await t.release();
+    await target('改名后');
+    expect(t.path()).toBe(bookImportPath(t.b.id));
+    expect(screen.getByText('proof.csv')).toBeTruthy();
+    await t.unchanged(renamed);
+  });
+
+  it('DR-8 原代次已读出但未交付时静默恢复，相同 ID 也阻止旧导航', async () => {
+    const t = await setup();
+    const restore = await prepareSilentRestore();
+    await restore();
+    const restored = await snapshot();
+    expect(restored.tables.wordbooks).toContainEqual(t.b);
+    await t.release();
+    await screen.findByText(/数据已恢复，先前创建/);
+    expect(t.path()).toBe(t.pathA);
+    expect(screen.queryByRole('button', { name: '重新核对并选择' })).toBeNull();
+    await t.unchanged(restored);
+  });
+
+  it('DR-9/11 目标加载失败、代次暂不可用与真实缺失分开，只读重试', async () => {
+    const t = await setup({ failLoad: true });
+    const before = await snapshot();
+    await t.release();
+    await screen.findByText(/暂时无法选择该目标/);
+    expect(screen.queryByText(/已不可用|已不存在|数据已恢复/)).toBeNull();
+    t.checks.mockRejectedValueOnce(new generation.DataGenerationError('generation-unavailable'));
+    retry();
+    await screen.findByText(/代次暂不可用/);
+    expect(screen.queryByText(/已不可用|已不存在|数据已恢复/)).toBeNull();
+    retry();
+    await target('同名');
+    expect(t.path()).toBe(bookImportPath(t.b.id));
+    expect(screen.getByText('proof.csv')).toBeTruthy();
+    await t.unchanged(before);
+  });
+
+  it.each(['同址重入', 'A→B→A'])('DR-10 %s 后迟到操作不覆盖新文件或新选择器', async route => {
+    const t = await setup();
+    await books.deleteWordbook(t.b.id);
+    const baseline = await snapshot();
+    await t.go(route === '同址重入' ? '/search' : t.pathC);
+    if (route === 'A→B→A') await target('同名');
+    await t.go(t.pathA);
+    await target('甲本');
+    await csv('next.csv', 'apple');
+    fireEvent.click(await target('甲本'));
+    fireEvent.change(screen.getByLabelText('新建单词本'), { target: { value: '新选择' } });
+    await t.release();
+    expect(t.path()).toBe(t.pathA);
+    expect(screen.getByDisplayValue('新选择')).toBeTruthy();
+    expect(screen.getByText('next.csv')).toBeTruthy();
+    expect(screen.queryByText('目标词本已不可用')).toBeNull();
+    await t.unchanged(baseline);
+  });
+
+  it('DR-10 迟到手动核对不能释放新文件导入锁或提交旧文件', async () => {
+    const write = imports.importWordFile;
+    const t = await setup({ manual: true });
+    await books.deleteWordbook(t.b.id);
+    const before = await snapshot();
+    await t.go(t.pathC);
+    await target('同名');
+    await t.go(t.pathA);
+    await target('甲本');
+    const next = await csv('next.csv', 'apple');
+    const lock = deferred();
+    t.fileImport.mockImplementationOnce(async (...args) => {
+      await lock.promise;
+      return write(...args);
+    });
+    const submit = button('开始导入');
+    fireEvent.click(submit);
+    await t.release(false);
+    expect(hasAppWrites()).toBe(true);
+    expect((submit as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.submit(submit.closest('form')!);
+    expect(t.fileImport).toHaveBeenCalledOnce();
+    expect(t.fileImport.mock.calls[0][0]).toBe(t.a.id);
+    expect(t.fileImport.mock.calls[0][1]).toBe(next);
+    expect(t.path()).toBe(t.pathA);
+    expect(await snapshot()).toEqual(before);
+    const originalMembers = await db.wordbookMembers.toArray();
+    lock.resolve();
+    await screen.findByText('导入结果');
+    await waitFor(() => expect(hasAppWrites()).toBe(false));
+    const members = [...originalMembers, { wordbookId: t.a.id, wordId: 'word:v1:apple', position: 0 }]
+      .sort((a, b) => a.wordbookId.localeCompare(b.wordbookId));
+    expect(await snapshot()).toEqual({ ...before, tables: { ...before.tables, wordbookMembers: members } });
+  });
+
+  it('DR-8 目标丢失后恢复，禁止继续旧代次选择', async () => {
+    const t = await setup();
+    await books.deleteWordbook(t.b.id);
+    await t.release();
+    await screen.findByText('目标词本已不可用');
+    await (await prepareSilentRestore())();
+    const restored = await snapshot();
+    recover();
+    await screen.findByText('数据已恢复');
+    expect(screen.queryByRole('button', { name: '重新选择目标词本' })).toBeNull();
+    expect(t.path()).toBe(t.pathA);
+    await t.unchanged(restored);
+  });
+
+  it('DR-12 不存在的直接地址没有草稿恢复入口', async () => {
+    const before = await snapshot();
+    renderApp('/books/missing/import');
+    await screen.findByText('找不到目标单词本');
+    expect(screen.queryByText(/保留草稿/)).toBeNull();
+    fireEvent.click(button('返回单词本列表'));
+    await waitFor(() => expect(screen.queryByText('找不到目标单词本')).toBeNull());
+    expect(await snapshot()).toEqual(before);
   });
 });

@@ -34,7 +34,7 @@ import { WordbookPicker } from '../components/WordbookPicker';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useWordbooks } from '../hooks/useWordbooks';
-import { getWordSpelling } from '../lib/word-identity';
+import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
 import {
   getWordDetails,
   lookupWord,
@@ -54,7 +54,7 @@ import {
   type WordImportFileOptions,
   type WordImportResult,
 } from '../services/word-import';
-import { getWordbook } from '../services/wordbooks';
+import { getWordbook, listWordbooksForWord } from '../services/wordbooks';
 import { DataGenerationError, getDataGeneration, type DataGeneration } from '../services/data-generation';
 import type { CustomWord, Wordbook, WordbookId, WordId } from '../types';
 import styles from './ImportPage.module.css';
@@ -172,6 +172,59 @@ function describeImportFileError(err: unknown, ext: string): string {
 }
 
 type CreatedTarget = { book: Wordbook; generation: DataGeneration };
+type DraftCheck = { bookId: WordbookId; tab: ImportTab; input: string | string[] };
+
+// Parsing is independent of the destination. Only re-evaluate membership when
+// recovering a draft. The import transaction still decides the final counts.
+async function checkDraftWords({ input, tab, bookId }: DraftCheck, generation: DataGeneration,
+  current: () => boolean) {
+  const words = typeof input === 'string'
+    ? parseWordImport({ format: tab === 'paste' ? 'paste' : 'manual', text: input })
+    : input;
+  const ids = new Set<WordId>();
+  const missing = new Set<string>();
+  let ambiguous = 0;
+  let existing = 0;
+  for (const word of new Set(words)) {
+    if (!current()) return null;
+    const match = await lookupWord(word);
+    if (match.kind === 'ambiguous') {
+      ambiguous++;
+    } else if (match.kind === 'matched') {
+      ids.add(match.entry.wordId);
+    } else {
+      const key = normalizeWordForMatch(word);
+      if (!missing.has(key)) ids.add(createWordId(word));
+      missing.add(key);
+    }
+  }
+  for (const id of ids) {
+    if (!current()) return null;
+    const { wordbooks } = await listWordbooksForWord(id, generation);
+    if (wordbooks.some(book => book.wordbookId === bookId)) existing++;
+  }
+  return `可新增 ${ids.size - existing} 个单词，目标已有 ${existing} 个` +
+    (ambiguous ? `，另有 ${ambiguous} 个待确认拼写` : '');
+}
+
+// A long list or an invalid draft must not prevent returning to the editor.
+function RecoveredDraftPreview({ draft }: { draft: DraftCheck }) {
+  const generation = useDataGeneration();
+  const [summary, setSummary] = useState('正在核对目标词本…');
+  useEffect(() => {
+    let active = true;
+    void checkDraftWords(draft, generation, () => active).then(
+      text => { if (active && text) setSummary(text); },
+      error => {
+        if (active) setSummary(error instanceof DataGenerationError
+          ? error.message : '暂时无法核对目标词本中的重复词，请检查草稿。');
+      },
+    );
+    return () => { active = false; };
+  }, [draft, generation]);
+  return <p role="status" className={styles.previewMeta}>{summary}</p>;
+}
+
 type TargetRecovery = CreatedTarget & {
   problem: 'list' | 'unverified' | 'unavailable' | 'selection' | 'missing' | 'restored';
 };
@@ -199,6 +252,11 @@ export function ImportPage() {
   const [pickerEpoch, setPickerEpoch] = useState<number | null>(null);
   const [recovery, setRecovery] = useState<TargetRecovery | null>(null);
   const [checkingTarget, setCheckingTarget] = useState(false);
+  const [lostTarget, setLostTarget] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [draftRestored, setDraftRestored] = useState(false);
+  const [draftCheck, setDraftCheck] = useState<DraftCheck | null>(null);
+  const prepared = useRef<{ book: Wordbook; check: DraftCheck | null } | null>(null);
 
   const [tab, setTab] = useState<ImportTab>('manual');
   const [manualText, setManualText] = useState('');
@@ -271,6 +329,19 @@ export function ImportPage() {
     setPickerEpoch(null);
     setRecovery(null);
     setCheckingTarget(false);
+    setLostTarget(false);
+    setDraftRestored(false);
+    setDraftError(null);
+    const loaded = prepared.current;
+    prepared.current = null;
+    setDraftCheck(null);
+    if (loaded && loaded.book.id === bookId) {
+      setTargetBook(loaded.book);
+      setBookLoadError(null);
+      setBookLoading(false);
+      setDraftCheck(loaded.check);
+      return;
+    }
     setTargetBook(null);
     setBookLoadError(null);
 
@@ -527,7 +598,7 @@ export function ImportPage() {
 
   const handleImportSubmit = trackAppWrite(async (event: FormEvent) => {
     event.preventDefault();
-    if (!targetBook || operationLockRef.current !== null || !canSubmit) return;
+    if (!targetBook || lostTarget || operationLockRef.current !== null || !canSubmit) return;
 
     const boundBook = targetBook;
     const epoch = pageEpochRef.current;
@@ -850,6 +921,7 @@ export function ImportPage() {
     pageEpochRef.current += 1;
     hydratedUnmatchedRef.current = new Set();
     setResult(null);
+    setDraftCheck(null);
     setSelections(new Map());
     setAmbiguousError(null);
     setManualText('');
@@ -906,6 +978,63 @@ export function ImportPage() {
   const displayedBookName = result ? result.bookName : targetBook.name;
   const canSwitchTargetBook = result === null && !anyAsyncBusy;
   const pickerCurrent = () => aliveRef.current && pickerEpoch === pageEpochRef.current && canSwitchTargetBook;
+  const draftInput = tab === 'file' ? fileWords : tab === 'paste' ? pasteText : manualText;
+
+  // Load the destination before replacing the route, so the mounted form still
+  // owns the original book, File, parsing options and text if the target vanished.
+  async function enterTarget(id: WordbookId, current: () => boolean, created = false) {
+    const hasDraft = Boolean(selectedFile || manualText || pasteText);
+    // A draft may outlive delivery of a previously captured generation. Validate
+    // its authorization alongside the destination load, not in a retry loop.
+    const [destination, live] = await Promise.allSettled([
+      getWordbook(id),
+      created && !hasDraft ? generation : getDataGeneration(),
+    ]);
+    if (!current()) return;
+    if (live.status === 'rejected') throw live.reason;
+    if (live.value !== generation) throw new DataGenerationError('generation-changed');
+    if (destination.status === 'rejected') throw destination.reason;
+    const found = destination.value;
+    if (!found) {
+      setLostTarget(true);
+      setRecovery(null);
+      setPickerEpoch(null);
+      setDraftError(id === bookId ? '原目标也已不可用，请重新选择。' : null);
+      return;
+    }
+    const check = lostTarget && draftInput?.length ? { bookId: id, tab, input: draftInput } : null;
+    if (id === bookId) {
+      setTargetBook(found);
+      setDraftCheck(check);
+      setLostTarget(false);
+      setDraftError(null);
+    } else {
+      prepared.current = { book: found, check };
+      await navigate(bookImportPath(id), { replace: true });
+    }
+  }
+
+  async function recoverDraft(id: WordbookId) {
+    if (draftRestored || operationLockRef.current !== null) return;
+    const epoch = pageEpochRef.current;
+    const token = Symbol('draft-target');
+    operationLockRef.current = token;
+    const current = () => aliveRef.current && epoch === pageEpochRef.current && operationLockRef.current === token;
+    setCheckingTarget(true);
+    setDraftError(null);
+    try {
+      await enterTarget(id, current);
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof DataGenerationError && err.code === 'generation-changed') setDraftRestored(true);
+      else setDraftError(describeError(err));
+    } finally {
+      if (current()) {
+        operationLockRef.current = null;
+        setCheckingTarget(false);
+      }
+    }
+  }
 
   // The write has already committed. Both the initial continuation and retries only read.
   async function verifyCreated(target: CreatedTarget) {
@@ -941,7 +1070,7 @@ export function ImportPage() {
         setRecovery({ ...target, problem: 'list' });
       } else {
         problem = 'selection';
-        await navigate(bookImportPath(latest.id), { replace: true });
+        await enterTarget(latest.id, current, true);
         if (current()) {
           setRecovery(null);
           setPickerEpoch(null);
@@ -959,6 +1088,39 @@ export function ImportPage() {
         if (pickerCurrent()) setCheckingTarget(false);
       }
     }
+  }
+
+  if (lostTarget) {
+    return (
+      <>
+        <NavBar title="导入单词" fallbackPath="/books" />
+        <div className={styles.page}>
+          <EmptyState
+            icon="book"
+            title={draftRestored ? '数据已恢复' : '目标词本已不可用'}
+            description={draftRestored ? '旧操作已停止，请重新打开单词本核对。' : '切换未完成，草稿仍保留在此页。'}
+            actions={
+              draftRestored ? <Link to="/books" target="_blank" rel="noopener noreferrer">在新页面重新打开单词本</Link> :
+              <div className={styles.form}>
+                <Button busy={checkingTarget} onClick={() => void recoverDraft(displayedBookId)}>
+                  返回原目标并保留草稿
+                </Button>
+                <Button variant="secondary" disabled={checkingTarget}
+                  onClick={() => setPickerEpoch(pageEpochRef.current)}>重新选择目标词本</Button>
+                {draftError && <InlineMessage tone="error">{draftError}</InlineMessage>}
+              </div>
+            }
+          />
+        </div>
+        <WordbookPicker
+          open={pickerEpoch !== null}
+          title="重新选择目标词本"
+          allowCreate={false}
+          onSelect={book => recoverDraft(book.id)}
+          onClose={() => { if (pickerCurrent()) setPickerEpoch(null); }}
+        />
+      </>
+    );
   }
 
   return (
@@ -1520,6 +1682,9 @@ export function ImportPage() {
                   </>
                 )}
 
+                {draftCheck && draftCheck.bookId === targetBook.id && draftCheck.tab === tab && draftCheck.input === draftInput && (
+                  <RecoveredDraftPreview draft={draftCheck} />
+                )}
                 <Button
                   type="submit"
                   fullWidth
