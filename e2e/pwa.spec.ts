@@ -97,11 +97,34 @@ test('应用已缓存但词典未完成时提示联网并续传', async ({ pages
   expect(pages.requests).not.toContain('/WoldFlowr/dict/shard-001.json');
 });
 
-test('候选更新可推迟，确认后只刷新确认页并保留真实学习数据', async ({ pages, page, context }) => {
+test('候选更新可推迟，确认后只刷新确认页并保留真实学习数据', async ({ pages, page, context }, testInfo) => {
   pages.dictionary = buildRealDictFixture();
   await page.clock.setFixedTime(new Date('2026-12-09T12:00:00'));
   await page.goto(pages.url + '#/settings?panel=all');
-  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  // Worker fetches do not all appear in WebKit's page network trace.
+  // Collect the server log and worker state only after failure. Preserve the original assertion.
+  try {
+    await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  } catch (error) {
+    const requests = [...pages.requests];
+    const worker = await page.evaluate(async () => {
+      const container = navigator.serviceWorker;
+      const registration = await container.getRegistration();
+      return {
+        url: location.href,
+        scope: registration?.scope,
+        installing: registration?.installing?.state,
+        waiting: registration?.waiting?.state,
+        active: registration?.active?.state,
+        controller: container.controller?.state,
+        caches: await caches.keys(),
+      };
+    }).catch(reason => ({ diagnosticError: String(reason) }));
+    await testInfo.attach('offline-startup', {
+      body: JSON.stringify({ requests, worker }, null, 2), contentType: 'application/json',
+    });
+    throw error;
+  }
   await page.goto(pages.url + '#/');
   await createBook(page);
   await page.goto(pages.url + '#/word/word%3Av1%3Aabandon');
