@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } 
 import { useWordbooks } from '../hooks/useWordbooks';
 import { useDataGeneration } from '../hooks/useDataGeneration';
 import { trackAppWrite } from '../lib/app-writes';
+import type { DataGeneration } from '../services/data-generation';
 import { createWordbook } from '../services/wordbooks';
 import type { Wordbook, WordbookId } from '../types';
 import { Button } from './Button';
@@ -24,6 +25,7 @@ export function WordbookPicker({
   emptyHint = '还没有可选的单词本，请在下方新建。',
   allowCreate = true,
   footerAction,
+  onCreated,
   onSelect,
   onClose,
 }: {
@@ -35,6 +37,8 @@ export function WordbookPicker({
   emptyHint?: string;
   allowCreate?: boolean;
   footerAction?: ReactNode;
+  /** Optional owner of post-commit refresh, selection and recovery (import only). */
+  onCreated?: (book: Wordbook, generation: DataGeneration) => Promise<void>;
   onSelect: (book: Wordbook) => void | Promise<void>;
   onClose: () => void;
 }) {
@@ -132,6 +136,11 @@ export function WordbookPicker({
     setError(null);
     try {
       const created = await createWordbook(trimmed, generation);
+      if (onCreated) {
+        if (aliveRef.current) setNewName('');
+        await onCreated(created, generation);
+        return;
+      }
       await refresh();
       if (aliveRef.current) {
         setNewName('');

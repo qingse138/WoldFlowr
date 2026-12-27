@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { formatCount, formatDuration } from '../components/format';
@@ -25,7 +25,10 @@ import {
 } from './statistics-utils';
 import styles from './StatisticsPage.module.css';
 
+export type TrendPosition = { windowKey: string; width: number; left: number };
+
 export interface StatisticsOverviewProps {
+  trendPosition?: RefObject<TrendPosition | null>;
   data: LearningStatisticsSnapshot;
   metric: StatisticsMetric;
   onMetricChange: (metric: StatisticsMetric) => void;
@@ -40,6 +43,7 @@ export interface StatisticsOverviewProps {
 }
 
 export function StatisticsOverview({
+  trendPosition,
   data,
   metric,
   onMetricChange,
@@ -73,18 +77,41 @@ export function StatisticsOverview({
     });
   }, []);
 
-  useEffect(() => {
+  const windowKey = `${windowData.start}/${windowData.end}/${selected.studyDate}`;
+  useLayoutEffect(() => {
     const node = chartRef.current;
     if (!node) return;
-    if (!selectedDate) {
-      node.scrollLeft = node.scrollWidth;
+    let width = node.clientWidth;
+    function revealSelection(chart: HTMLDivElement) {
+      if (!chart.clientWidth || chart.scrollWidth <= chart.clientWidth) return;
+      const bar = chart.querySelector('button[aria-pressed="true"]');
+      if (!bar) return;
+      const left = chart.getBoundingClientRect().left + chart.clientLeft;
+      const right = left + chart.clientWidth;
+      const bounds = bar.getBoundingClientRect();
+      if (bounds.left < left || bounds.right > right) {
+        chart.scrollLeft += (bounds.left + bounds.right - left - right) / 2;
+      }
+    }
+    const saved = trendPosition?.current;
+    if (saved?.windowKey === windowKey && saved.width === width) {
+      if (node.scrollLeft !== saved.left) node.scrollLeft = saved.left;
+    } else {
+      revealSelection(node);
     }
     updateScrollCue();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(updateScrollCue);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [history.range, history.through, pageOffset, selectedDate, updateScrollCue]);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+      if (width === node.clientWidth) return;
+      width = node.clientWidth;
+      revealSelection(node);
+      updateScrollCue();
+    });
+    observer?.observe(node);
+    return () => {
+      observer?.disconnect();
+      if (trendPosition) trendPosition.current = { windowKey, width, left: node.scrollLeft };
+    };
+  }, [windowKey, trendPosition, updateScrollCue]);
 
   const points = summaries.map(day => {
     switch (metric) {

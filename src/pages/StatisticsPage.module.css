@@ -47,6 +47,30 @@
   width: 100%;
 }
 
+.readBody {
+  display: grid;
+  min-width: 0;
+  overflow-anchor: none;
+}
+
+.readContent,
+.readFeedback {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.readContent[inert] {
+  visibility: hidden;
+}
+
+.readFeedback {
+  position: sticky;
+  top: calc(var(--safe-top) + 64px);
+  align-self: start;
+  display: grid;
+  gap: var(--space-3);
+}
+
 .statusMessage {
   color: var(--text-2);
   font-size: var(--text-subhead);

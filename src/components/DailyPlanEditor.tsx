@@ -58,7 +58,7 @@ type FieldDraft = {
 
 type DraftMap = Partial<Record<PlanField, FieldDraft>>;
 
-type SaveFeedback = {
+type SaveFeedback = { kind: 'info'; verified: CommittedPlan } | {
   kind: 'info' | 'partial' | 'error';
   message: string;
   savedFields?: PlanField[];
@@ -76,6 +76,22 @@ type SavedBadge = {
 };
 
 type SavedBadgeMap = Partial<Record<PlanField, SavedBadge>>;
+
+type CommittedPlan = {
+  studyDate: StudyDate;
+  values: Partial<Record<PlanField, number>>;
+};
+
+function verificationMessage(commit: CommittedPlan, latest: PlanSnapshot): string {
+  if (commit.studyDate !== latest.studyDate) {
+    return `${commit.studyDate} 的提交已完成。当前已进入新学习日（${latest.studyDate}），显示的是新学习日的计划（未重复提交）。`;
+  }
+  const submitted = FIELD_ORDER.filter(key => commit.values[key] !== undefined);
+  const changed = submitted.filter(key => commit.values[key] !== latest.targets[key]);
+  if (!changed.length) return '已重新核对最新计划，刚才提交的修改已生效（未重复提交）。';
+  const scope = changed.length === submitted.length ? '全部' : '部分';
+  return `此前提交已完成。${scope}提交项（${formatFieldNames(changed)}）已变更，当前显示最新计划（未重复提交）。`;
+}
 
 type RefreshResult =
   | { status: 'ok'; snapshot: PlanSnapshot }
@@ -132,7 +148,7 @@ export function DailyPlanEditor({
   const aliveRef = useRef(true);
   const hasPartialSavedRef = useRef(false);
   const generationBlockedRef = useRef(false);
-  const pendingPostCommitVerifyRef = useRef(false);
+  const pendingPostCommitVerifyRef = useRef<CommittedPlan | null>(null);
   const onPartialSavedRef = useRef(onPartialSaved);
   onPartialSavedRef.current = onPartialSaved;
   const focusedInitialRef = useRef(false);
@@ -157,7 +173,7 @@ export function DailyPlanEditor({
   // Highest-priority terminal state once generation drift is detected.
   const enterGenerationBlocked = useCallback((hadPriorCommit: boolean) => {
     generationBlockedRef.current = true;
-    pendingPostCommitVerifyRef.current = false;
+    pendingPostCommitVerifyRef.current = null;
     if (!aliveRef.current) return;
     setGenerationBlocked(true);
     setPendingPostCommitVerify(false);
@@ -192,11 +208,13 @@ export function DailyPlanEditor({
           getDailyRecallPlan(),
           getDailySpellingPlan(),
         ]);
+        if (nextSpelling.generation !== expectedGeneration) {
+          throw new DataGenerationError('generation-changed');
+        }
         const liveGeneration = await getDataGeneration();
         if (!aliveRef.current || id !== sequenceRef.current) return { status: 'stale' };
         if (
           generationBlockedRef.current ||
-          nextSpelling.generation !== expectedGeneration ||
           liveGeneration !== expectedGeneration
         ) {
           throw new DataGenerationError('generation-changed');
@@ -241,19 +259,17 @@ export function DailyPlanEditor({
         });
         // If we were waiting to verify an already-committed save after a transient generation-read error (NEW-P3-1),
         // confirm the latest read-only snapshot without re-submitting any writes.
-        if (pendingPostCommitVerifyRef.current) {
-          pendingPostCommitVerifyRef.current = false;
+        const pending = pendingPostCommitVerifyRef.current;
+        if (pending) {
+          pendingPostCommitVerifyRef.current = null;
           setPendingPostCommitVerify(false);
           onPartialSavedRef.current?.();
-          setFeedback({
-            kind: 'info',
-            message: '已重新核对最新计划，刚才提交的修改已生效（未重复提交）。',
-          });
+          setFeedback({ kind: 'info', verified: pending });
         }
         return { status: 'ok', snapshot: nextSnapshot };
       } catch (error) {
         if (!aliveRef.current || id !== sequenceRef.current) return { status: 'stale' };
-        if (error instanceof DataGenerationError || generationBlockedRef.current) {
+        if ((error instanceof DataGenerationError && error.code === 'generation-changed') || generationBlockedRef.current) {
           enterGenerationBlocked(hasPartialSavedRef.current);
           return { status: 'generation-changed' };
         }
@@ -457,7 +473,8 @@ export function DailyPlanEditor({
 
     const expectedStudyDate = snapshot.studyDate;
     const savedInThisAttempt: PlanField[] = [];
-    const committedValues: Partial<Record<PlanField, number>> = {};
+    const committedValues: CommittedPlan['values'] = {};
+    let committedDay = expectedStudyDate;
     const failedFields: PlanField[] = [];
     let committedRecallResult: DailyRecallPlan | null = null;
     let failureError: unknown = null;
@@ -472,6 +489,7 @@ export function DailyPlanEditor({
             expectedGeneration,
           );
           savedInThisAttempt.push(...recallFieldsToSave);
+          committedDay = committedRecallResult.studyDate;
           for (const key of recallFieldsToSave) {
             committedValues[key] =
               key === 'newWordTarget'
@@ -490,9 +508,10 @@ export function DailyPlanEditor({
 
       if (failureError === null && spellingToSave !== null) {
         try {
-          await updateDailySpellingPlan(spellingToSave, expectedStudyDate, expectedGeneration);
+          const result = await updateDailySpellingPlan(spellingToSave, expectedStudyDate, expectedGeneration);
+          committedDay = result.studyDate;
           savedInThisAttempt.push('spellingTarget');
-          committedValues.spellingTarget = spellingToSave;
+          committedValues.spellingTarget = result.spellingTarget;
           hasPartialSavedRef.current = true;
         } catch (error) {
           failureError = error;
@@ -513,12 +532,12 @@ export function DailyPlanEditor({
           }
         } catch (verifyError) {
           if (!aliveRef.current) return;
-          if (generationBlockedRef.current) {
+          if (generationBlockedRef.current || (verifyError instanceof DataGenerationError && verifyError.code === 'generation-changed')) {
             enterGenerationBlocked(true);
             return;
           }
           // Do NOT call onSaved() with unverified status; clear committed drafts to prevent re-submitting writes.
-          pendingPostCommitVerifyRef.current = true;
+          pendingPostCommitVerifyRef.current = { studyDate: committedDay, values: committedValues };
           setPendingPostCommitVerify(true);
           setDrafts({});
           setRecentlySaved({});
@@ -702,6 +721,10 @@ export function DailyPlanEditor({
   });
 
   const studyDateLabel = generationBlocked ? null : (snapshot?.studyDate ?? recall?.studyDate ?? null);
+  // Foreground refresh can replace the snapshot again while this dialog remains open.
+  const feedbackText = feedback && 'verified' in feedback
+    ? snapshot && !readError ? verificationMessage(feedback.verified, snapshot) : null
+    : feedback?.message;
   const hasDrafts = Object.keys(drafts).length > 0;
   const submitDisabled = !snapshot || Boolean(readError) || generationBlocked || pendingPostCommitVerify || busy;
 
@@ -753,7 +776,7 @@ export function DailyPlanEditor({
           </div>
         )}
 
-        {feedback && (
+        {feedback && feedbackText && (
           <div
             className={
               feedback.kind === 'info'
@@ -764,7 +787,7 @@ export function DailyPlanEditor({
             }
             role={feedback.kind === 'info' ? 'status' : 'alert'}
           >
-            <span>{feedback.message}</span>
+            <span>{feedbackText}</span>
           </div>
         )}
 
