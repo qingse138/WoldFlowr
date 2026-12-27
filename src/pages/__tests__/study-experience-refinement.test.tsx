@@ -19,6 +19,7 @@ import {
 } from '../../services/backup';
 import {
   getConsolidationCandidates,
+  rateConsolidation,
   startConsolidationSession,
 } from '../../services/consolidation-sessions';
 import { getDataGeneration } from '../../services/data-generation';
@@ -619,12 +620,30 @@ describe('阶段五第四批：背诵、拼写与今日巩固体验完善回归�
     expect(within(cPanel).queryByText(/苹果/)).toBeNull();
     expect(within(cPanel).queryByText(/香蕉/)).toBeNull();
 
-    // 完成 2 词评分 -> 总结页展示统一「开始新一轮」「返回今日巩固」「返回首页」
+    const beforeScores = await snapshotAllUserTables();
+    const dictionary = await vi.importActual<typeof import('../../services/dictionary')>('../../services/dictionary');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const details = gate.then(() => dictionary.getWordDetails(banana));
+    interceptors.getWordDetailsOverride = id => id === banana ? details : null;
     await user.click(screen.getByRole('button', { name: '显示释义' }));
-    await user.click(screen.getByRole('button', { name: /^认识/ }));
+    await user.click(await screen.findByRole('button', { name: /^认识/ }));
     await screen.findByRole('heading', { name: 'banana' });
     await user.click(screen.getByRole('button', { name: '显示释义' }));
-    await user.click(screen.getByRole('button', { name: /熟练/ }));
+    expect(screen.queryByRole('button', { name: /熟练/ })).toBeNull();
+    const meaning = within(screen.getByRole('region', { name: '词条释义' }));
+    expect(meaning.getByText('正在加载释义…')).toBeTruthy();
+    expect(meaning.queryByText(/香蕉/)).toBeNull();
+    expect(await db.consolidationRatings.count()).toBe(1);
+    await act(async () => {
+      release();
+      await details;
+    });
+    await meaning.findByText(/香蕉/);
+    const proficient = await screen.findByRole('button', { name: /熟练/ });
+    expect(screen.getByRole('heading', { name: 'banana' })).toBeTruthy();
+    expect(meaning.queryByText(/苹果/)).toBeNull();
+    await user.click(proficient);
 
     await screen.findByText('巩固练习总结');
     expect(screen.getByRole('button', { name: '开始新一轮' })).toBeTruthy();
@@ -636,6 +655,58 @@ describe('阶段五第四批：背诵、拼写与今日巩固体验完善回归�
     expect(await db.recallReviews.toArray()).toEqual(recallReviewsBefore);
     expect(await db.spellingCards.count()).toBe(0);
     expect(await db.consolidationRatings.count()).toBe(2);
+    const afterScores = await snapshotAllUserTables();
+    expect(afterScores).toEqual({
+      ...beforeScores,
+      consolidationSessions: [expect.objectContaining({ id: round.session.id })],
+      consolidationRatings: expect.arrayContaining([
+        expect.objectContaining({ wordId: apple, sessionId: round.session.id, rating: 'Good' }),
+        expect.objectContaining({ wordId: banana, sessionId: round.session.id, rating: 'Easy' }),
+      ]),
+    });
+  });
+
+  it('巩固跨页换题后，上一题迟到的真实释义不覆盖当前卡片', async () => {
+    await seedDictionary(SAMPLE_WORDS);
+    const gen = await getDataGeneration();
+    const book = await createWordbook('换题', gen);
+    const apple = createWordId('apple');
+    const banana = createWordId('banana');
+    await addWordbookWords(book.id, [apple, banana], gen);
+    for (const wordId of [apple, banana]) {
+      const recall = await startRecallSession(book.id, undefined, gen);
+      expect(recall?.current?.wordId).toBe(wordId);
+      await rateRecall({ sessionId: recall!.session.id, operationId: recall!.current!.operationId, rating: 'Good' }, gen);
+    }
+    const { studyDate } = await getConsolidationCandidates();
+    const round = await startConsolidationSession(
+      { wordbookId: book.id, studyDate, selection: 'all', order: 'wordbook' }, gen,
+    );
+    expect(round?.current?.wordId).toBe(apple);
+    const old = await getWordDetails(apple);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; }).then(() => old);
+    interceptors.getWordDetailsOverride = id => id === apple ? held : null;
+    renderApp(consolidationRoundPath(round!.session.id));
+    fireEvent.click(await screen.findByRole('button', { name: '显示释义' }));
+    await screen.findByText('正在加载释义…');
+    await rateConsolidation({
+      sessionId: round!.session.id, operationId: round!.current!.operationId, rating: 'Good', activeDurationMs: 500,
+    }, gen);
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await screen.findByRole('heading', { name: 'banana' });
+    expect(screen.queryByRole('button', { name: /熟练/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '显示释义' }));
+    await screen.findByText(/香蕉/);
+    const before = await snapshotAllUserTables();
+    await act(async () => {
+      release();
+      await held;
+    });
+    expect(screen.getByRole('heading', { name: 'banana' })).toBeTruthy();
+    expect(within(screen.getByRole('region', { name: '词条释义' })).getByText(/香蕉/)).toBeTruthy();
+    expect(screen.queryByText(/苹果/)).toBeNull();
+    expect(await snapshotAllUserTables()).toEqual(before);
   });
 
   it('5b. 焦点位于原生按钮时空格不误触发翻面快捷键，且保存后无评分拼写总结正确区分无评分记录', async () => {

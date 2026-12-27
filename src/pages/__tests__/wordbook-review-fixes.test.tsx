@@ -375,6 +375,14 @@ describe('PR #19 独立审查定向修复回归测试', () => {
     const copyDialog = await screen.findByRole('dialog', { name: '复制到其他单词本' });
 
     await wordbooksService.removeWordbookWords(src.id, ['word:v1:apple']);
+    const beforeCopy = await snapshotAllUserTables();
+    const refreshGate = createDeferred<void>();
+    const list = learningWordListService.listLearningWords;
+    const refresh = vi.spyOn(learningWordListService, 'listLearningWords').mockImplementationOnce(async (...args) => {
+      const latest = await list(...args);
+      await refreshGate.promise;
+      return latest;
+    });
     await user.click(within(copyDialog).getByRole('option', { name: /缺失目标本/ }));
 
     expect(
@@ -384,8 +392,37 @@ describe('PR #19 独立审查定向修复回归测试', () => {
       'word:v1:banana',
     ]);
 
+    const afterCopy = await snapshotAllUserTables();
+    expect(afterCopy.tables.wordbookMembers).toHaveLength(beforeCopy.tables.wordbookMembers.length + 1);
+    expect(afterCopy).toEqual({
+      ...beforeCopy,
+      tables: {
+        ...beforeCopy.tables,
+        wordbookMembers: expect.arrayContaining([
+          ...beforeCopy.tables.wordbookMembers,
+          { wordbookId: dst.id, wordId: 'word:v1:banana', position: 0 },
+        ]),
+      },
+    });
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
+    const select = () => screen.getByRole('button', { name: '选择' }) as HTMLButtonElement;
+    expect(select().disabled).toBe(true);
+    expect(screen.queryByRole('checkbox', { name: /banana/ })).toBeNull();
+    await act(async () => {
+      refreshGate.resolve();
+      await refresh.mock.results[0].value;
+    });
+    refresh.mockRestore();
+    await waitFor(() => {
+      expect(screen.queryByText('apple')).toBeNull();
+      expect(select().disabled).toBe(false);
+    });
+
     // Case 2: Move with missing > 0 (banana removed in another tab right before confirm move)
-    await user.click(screen.getByRole('button', { name: '选择' }));
+    expect(await snapshotAllUserTables()).toEqual(afterCopy);
+    await user.click(select());
+    const controls = await screen.findByRole('region', { name: '批量选择控制' });
+    expect(within(controls).getByText('已选 0')).toBeTruthy();
     await user.click(screen.getByRole('checkbox', { name: /banana/ }));
     await user.click(screen.getByRole('checkbox', { name: /cherry/ }));
     await user.click(screen.getByRole('button', { name: '移动到…' }));
