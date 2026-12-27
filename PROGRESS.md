@@ -4,6 +4,8 @@
 
 ### 阶段五 8D-2a 测试稳定性与 8B 覆盖
 
+- **[Draft PR #31](https://github.com/qingse138/WoldFlowr/pull/31) 补充修复**。首次 [CI](https://github.com/qingse138/WoldFlowr/actions/runs/52117820618) 在 T-1 A 先完成分支失败（698/699，构建未执行），Chromium 163 通过、13 跳过。独立挂起上个用例词典清单复现跨用例写保护。现在逐例等待已启动的真实词典初始化，新增卸载后延续保护的永久回归。五文件五轮各 58/58，完整第 19 至 28 轮各 700/700（原 688 项，净增 12 项），构建通过。详见[首次 CI 与补充反例](docs/phase5-ui.md#pr-31-首次-ci-与-t-1-补充修复)。未手动重跑 CI。
+
 - [PR #30](https://github.com/qingse138/WoldFlowr/pull/30) 已合并，8D-1 验收结束。已核实 main `2e77a4a135e0a839e3de354a2b3bc2bfbfbaa98c` 的 [CI](https://github.com/qingse138/WoldFlowr/actions/runs/52085701486) 与 [Pages](https://github.com/qingse138/WoldFlowr/actions/runs/52085701483) 成功。8D-2a 分支 `ag/phase5-test-stability` 待独立审查，不合并。
 - `da57a51` 在真实服务外层控制异步结算，区分放弃事务与外围写保护、分享与按钮提交、重试旧提示与代次核验、复制成功与列表刷新、巩固翻面与释义就绪。五项旧判断受控反例均失败，修正后五文件双时区五轮各 57/57。
 - `e206b5f` 等设置持久化检查完成再采样几何，保留滚动、焦点、历史与路由断言。WebKit SR-6/7/8 连续 5/5。候选更新只添加失败附件，保留首次超时。`7f76c55` 补充错词重练、提示和反馈、同词重复评分、切词乱序与前台刷新、NOTE_CHANGED 事务冲突、失败导入残留、离线新页、代次拒绝和局部重读。8B 最终三轮各 19/19。[CE-1 至 CE-16 逐项矩阵](docs/phase5-ui.md#t-8-逐项审计)列出用例名、文件与行号、原断言和本批补充。

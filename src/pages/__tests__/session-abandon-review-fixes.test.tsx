@@ -24,6 +24,7 @@ import {
   startConsolidationSession,
 } from '../../services/consolidation-sessions';
 import { DataGenerationError, readDataGeneration } from '../../services/data-generation';
+import { initializeDictionary } from '../../services/dictionary-init';
 import { saveCustomWord } from '../../services/dictionary';
 import { rateRecall, startSelectedRecallSession } from '../../services/recall-sessions';
 import * as sessionAbandonService from '../../services/session-abandon';
@@ -47,6 +48,13 @@ import { ConsolidationPage } from '../ConsolidationPage';
 import { ConsolidationRoundPage } from '../ConsolidationRoundPage';
 import { SpellingPage } from '../SpellingPage';
 import { SpellingRoundPage } from '../SpellingRoundPage';
+
+// DictionaryProvider captures initializeDictionary at module load, before a per-test spy can attach.
+// Keep the real initializer and record its promises so unmount cannot leak work into the next case.
+vi.mock('../../services/dictionary-init', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../services/dictionary-init')>();
+  return { ...actual, initializeDictionary: vi.fn(actual.initializeDictionary) };
+});
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -222,11 +230,18 @@ describe('PR #29 Independent Review Fixes (P1-1 A1–A12, P2-1 B1–B8, P3-1 C1�
     await resetDb();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
-    vi.restoreAllMocks();
-    vi.useRealTimers();
-    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    const initializer = vi.mocked(initializeDictionary);
+    try {
+      // trackAppWrite registered its continuation first. Await only actual calls from this case.
+      await Promise.all(initializer.mock.results.map(result => result.value));
+    } finally {
+      initializer.mockClear();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    }
   });
 
   // =========================================================================
@@ -727,6 +742,23 @@ describe('PR #29 Independent Review Fixes (P1-1 A1–A12, P2-1 B1–B8, P3-1 C1�
   // GROUP B: P2-1 — AbandonSessionSheet controlled target switching isolation
   // =========================================================================
 
+  it('卸载词典后真实清单请求仍持有写保护，初始化结算才释放', async () => {
+    const manifest = deferred<Response>();
+    const fetchManifest = vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(manifest.promise);
+    const provider = render(<DictionaryProvider><span>词典</span></DictionaryProvider>);
+    try {
+      await waitFor(() => expect(fetchManifest).toHaveBeenCalledTimes(1));
+      expect(String(fetchManifest.mock.calls[0][0])).toContain('manifest.json');
+      provider.unmount();
+      expect(hasAppWrites()).toBe(true);
+      expect(initializeDictionary).toHaveBeenCalledTimes(1);
+    } finally {
+      manifest.resolve(new Response(null, { status: 404 }));
+    }
+    await expect(vi.mocked(initializeDictionary).mock.results[0].value).resolves.toMatchObject({ status: 'failed' });
+    expect(hasAppWrites()).toBe(false);
+  });
+
   it.each(['A first', 'B first', 'A rejects'] as const)('B1, B2, B4, B7, B8: A→B write isolation (%s)', async order => {
     const { bookA, apple, banana, today } = await seedTwoBooksWithSpellingAndConsolidation();
     vi.setSystemTime(new Date(2026, 11, 25, 10, 2, 0));
@@ -760,6 +792,7 @@ describe('PR #29 Independent Review Fixes (P1-1 A1–A12, P2-1 B1–B8, P3-1 C1�
 
     const gateA = deferred<void>();
     const beforeWrites = await snapshotDb();
+    expect(hasAppWrites()).toBe(false);
     const submitA = deferred<void>();
     const committedA = deferred<void>();
     const gateB = deferred<void>();
