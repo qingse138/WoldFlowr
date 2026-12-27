@@ -7,6 +7,8 @@ import { NavBar } from '../components/NavBar';
 import { PageTools } from '../components/PageTools';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { useStudyRefresh } from '../hooks/useStudyRefresh';
+import { useSettings } from '../hooks/useSettings';
+import { studyDateAt } from '../lib/study-day';
 import {
   subscribeLearningStatistics,
   type LearningStatisticsSnapshot,
@@ -276,7 +278,12 @@ function StatisticsRead({
   const [revision, setRevision] = useState(0);
   const context = useLocation().key + (isWide ? ':wide' : ':narrow');
   const body = useRef<HTMLDivElement>(null);
-  const pending = useRef(false);
+  const { settings } = useSettings();
+  const boundary = useRef(settings?.dayBoundaryMinutes);
+  useLayoutEffect(() => {
+    boundary.current = settings?.dayBoundaryMinutes;
+  }, [settings?.dayBoundaryMinutes]);
+  const reads = useRef({ revision: 0, demand: 0, pending: false });
   const focus = useRef<HTMLElement | null>(null);
   const [layout, setLayout] = useState<{ context: string; height: number } | null>(null);
   // A read error or opening a narrow detail view unmounts the chart.
@@ -294,15 +301,17 @@ function StatisticsRead({
     [],
   );
   const refresh = useCallback(() => {
-    if (pending.current) return;
-    pending.current = true;
+    const state = reads.current;
+    state.demand++;
+    if (state.pending) return;
+    state.pending = true;
     const node = body.current;
     if (node) {
       setLayout({ context: node.dataset.context!, height: node.getBoundingClientRect().height });
       const active = document.activeElement;
       focus.current = active instanceof HTMLElement && node.contains(active) ? active : null;
     }
-    setRevision(value => value + 1);
+    setRevision(++state.revision);
   }, []);
   useStudyRefresh(refresh);
 
@@ -313,15 +322,30 @@ function StatisticsRead({
 
   useEffect(() => {
     if (revision === 0) return;
+    const state = reads.current;
+    const startedAtDemand = state.demand;
+    const startedOn = studyDateAt(undefined, boundary.current);
     let active = true;
+    function settle(result: ReadResult) {
+      if (!active || revision !== state.revision) return;
+      // liveQuery covers same-day mutations. An abort may have observed no tables,
+      // and advancing the study day does not itself invalidate an IndexedDB read.
+      const requestedAgain = state.pending && state.demand > startedAtDemand;
+      const today = studyDateAt(undefined, boundary.current);
+      const staleDay = result.state === 'ready' && result.data.studyDate !== today &&
+        (requestedAgain || startedOn !== today);
+      if (staleDay || (requestedAgain && result.state === 'error')) {
+        state.pending = true;
+        setRevision(++state.revision);
+        return;
+      }
+      state.pending = false;
+      setResult(result);
+    }
     const stop = subscribeLearningStatistics(
       range,
-      data => {
-        if (active) setResult({ revision, state: 'ready', data });
-      },
-      () => {
-        if (active) setResult({ revision, state: 'error' });
-      },
+      data => settle({ revision, state: 'ready', data }),
+      () => settle({ revision, state: 'error' }),
     );
     return () => {
       active = false;
@@ -332,7 +356,6 @@ function StatisticsRead({
   const current = result?.revision === revision ? result : null;
   useLayoutEffect(() => {
     if (!current) return;
-    pending.current = false;
     const target = focus.current;
     focus.current = null;
     if (current.state === 'ready' && target?.isConnected && document.activeElement === document.body) {

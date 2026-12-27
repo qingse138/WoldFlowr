@@ -12,10 +12,13 @@ import { exportBackup, prepareRestore, restoreBackup, validateBackup } from '../
 import { getDataGeneration } from '../../services/data-generation';
 import * as dataGeneration from '../../services/data-generation';
 import * as learningStatistics from '../../services/learning-statistics';
-import { createWordbook, setActiveWordbook } from '../../services/wordbooks';
+import * as statisticsData from '../../services/statistics-data';
+import { createRecallSessionService } from '../../services/recall-sessions';
+import { updateSettings } from '../../services/settings';
+import { addWordbookWords, createWordbook, setActiveWordbook } from '../../services/wordbooks';
 import { StatisticsPage } from '../StatisticsPage';
 import { parseStatisticsRange, parseStatisticsView, VIEW_TITLES } from '../statistics-utils';
-import { resetDb } from './helpers';
+import { resetDb, seedDictionary } from './helpers';
 
 const FIXED_TIME = new Date(2028, 1, 29, 13, 0, 0);
 
@@ -776,5 +779,180 @@ describe('StatisticsPage 统计中心与四个独立子视图', () => {
     expect(scrollToSpy).toHaveBeenCalledWith(0, 210);
 
     expect(await readAllUserData()).toEqual(baseline);
+  });
+});
+
+
+describe('PR30 第二轮统计刷新', () => {
+  beforeEach(async () => {
+    await db.runtimeState.put({ id: 'generation', value: 0 });
+  });
+  // Observe subscriptions independently of actual snapshot reads (including liveQuery reruns).
+  async function monitor(url = '/statistics?range=90d') {
+    const query = vi.spyOn(statisticsData, 'readStatisticsSnapshot');
+    const subscribe = learningStatistics.subscribeLearningStatistics;
+    const read = dataGeneration.readDataGeneration;
+    let aborted = 0;
+    let failures = 0;
+    let active = 0;
+    let hold = false;
+    const deliveries: (() => void)[] = [];
+    vi.spyOn(dataGeneration, 'readDataGeneration').mockImplementation(async database => {
+      const tx = Dexie.currentTransaction;
+      const value = await read(database);
+      if (failures && tx?.mode === 'readonly' && tx.storeNames.includes('user4_recallReviews') &&
+          tx.storeNames.includes('user4_consolidationRatings')) {
+        failures--;
+        aborted++;
+        tx.abort();
+      }
+      return value;
+    });
+    function deliver(callback: () => void) {
+      if (hold) deliveries.push(callback);
+      else callback();
+    }
+    const sub = vi.spyOn(learningStatistics, 'subscribeLearningStatistics').mockImplementation(
+      (range, success, error) => {
+        active++;
+        const stop = subscribe(range, data => deliver(() => success(data)), reason => deliver(() => error(reason)));
+        return () => { active--; stop(); };
+      },
+    );
+    const view = renderStatistics([url]);
+    await waitForReady();
+    sub.mockClear();
+    query.mockClear();
+    const baseline = await readAllUserData();
+    function batch() {
+      act(() => {
+        window.dispatchEvent(new Event('focus'));
+        window.dispatchEvent(new Event('pageshow'));
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+    }
+    async function waitHeld() {
+      await waitFor(() => expect(deliveries.length).toBeGreaterThan(0));
+    }
+    async function start(aborts = 0) {
+      hold = true;
+      failures = aborts;
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      await waitHeld();
+      expect(screen.getByText('正在读取学习统计…')).toBeTruthy();
+      expect(await readAllUserData()).toEqual(baseline);
+    }
+    async function release(holdNext = false) {
+      hold = holdNext;
+      await act(async () => {
+        deliveries.shift()!();
+        // A successful subscription can already have queued a reactive snapshot.
+        if (!holdNext) for (const deliver of deliveries.splice(0)) deliver();
+      });
+      if (holdNext) await waitHeld();
+    }
+    async function check(subscriptions: number, queries: number, errors: number, expected = baseline) {
+      await act(async () => {});
+      expect(await readAllUserData()).toEqual(expected);
+      expect(sub).toHaveBeenCalledTimes(subscriptions);
+      expect(query).toHaveBeenCalledTimes(queries);
+      expect(aborted).toBe(errors);
+      expect(active).toBe(1);
+      expect(deliveries).toHaveLength(0);
+      view.unmount();
+      expect(active).toBe(0);
+      batch();
+      expect(query).toHaveBeenCalledTimes(queries);
+    }
+    return { start, release, batch, check, baseline, sub, query };
+  }
+
+  it.each([
+    ['RF-3 默认边界', 240, false, false],
+    ['RF-4 中止时跨日', 240, true, false],
+    ['RF-10 自定义边界', 375, false, false],
+    ['RF-11 显式历史日期', 240, false, true],
+  ] as const)('%s，按当前学习日受控补读', async (_, boundary, abort, historical) => {
+    await updateSettings({ dayBoundaryMinutes: boundary });
+    const at = (minute: number) => new Date(2028, 2, 1, 0, minute);
+    vi.mocked(clock.now).mockReturnValue(at(boundary - 1));
+    const test = await monitor('/statistics?range=90d' + (historical ? '&date=2028-02-15' : ''));
+    const initial = screen.getByTestId('location').textContent;
+    expect(screen.getByText(/2027-12-02 至 2028-02-29/)).toBeTruthy();
+    await test.start(abort ? 1 : 0);
+    vi.mocked(clock.now).mockReturnValue(at(boundary + 1));
+    test.batch();
+    await test.release(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('正在读取学习统计…')).toBeTruthy();
+    expect(document.querySelector('[inert][aria-hidden="true"]')).toBeTruthy();
+    await test.release();
+    await waitForReady();
+    expect(screen.getByText(/2027-12-03 至 2028-03-01/)).toBeTruthy();
+    expect(screen.getByRole('button', { pressed: true, name: historical ? /^2028-02-15 / : /^2028-03-01 / })).toBeTruthy();
+    expect(screen.getByTestId('location').textContent).toBe(initial);
+    await test.check(2, 2, abort ? 1 : 0);
+  });
+
+  it('RF-5/6/15 隐藏页不读，同日成功覆盖同批事件，卸载后无订阅', async () => {
+    const test = await monitor();
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    test.batch();
+    expect(test.sub).not.toHaveBeenCalled();
+    expect(test.query).not.toHaveBeenCalled();
+    hidden.mockRestore();
+    await test.start();
+    test.batch();
+    await test.release();
+    await waitForReady();
+    await test.check(1, 1, 0);
+  });
+
+  it.each([1, 2])('RF-7/8/15 %i 次失败无新需求即停止，手动恢复', async failures => {
+    const test = await monitor();
+    await test.start(failures);
+    if (failures === 2) {
+      test.batch();
+      await test.release(true);
+      expect(screen.queryByRole('alert')).toBeNull();
+    }
+    await test.release();
+    await waitForReady('error');
+    expect(test.query).toHaveBeenCalledTimes(failures);
+    expect(await readAllUserData()).toEqual(test.baseline);
+    await userEvent.setup().click(screen.getByRole('button', { name: '重试统计读取' }));
+    await waitForReady();
+    await test.check(failures + 1, failures + 1, failures);
+  });
+
+  it.each([0, 1, 2])('RF-1/2/9 真实评分，%i 次中止，分开计数订阅和查询', async failures => {
+    const { startRecallSession, rateRecall, getRecallSession } = createRecallSessionService(db, () => FIXED_TIME);
+    await seedDictionary([{ word: 'apple' }, { word: 'banana' }]);
+    const book = await createWordbook('评分');
+    await addWordbookWords(book.id, ['word:v1:apple', 'word:v1:banana']);
+    const session = await startRecallSession(book.id);
+    if (session?.state !== 'ready') throw new Error('Expected an active recall session');
+    const test = await monitor();
+    await test.start(failures);
+    const rate = (operationId: string) => rateRecall({ sessionId: session.session.id, operationId, rating: 'Easy' });
+    await rate(session.current.operationId);
+    const first = await readAllUserData();
+    expect(first.recallReviews).toMatchObject([{ studyDate: '2028-02-29' }]);
+    test.batch();
+    if (failures === 2) {
+      await test.release(true);
+      expect(await readAllUserData()).toEqual(first);
+      const next = await getRecallSession(session.session.id);
+      if (next.state !== 'ready') throw new Error('Expected second operation');
+      await rate(next.current.operationId);
+      test.batch();
+    }
+    const graded = await readAllUserData();
+    const count = failures === 2 ? 2 : 1;
+    expect(graded.recallReviews).toHaveLength(count);
+    await test.release();
+    await waitForReady();
+    await screen.findByText(new RegExp('新学 ' + count + ' 词 · 复习 0 词 · 拼写 0 词'));
+    await test.check(failures + 1, failures ? failures + 1 : 2, failures, graded);
   });
 });

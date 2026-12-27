@@ -1089,7 +1089,24 @@ test.describe('PR30 统计阅读位置', () => {
       const bar = trend(page).getByRole('button', { pressed: true });
       await bar.focus();
       const before = await positionTrend(page);
+      const probe = await bar.evaluateHandle(button => {
+        const section = button.closest('section')!;
+        const chart = button.parentElement!.getBoundingClientRect();
+        const other = Array.from(button.parentElement!.querySelectorAll('button[aria-pressed=false]'))
+          .map(node => node.getBoundingClientRect()).find(rect => rect.left >= chart.left && rect.right <= chart.right)!;
+        const state = { x: other.left + other.width / 2, y: other.top + other.height / 2, clicks: 0 };
+        section.addEventListener('click', () => { state.clicks++; });
+        return state;
+      });
       const id = await holdRefresh(page, 'focus');
+      const hidden = page.locator('[inert][aria-hidden=true] section[aria-label="学习趋势"]');
+      await expect(hidden).toHaveCount(1);
+      await expect(hidden).toBeHidden();
+      await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
+      await page.keyboard.press('Enter');
+      const point = await probe.jsonValue();
+      await page.mouse.click(point.x, point.y);
+      expect((await probe.jsonValue()).clicks).toBe(0);
       const during = await readingPosition(page);
       await releaseStatisticsRead(page, id);
       await expect(refresh(page)).toBeEnabled();
@@ -1103,6 +1120,15 @@ test.describe('PR30 统计阅读位置', () => {
       // Restore the selected column to the visible area for the next viewport.
       await bar.evaluate(node => node.scrollIntoView({ inline: 'nearest', block: 'center' }));
     }
+    const selected = trend(page).getByRole('button', { pressed: true });
+    await selected.focus();
+    await positionTrend(page);
+    const withFocus = await holdRefresh(page, 'focus');
+    await refresh(page).focus();
+    await expect(refresh(page)).toBeFocused();
+    await releaseStatisticsRead(page, withFocus);
+    await expect(refresh(page)).toBeEnabled();
+    await expect(refresh(page)).toBeFocused();
     await positionTrend(page);
     const id = await holdRefresh(page, 'focus');
     await page.setViewportSize({ width: 320, height: 568 });
@@ -1149,4 +1175,140 @@ test.describe('PR30 统计阅读位置', () => {
     expect(await page.evaluate(() => history.length)).toBe(detail.length);
     expect(await readLearningData(page)).toEqual(baseline);
   });
+});
+
+
+async function foregroundBatch(page: Page) {
+  await page.bringToFront();
+  await page.evaluate(() => {
+    if (document.hidden) throw new Error('Expected a foreground statistics page');
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('pageshow'));
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+}
+
+for (const scenario of ['RF-1', 'RF-2', 'RF-9'] as const) {
+  test('R2 ' + scenario + ' 在途跨页正式评分与前台事件收敛', async ({ page, pages, context }) => {
+    pages.dictionary = buildRealDictFixture();
+    const peer = await context.newPage();
+    await peer.clock.setFixedTime(fixedTime);
+    await peer.goto(pages.url + '#/settings?panel=all');
+    await expect(software(peer).getByText('可完整离线使用')).toBeVisible();
+    await openTabFromSettings(peer, '学习');
+    await createBook(peer);
+    await peer.goto(pages.url + '#/');
+    await installStatisticsReadControl(page);
+    await page.clock.setFixedTime(fixedTime);
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.bringToFront();
+    await page.goto(pages.url + '#/statistics?range=90d');
+    await expectCounts(page, 0, 0, 0);
+    const baseline = await readLearningData(page);
+    expect(Object.keys(baseline.stores)).toHaveLength(13);
+    const start = (await readStatisticsTrace(page)).length;
+    const before = await positionTrend(page);
+    const id = await holdRefresh(page, 'focus', scenario !== 'RF-2');
+    expect(await readingPosition(page)).toEqual(before);
+    expect(await readLearningData(page)).toEqual(baseline);
+    await rateFirstWord(peer);
+    let scored = await readLearningData(peer);
+    expect(scored.stores.recallReviews).toHaveLength(1);
+    await foregroundBatch(page);
+    if (scenario === 'RF-9') await armStatisticsRead(page, 'hold-abort');
+    await releaseStatisticsRead(page, id);
+    if (scenario === 'RF-9') {
+      const next = await waitForStatisticsRead(page, id, { range: '90d', outcome: 'abort' });
+      await expectLoading(page, '90d');
+      expect(await readLearningData(page)).toEqual(scored);
+      await peer.getByRole('button', { name: '显示释义' }).click();
+      await peer.getByRole('button', { name: /^熟练/ }).click();
+      await expect(peer.getByText('本轮学习完成')).toBeVisible();
+      scored = await readLearningData(peer);
+      expect(scored.stores.recallReviews).toHaveLength(2);
+      await foregroundBatch(page);
+      await releaseStatisticsRead(page, next.id);
+    }
+    await expect(refresh(page)).toBeEnabled();
+    console.log(scenario, 'after release', (await readStatisticsTrace(page)).slice(start),
+      await page.getByRole('alert').allTextContents());
+    await expectCounts(page, scenario === 'RF-9' ? 2 : 1, 0, 0);
+    const reads = (await readStatisticsTrace(page)).slice(start);
+    console.log(scenario, 'settled', JSON.stringify(reads));
+    if (scenario !== 'RF-2') {
+      expect(reads.map(r => r.outcome)).toEqual(scenario === 'RF-9'
+        ? ['abort', 'abort', 'complete'] : ['abort', 'complete']);
+    }
+    expect(await readLearningData(page)).toEqual(scored);
+  });
+}
+
+test('R2 RF-3 无写入跨越学习日，90 天窗口与默认高亮同步', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await installStatisticsReadControl(page);
+  await page.clock.setFixedTime(new Date(2028, 2, 1, 3, 59));
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const baseline = await readLearningData(page);
+  await page.goto(pages.url + '#/statistics?range=90d');
+  await expect(overview(page).getByText(/2027-12-02 至 2028-02-29/)).toBeVisible();
+  expect((await chartPosition(page, '2028-02-29')).visible).toBe(true);
+  const before = await positionTrend(page);
+  const start = (await readStatisticsTrace(page)).length;
+  const id = await holdRefresh(page, 'focus');
+  await page.clock.setFixedTime(new Date(2028, 2, 1, 4, 1));
+  await foregroundBatch(page);
+  expect(await readingPosition(page)).toEqual(before);
+  await releaseStatisticsRead(page, id);
+  await expect(refresh(page)).toBeEnabled();
+  console.log('RF-3', (await readStatisticsTrace(page)).slice(start), await overview(page).innerText());
+  await expect(overview(page).getByText(/2027-12-03 至 2028-03-01/)).toBeVisible();
+  expect((await chartPosition(page, '2028-03-01')).visible).toBe(true);
+  expect((await readStatisticsTrace(page)).slice(start).map(r => r.outcome)).toEqual(['complete', 'complete']);
+  expect(await readLearningData(page)).toEqual(baseline);
+});
+
+
+test('R2 RF-8/13/14/15 尾随重读保持布局、焦点隔离与用户滚动，失败后停止', async ({ page, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await installStatisticsReadControl(page);
+  await page.clock.setFixedTime(fixedTime);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(pages.url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  const baseline = await readLearningData(page);
+  await page.goto(pages.url + '#/statistics?range=90d');
+  await expectCounts(page, 0, 0, 0);
+  for (const abort of [false, true]) {
+    const selected = trend(page).getByRole('button', { pressed: true });
+    await selected.focus();
+    const before = await positionTrend(page);
+    const start = (await readStatisticsTrace(page)).length;
+    const id = await holdRefresh(page, 'focus', true);
+    await foregroundBatch(page);
+    await armStatisticsRead(page, abort ? 'hold-abort' : 'hold-complete');
+    await releaseStatisticsRead(page, id);
+    const tail = await waitForStatisticsRead(page, id, { range: '90d', outcome: abort ? 'abort' : 'complete' });
+    await expectLoading(page, '90d');
+    await expect(page.locator('[inert][aria-hidden=true] section[aria-label="学习趋势"]')).toHaveCount(1);
+    await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    expect(await readingPosition(page)).toEqual({ ...before, focus: 'BODY' });
+    await page.keyboard.press('End');
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(before.height - 568);
+    const during = await readingPosition(page);
+    await releaseStatisticsRead(page, tail.id);
+    if (abort) {
+      await expectReadError(page);
+      await expect(page.getByRole('alert')).toBeInViewport();
+      expect(await readStatisticsTrace(page)).toHaveLength(start + 2);
+      await page.getByRole('button', { name: '重试统计读取' }).click();
+    }
+    await expectCounts(page, 0, 0, 0);
+    const after = await readingPosition(page);
+    console.log('RF-13', abort, JSON.stringify({ before, during, after }));
+    expect(after).toEqual({ ...during, focus: abort ? 'BODY' : before.focus });
+    expect(await readStatisticsTrace(page)).toHaveLength(start + (abort ? 3 : 2));
+    expect(await readLearningData(page)).toEqual(baseline);
+  }
 });
