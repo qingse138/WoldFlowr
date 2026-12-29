@@ -6,6 +6,19 @@ import { createWordId, getWordSpelling, matchWordId, normalizeWordForMatch } fro
 import type { LearningSession, WordbookId, WordId } from '../types';
 import { DataGenerationError, readDataGeneration, type DataGeneration } from './data-generation';
 import { wordIdentityTables } from './dictionary-data';
+import {
+  buildAsciiCaseTrie,
+  buildHalfOpenWordIdKeyRange,
+  buildMergedWordIdPrefixRanges,
+  classifyNonAsciiKeys,
+  compareText,
+  IS_ASCII,
+  isAtOrPastRangeUpper,
+  nextAsciiCasingInTrie,
+  WORD_ID_PREFIX,
+  type AsciiCaseTrie,
+  type WordIdPrefixRange,
+} from './import-draft-preview-helpers';
 import { cleanImportSpellings, WordImportError } from './word-import';
 import { requireWordbook, WordbookError } from './wordbook-data';
 
@@ -48,10 +61,16 @@ export interface ImportDraftPreviewResult {
 
 const SMALL_KEY_LOOKUP_LIMIT = 32;
 const KEY_PAGE_SIZE = 4096;
-const WORD_ID_PREFIX = 'word:v1:';
-const WORD_ID_PREFIX_LEN = WORD_ID_PREFIX.length;
-const IS_ASCII = /^[\x00-\x7f]+$/;
-const IS_COMBINING_MARK = /\p{M}/u;
+/** Adaptive cursor-to-batch thresholds (unmatched a..z takes <=26 steps/table and stays 100% key-only cursor). */
+const CONSECUTIVE_HIT_SWITCH = 6;
+const TOTAL_HIT_SWITCH = 10;
+const MAX_ASCII_CURSOR_STEPS = 30;
+const MAX_NON_ASCII_CURSOR_STEPS = 24;
+const ADAPTIVE_BATCH_INITIAL = 1024;
+const ADAPTIVE_BATCH_MAX = 2048;
+const ADAPTIVE_MIN_MATCHED_TO_CONTINUE = 4;
+
+type RefSourceMode = 'pk' | 'nonUniqueIndex' | 'compound';
 
 function createAbortError(): Error {
   return new DOMException('The import draft preview was aborted.', 'AbortError');
@@ -63,136 +82,255 @@ function assertNotAborted(signal?: AbortSignal): void {
   }
 }
 
-function compareText(left: string, right: string): number {
-  return left < right ? -1 : Number(left > right);
-}
-
 /**
- * Compute the lexicographically smallest ASCII case-variant of `lowerNeedle`
- * that is strictly greater than `key`, or `null` if no such variant exists.
- * Both `upperNeedle` and `lowerNeedle` keep the lowercase `word:v1:` prefix intact.
+ * Wrap a single native `IDBRequest` in a `Dexie.Promise` with immediate `AbortSignal` settlement
+ * and error-bubbling suppression so a rejected/aborted read never aborts a caller-owned outer transaction.
  */
-function nextAsciiCasing(key: string, upperNeedle: string, lowerNeedle: string): string | null {
-  const keyLen = key.length;
-  const needleLen = lowerNeedle.length;
-  const length = keyLen < needleLen ? keyLen : needleLen;
-  let lastUpperPos = -1;
+function awaitIdbRequest<T>(
+  createRequest: () => IDBRequest<T>,
+  errorMessage: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  assertNotAborted(signal);
+  return new Dexie.Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (value: T) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    };
+    const onAbort = () => finishReject(createAbortError());
+    signal?.addEventListener('abort', onAbort, { once: true });
 
-  for (let i = 0; i < length; i++) {
-    const kc = key.charCodeAt(i);
-    const uc = upperNeedle.charCodeAt(i);
-    const lc = lowerNeedle.charCodeAt(i);
-    if (kc === uc) {
-      if (uc < lc) lastUpperPos = i;
-      continue;
+    let req: IDBRequest<T>;
+    try {
+      req = createRequest();
+    } catch (err) {
+      finishReject(signal?.aborted ? createAbortError() : err);
+      return;
     }
-    if (kc === lc) {
-      continue;
-    }
-    if (kc < uc) {
-      return key.slice(0, i) + upperNeedle.slice(i);
-    }
-    if (kc < lc) {
-      return key.slice(0, i) + lowerNeedle[i] + upperNeedle.slice(i + 1);
-    }
-    if (lastUpperPos >= 0) {
-      return key.slice(0, lastUpperPos) + lowerNeedle[lastUpperPos] + upperNeedle.slice(lastUpperPos + 1);
-    }
-    return null;
-  }
 
-  if (keyLen < needleLen) {
-    return key + upperNeedle.slice(keyLen);
-  }
-  if (lastUpperPos >= 0) {
-    return key.slice(0, lastUpperPos) + lowerNeedle[lastUpperPos] + upperNeedle.slice(lastUpperPos + 1);
-  }
-  return null;
-}
-
-/** Expand a short ASCII prefix (length 2..3) into all of its case combinations. */
-function expandAsciiPrefixCasings(prefix: string): string[] {
-  let out = [''];
-  for (let i = 0; i < prefix.length; i++) {
-    const lo = prefix[i].toLowerCase();
-    const hi = prefix[i].toUpperCase();
-    if (lo === hi) {
-      out = out.map((s) => s + lo);
-    } else {
-      const next: string[] = [];
-      for (const s of out) {
-        next.push(s + hi, s + lo);
+    req.onerror = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error(errorMessage)));
+    };
+    req.onsuccess = () => {
+      if (settled) return;
+      if (signal?.aborted) {
+        finishReject(createAbortError());
+        return;
       }
-      out = next;
-    }
-  }
-  return out;
+      finishResolve(req.result);
+    };
+  });
 }
 
 /**
- * Split non-ASCII normalized keys into:
- * - tightened short ASCII-prefix variants (for words like `café`, `naïve` where leading >=2 ASCII chars
- *   cannot combine with the following non-combining code point in NFC), and
- * - general keys that require `prepareCaseKeySearch` leading-character alternatives.
+ * Adaptive key-only lookup over a sorted lowercase index (`[version+normalizedWord]` or `normalizedWord`).
+ * - Sparse/low-hit path: single jumping key-only cursor skipping unrelated keys via `cursor.continue(nextKey)`.
+ * - Dense/high-hit path: switches to key-only `index.getAllKeys(range, batchSize)` (zero values deserialized)
+ *   with inclusive boundary overlap to guarantee zero lost duplicate-key variants across pages.
  */
-function classifyNonAsciiKeys(nonAsciiKeys: readonly string[]): {
-  tightPrefixes: string[];
-  generalKeys: string[];
-} {
-  const tightSet = new Set<string>();
-  const generalKeys: string[] = [];
-
-  for (const key of nonAsciiKeys) {
-    let asciiPrefixLen = 0;
-    while (asciiPrefixLen < key.length && key.charCodeAt(asciiPrefixLen) < 0x80) {
-      asciiPrefixLen++;
-    }
-    const nextChar = asciiPrefixLen < key.length ? String.fromCodePoint(key.codePointAt(asciiPrefixLen)!) : '';
-    const safeLen = IS_COMBINING_MARK.test(nextChar) ? asciiPrefixLen - 1 : asciiPrefixLen;
-    if (safeLen >= 2) {
-      const prefix = key.slice(0, Math.min(safeLen, 3));
-      for (const variant of expandAsciiPrefixCasings(prefix)) {
-        tightSet.add(variant);
-      }
-    } else {
-      generalKeys.push(key);
-    }
-  }
-
-  return { tightPrefixes: [...tightSet], generalKeys };
-}
-
-function buildMergedWordIdPrefixRanges(prefixes: readonly string[]): Array<[string, string]> {
-  const raw = [...new Set(prefixes)]
-    .filter(Boolean)
-    .map((p): [string, string] => [`${WORD_ID_PREFIX}${p}`, `${WORD_ID_PREFIX}${p}\uffff`])
-    .sort((a, b) => compareText(a[0], b[0]) || compareText(a[1], b[1]));
-  const merged: Array<[string, string]> = [];
-  for (const [low, high] of raw) {
-    const prev = merged[merged.length - 1];
-    if (prev && low <= prev[1]) {
-      if (high > prev[1]) prev[1] = high;
-    } else {
-      merged.push([low, high]);
-    }
-  }
-  return merged;
-}
-
-/**
- * Single jumping key-only cursor over a sorted lowercase index (`[version+normalizedWord]` or `normalizedWord`).
- * Skips all non-requested index keys via `cursor.continue(nextTarget)` and honors `AbortSignal` on every step.
- */
-function scanSortedNormalizedKeys(
+async function scanSortedNormalizedKeys(
   index: IDBIndex,
   sortedKeys: readonly string[],
+  keySet: ReadonlySet<string>,
   version: string | null,
   onMatch: (wordId: WordId) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (sortedKeys.length === 0) return Dexie.Promise.resolve();
+  if (sortedKeys.length === 0) return;
   assertNotAborted(signal);
 
+  const total = sortedKeys.length;
+  const lastKey = sortedKeys[total - 1];
+  let idx = 0;
+
+  while (idx < total) {
+    assertNotAborted(signal);
+
+    // Phase 1: key-only jumping cursor probe.
+    const probe = await new Dexie.Promise<{ done: boolean; resumeIdx: number }>((resolve, reject) => {
+      let settled = false;
+      const finishResolve = (result: { done: boolean; resumeIdx: number }) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve(result);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      };
+      const onAbort = () => finishReject(createAbortError());
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const range = version !== null
+        ? IDBKeyRange.bound([version, sortedKeys[idx]], [version, lastKey])
+        : IDBKeyRange.bound(sortedKeys[idx], lastKey);
+
+      let req: IDBRequest<IDBCursor | null>;
+      try {
+        req = index.openKeyCursor(range);
+      } catch (err) {
+        finishReject(signal?.aborted ? createAbortError() : err);
+        return;
+      }
+
+      let steps = 0;
+      let totalHits = 0;
+      let consecutiveHits = 0;
+
+      req.onerror = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('Normalized key scan failed.')));
+      };
+
+      req.onsuccess = () => {
+        if (settled) return;
+        if (signal?.aborted) {
+          finishReject(createAbortError());
+          return;
+        }
+        const cursor = req.result;
+        if (!cursor) {
+          finishResolve({ done: true, resumeIdx: total });
+          return;
+        }
+        const norm = version !== null ? (cursor.key as [string, string])[1] : (cursor.key as string);
+        while (idx < total && sortedKeys[idx] < norm) {
+          idx++;
+        }
+        if (idx >= total) {
+          finishResolve({ done: true, resumeIdx: total });
+          return;
+        }
+
+        steps++;
+        if (sortedKeys[idx] === norm) {
+          const wordId = version !== null
+            ? (cursor.primaryKey as [string, WordId])[1]
+            : (cursor.primaryKey as WordId);
+          onMatch(wordId);
+          totalHits++;
+          consecutiveHits++;
+          if (
+            consecutiveHits >= CONSECUTIVE_HIT_SWITCH ||
+            totalHits >= TOTAL_HIT_SWITCH ||
+            steps >= MAX_ASCII_CURSOR_STEPS
+          ) {
+            // Switch to key-only batched `getAllKeys` starting at `norm` (inclusive so sibling variants are kept).
+            finishResolve({ done: false, resumeIdx: idx });
+            return;
+          }
+          try {
+            cursor.continue();
+          } catch (err) {
+            finishReject(signal?.aborted ? createAbortError() : err);
+          }
+        } else {
+          consecutiveHits = 0;
+          if (steps >= MAX_ASCII_CURSOR_STEPS) {
+            finishResolve({ done: false, resumeIdx: idx });
+            return;
+          }
+          try {
+            cursor.continue(version !== null ? [version, sortedKeys[idx]] : sortedKeys[idx]);
+          } catch (err) {
+            finishReject(signal?.aborted ? createAbortError() : err);
+          }
+        }
+      };
+    });
+
+    if (probe.done) return;
+    idx = probe.resumeIdx;
+
+    // Phase 2: key-only bounded `getAllKeys` batching (zero dictionary/custom values deserialized).
+    let batchSize = ADAPTIVE_BATCH_INITIAL;
+    while (idx < total) {
+      assertNotAborted(signal);
+      const startNorm = sortedKeys[idx];
+      const range = version !== null
+        ? IDBKeyRange.bound([version, startNorm], [version, lastKey])
+        : IDBKeyRange.bound(startNorm, lastKey);
+
+      const primaryKeys = await awaitIdbRequest<IDBValidKey[]>(
+        () => index.getAllKeys(range, batchSize),
+        'Normalized batch key scan failed.',
+        signal,
+      );
+      assertNotAborted(signal);
+
+      if (primaryKeys.length === 0) return;
+
+      let firstNorm = '';
+      let lastNorm = '';
+      let matchedDistinct = 0;
+      let prevMatchedNorm = '';
+
+      for (let i = 0; i < primaryKeys.length; i++) {
+        const wordId = (version !== null ? (primaryKeys[i] as [string, WordId])[1] : primaryKeys[i]) as WordId;
+        const norm = normalizeWordForMatch(getWordSpelling(wordId));
+        if (i === 0) firstNorm = norm;
+        lastNorm = norm;
+        if (keySet.has(norm)) {
+          onMatch(wordId);
+          if (norm !== prevMatchedNorm) {
+            matchedDistinct++;
+            prevMatchedNorm = norm;
+          }
+        }
+      }
+
+      if (primaryKeys.length < batchSize) return;
+
+      // Guard against a hypothetical single normalized key having >= batchSize case variants:
+      // fall back to cursor without infinite loop.
+      if (lastNorm === firstNorm) {
+        await scanSingleNormalizedKeyCursor(index, lastNorm, version, onMatch, signal);
+        while (idx < total && sortedKeys[idx] <= lastNorm) {
+          idx++;
+        }
+        break;
+      }
+
+      // Advance `idx` to `lastNorm` (inclusive if present so any remaining variants of `lastNorm` are preserved,
+      // or directly to the next target > `lastNorm` skipping all non-matching dictionary words in between).
+      while (idx < total && sortedKeys[idx] < lastNorm) {
+        idx++;
+      }
+      if (idx >= total) return;
+
+      if (matchedDistinct < ADAPTIVE_MIN_MATCHED_TO_CONTINUE) {
+        // Sparse region: return to jumping key-only cursor at the next target.
+        break;
+      }
+      batchSize = matchedDistinct >= 32 ? ADAPTIVE_BATCH_MAX : ADAPTIVE_BATCH_INITIAL;
+    }
+  }
+}
+
+/** Fallback key-only cursor for a single normalized key with >= batchSize distinct case variants. */
+function scanSingleNormalizedKeyCursor(
+  index: IDBIndex,
+  normKey: string,
+  version: string | null,
+  onMatch: (wordId: WordId) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  assertNotAborted(signal);
   return new Dexie.Promise<void>((resolve, reject) => {
     let settled = false;
     const finishResolve = () => {
@@ -210,12 +348,7 @@ function scanSortedNormalizedKeys(
     const onAbort = () => finishReject(createAbortError());
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    const firstKey = sortedKeys[0];
-    const lastKey = sortedKeys[sortedKeys.length - 1];
-    const range = version !== null
-      ? IDBKeyRange.bound([version, firstKey], [version, lastKey])
-      : IDBKeyRange.bound(firstKey, lastKey);
-
+    const range = version !== null ? IDBKeyRange.only([version, normKey]) : IDBKeyRange.only(normKey);
     let req: IDBRequest<IDBCursor | null>;
     try {
       req = index.openKeyCursor(range);
@@ -224,15 +357,11 @@ function scanSortedNormalizedKeys(
       return;
     }
 
-    let idx = 0;
-    const total = sortedKeys.length;
-
     req.onerror = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('Normalized key scan failed.')));
+      finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('Single-key cursor scan failed.')));
     };
-
     req.onsuccess = () => {
       if (settled) return;
       if (signal?.aborted) {
@@ -244,24 +373,12 @@ function scanSortedNormalizedKeys(
         finishResolve();
         return;
       }
-      const norm = version !== null ? (cursor.key as [string, string])[1] : (cursor.key as string);
-      while (idx < total && sortedKeys[idx] < norm) {
-        idx++;
-      }
-      if (idx >= total) {
-        finishResolve();
-        return;
-      }
+      const wordId = version !== null
+        ? (cursor.primaryKey as [string, WordId])[1]
+        : (cursor.primaryKey as WordId);
+      onMatch(wordId);
       try {
-        if (sortedKeys[idx] === norm) {
-          const wordId = version !== null
-            ? (cursor.primaryKey as [string, WordId])[1]
-            : (cursor.primaryKey as WordId);
-          onMatch(wordId);
-          cursor.continue();
-        } else {
-          cursor.continue(version !== null ? [version, sortedKeys[idx]] : sortedKeys[idx]);
-        }
+        cursor.continue();
       } catch (err) {
         finishReject(signal?.aborted ? createAbortError() : err);
       }
@@ -270,230 +387,420 @@ function scanSortedNormalizedKeys(
 }
 
 /**
- * Single case-insensitive jumping key-only cursor for ASCII target keys over any `WordId` store or index
- * (primary key `wordId`, secondary index `wordId`, or compound index `[wordId+reviewedAt]`).
- * Jumps directly over unrelated WordIds AND over duplicate review/membership rows for the same WordId.
+ * Fetch a bounded batch of `WordId` values from a reference store/index within `range`.
+ * - `pk` (`wordNotes`, `recallCards`, `spellingCards`): 100% key-only `store.getAllKeys` (never reads note/card bodies).
+ * - `nonUniqueIndex` (`wordbookMembers.wordId`): 100% key-only `index.getAllKeys` (returns `[wordbookId, wordId]`).
+ * - `compound` (`recallReviews`/`spellingReviews` `[wordId+reviewedAt]`): bounded `index.getAll` extracting only `wordId`
+ *   (only reached after high-hit density triggers, because IndexedDB `getAllKeys` on a compound index only returns UUID primary keys).
  */
-function scanCaseInsensitiveAsciiWordIds(
+async function fetchRefWordIdBatch(
   source: IDBObjectStore | IDBIndex,
-  isCompound: boolean,
-  asciiNormKeys: readonly string[],
+  mode: RefSourceMode,
+  range: IDBKeyRange,
+  batchSize: number,
+  signal?: AbortSignal,
+): Promise<WordId[]> {
+  if (mode === 'pk') {
+    const keys = await awaitIdbRequest<IDBValidKey[]>(
+      () => source.getAllKeys(range, batchSize),
+      'Reference primary-key batch scan failed.',
+      signal,
+    );
+    return keys as WordId[];
+  }
+  if (mode === 'nonUniqueIndex') {
+    const keys = await awaitIdbRequest<IDBValidKey[]>(
+      () => source.getAllKeys(range, batchSize),
+      'Reference index-key batch scan failed.',
+      signal,
+    );
+    const out = new Array<WordId>(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      out[i] = (keys[i] as [WordbookId, WordId])[1];
+    }
+    return out;
+  }
+  const rows = await awaitIdbRequest<Array<{ wordId: WordId }>>(
+    () => source.getAll(range, batchSize),
+    'Review WordId batch scan failed.',
+    signal,
+  );
+  const out = new Array<WordId>(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    out[i] = rows[i].wordId;
+  }
+  return out;
+}
+
+/**
+ * Adaptive case-insensitive lookup for ASCII targets over any `WordId` store or index.
+ * - Uses an O(L) ASCII case trie (`nextAsciiCasingInTrie`) instead of an O(K*L) per-step loop.
+ * - Starts with a key-only jumping cursor so 0-hit / sparse / cancelled queries perform minimal key-only seeks.
+ * - When high-hit density triggers (`>= 6` consecutive hits or `>= 16` cursor steps), transitions to
+ *   trie-guided bounded batches (`getAllKeys` for PK/member stores; bounded `wordId`-only extraction for reviews),
+ *   skipping gaps and remaining duplicate timestamps via `nextAsciiCasingInTrie(trie, lastWordId)`, and
+ *   automatically reverting to key-only cursor jumping whenever hit density drops.
+ */
+async function scanCaseInsensitiveAsciiWordIds(
+  source: IDBObjectStore | IDBIndex,
+  mode: RefSourceMode,
+  trie: AsciiCaseTrie,
   asciiKeySet: ReadonlySet<string>,
   minKey: IDBValidKey,
   maxKey: IDBValidKey,
   onMatch: (wordId: WordId) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (asciiNormKeys.length === 0) return Dexie.Promise.resolve();
   assertNotAborted(signal);
+  const isCompound = mode === 'compound';
+  const maxEnd = trie.maxWordId;
+  let startTarget: string | null = trie.minWordId;
 
-  const count = asciiNormKeys.length;
-  const lowerNeedles = new Array<string>(count);
-  const upperNeedles = new Array<string>(count);
-  let minStart = '';
-  for (let i = 0; i < count; i++) {
-    const lower = `${WORD_ID_PREFIX}${asciiNormKeys[i]}`;
-    const upper = `${WORD_ID_PREFIX}${asciiNormKeys[i].toUpperCase()}`;
-    lowerNeedles[i] = lower;
-    upperNeedles[i] = upper;
-    if (i === 0 || upper < minStart) {
-      minStart = upper;
-    }
-  }
-  const maxEnd = lowerNeedles[count - 1];
+  while (startTarget !== null) {
+    assertNotAborted(signal);
 
-  return new Dexie.Promise<void>((resolve, reject) => {
-    let settled = false;
-    const finishResolve = () => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    };
-    const finishReject = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      reject(err);
-    };
-    const onAbort = () => finishReject(createAbortError());
-    signal?.addEventListener('abort', onAbort, { once: true });
+    // Phase 1: key-only O(L) trie-guided jumping cursor.
+    const currentStart = startTarget;
+    const probe = await new Dexie.Promise<{ done: boolean; nextTarget: string | null }>((resolve, reject) => {
+      let settled = false;
+      const finishResolve = (result: { done: boolean; nextTarget: string | null }) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve(result);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      };
+      const onAbort = () => finishReject(createAbortError());
+      signal?.addEventListener('abort', onAbort, { once: true });
 
-    const range = isCompound
-      ? IDBKeyRange.bound([minStart, minKey], [maxEnd, maxKey])
-      : IDBKeyRange.bound(minStart, maxEnd);
+      const range = isCompound
+        ? IDBKeyRange.bound([currentStart, minKey], [maxEnd, maxKey])
+        : IDBKeyRange.bound(currentStart, maxEnd);
 
-    let req: IDBRequest<IDBCursor | null>;
-    try {
-      req = source.openKeyCursor(range);
-    } catch (err) {
-      finishReject(signal?.aborted ? createAbortError() : err);
-      return;
-    }
-
-    let firstPossible = 0;
-
-    req.onerror = (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('WordId key scan failed.')));
-    };
-
-    req.onsuccess = () => {
-      if (settled) return;
-      if (signal?.aborted) {
-        finishReject(createAbortError());
-        return;
-      }
-      const cursor = req.result;
-      if (!cursor) {
-        finishResolve();
-        return;
-      }
-
-      const rawKey = cursor.key;
-      const wordId = (isCompound ? (rawKey as [WordId, unknown])[0] : rawKey) as WordId;
-      if (typeof wordId === 'string' && wordId.startsWith(WORD_ID_PREFIX)) {
-        const spelling = getWordSpelling(wordId);
-        if (IS_ASCII.test(spelling) && asciiKeySet.has(spelling.toLowerCase())) {
-          onMatch(wordId);
-        }
-      }
-
-      let nextTarget: string | null = null;
-      const pastUppercaseFirst =
-        typeof wordId === 'string' &&
-        wordId.length > WORD_ID_PREFIX_LEN &&
-        wordId.charCodeAt(WORD_ID_PREFIX_LEN) >= 97;
-
-      for (let i = firstPossible; i < count; i++) {
-        if (
-          pastUppercaseFirst &&
-          nextTarget !== null &&
-          lowerNeedles[i].charCodeAt(WORD_ID_PREFIX_LEN) > nextTarget.charCodeAt(WORD_ID_PREFIX_LEN)
-        ) {
-          break;
-        }
-        const casing = nextAsciiCasing(wordId, upperNeedles[i], lowerNeedles[i]);
-        if (casing === null) {
-          if (i === firstPossible) firstPossible = i + 1;
-        } else if (nextTarget === null || casing < nextTarget) {
-          nextTarget = casing;
-        }
-      }
-
-      if (nextTarget === null) {
-        finishResolve();
-        return;
-      }
-
+      let req: IDBRequest<IDBCursor | null>;
       try {
-        cursor.continue(isCompound ? [nextTarget, minKey] : nextTarget);
+        req = source.openKeyCursor(range);
       } catch (err) {
         finishReject(signal?.aborted ? createAbortError() : err);
+        return;
       }
-    };
-  });
+
+      let steps = 0;
+      let totalHits = 0;
+      let consecutiveHits = 0;
+
+      req.onerror = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('WordId key scan failed.')));
+      };
+
+      req.onsuccess = () => {
+        if (settled) return;
+        if (signal?.aborted) {
+          finishReject(createAbortError());
+          return;
+        }
+        const cursor = req.result;
+        if (!cursor) {
+          finishResolve({ done: true, nextTarget: null });
+          return;
+        }
+
+        const rawKey = cursor.key;
+        const wordId = (isCompound ? (rawKey as [WordId, unknown])[0] : rawKey) as WordId;
+        let matched = false;
+        if (typeof wordId === 'string' && wordId.startsWith(WORD_ID_PREFIX)) {
+          const spelling = getWordSpelling(wordId);
+          if (IS_ASCII.test(spelling) && asciiKeySet.has(spelling.toLowerCase())) {
+            onMatch(wordId);
+            matched = true;
+          }
+        }
+
+        const nextTarget = typeof wordId === 'string' ? nextAsciiCasingInTrie(trie, wordId) : null;
+        if (nextTarget === null) {
+          finishResolve({ done: true, nextTarget: null });
+          return;
+        }
+
+        steps++;
+        if (matched) {
+          totalHits++;
+          consecutiveHits++;
+        } else {
+          consecutiveHits = 0;
+        }
+
+        if (
+          consecutiveHits >= CONSECUTIVE_HIT_SWITCH ||
+          totalHits >= TOTAL_HIT_SWITCH ||
+          steps >= MAX_ASCII_CURSOR_STEPS
+        ) {
+          finishResolve({ done: false, nextTarget });
+          return;
+        }
+
+        try {
+          cursor.continue(isCompound ? [nextTarget, minKey] : nextTarget);
+        } catch (err) {
+          finishReject(signal?.aborted ? createAbortError() : err);
+        }
+      };
+    });
+
+    if (probe.done || probe.nextTarget === null) return;
+    startTarget = probe.nextTarget;
+
+    // Phase 2: trie-guided bounded batch reading while dense.
+    let batchSize = ADAPTIVE_BATCH_MAX;
+    while (startTarget !== null) {
+      assertNotAborted(signal);
+      const range = isCompound
+        ? IDBKeyRange.bound([startTarget, minKey], [maxEnd, maxKey])
+        : IDBKeyRange.bound(startTarget, maxEnd);
+
+      const batchWordIds = await fetchRefWordIdBatch(source, mode, range, batchSize, signal);
+      assertNotAborted(signal);
+
+      if (batchWordIds.length === 0) return;
+
+      let prevWordId = '';
+      let lastWordId = '';
+      let matchedDistinct = 0;
+
+      for (let i = 0; i < batchWordIds.length; i++) {
+        const wordId = batchWordIds[i];
+        if (wordId === prevWordId) continue;
+        prevWordId = wordId;
+        lastWordId = wordId;
+        if (typeof wordId === 'string' && wordId.startsWith(WORD_ID_PREFIX)) {
+          const spelling = getWordSpelling(wordId);
+          if (IS_ASCII.test(spelling) && asciiKeySet.has(spelling.toLowerCase())) {
+            onMatch(wordId);
+            matchedDistinct++;
+          }
+        }
+      }
+
+      if (batchWordIds.length < batchSize || !lastWordId) return;
+
+      // Always jump strictly past `lastWordId` via O(L) trie successor, skipping both remaining
+      // duplicate timestamps/memberships of `lastWordId` AND any unrelated gap keys!
+      startTarget = nextAsciiCasingInTrie(trie, lastWordId);
+      if (startTarget === null) return;
+
+      if (matchedDistinct < ADAPTIVE_MIN_MATCHED_TO_CONTINUE) {
+        // Sparse or duplicate-heavy region: switch back to key-only jumping cursor.
+        break;
+      }
+      batchSize = matchedDistinct >= 32 ? ADAPTIVE_BATCH_MAX : ADAPTIVE_BATCH_INITIAL;
+    }
+  }
 }
 
 /**
- * Single jumping key-only cursor for non-ASCII prefix ranges over any `WordId` store or index.
- * Jumps over gaps between prefix ranges and skips duplicate review/membership rows per `wordId`.
+ * Adaptive scan over mathematically complete half-open `[lower, upper)` non-ASCII WordId prefix ranges.
+ * Covers all UTF-16 strings starting with each prefix (including `U+FFFF`, repeated `U+FFFF`, `U+FFFE`,
+ * and non-BMP surrogates) identically across plain and compound `[wordId+reviewedAt]` indexes.
  */
-function scanNonAsciiPrefixWordIds(
+async function scanNonAsciiPrefixWordIds(
   source: IDBObjectStore | IDBIndex,
-  mode: 'pk' | 'nonUniqueIndex' | 'compound',
-  ranges: ReadonlyArray<[string, string]>,
+  mode: RefSourceMode,
+  ranges: readonly WordIdPrefixRange[],
   minKey: IDBValidKey,
   maxKey: IDBValidKey,
   onMatch: (wordId: WordId) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (ranges.length === 0) return Dexie.Promise.resolve();
+  if (ranges.length === 0) return;
   assertNotAborted(signal);
 
-  return new Dexie.Promise<void>((resolve, reject) => {
-    let settled = false;
-    const finishResolve = () => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    };
-    const finishReject = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      reject(err);
-    };
-    const onAbort = () => finishReject(createAbortError());
-    signal?.addEventListener('abort', onAbort, { once: true });
+  const isCompound = mode === 'compound';
+  const total = ranges.length;
+  let r = 0;
+  let resumeLower: string | null = ranges[0].lower;
+  let resumeLowerOpen = false;
 
-    const firstLow = ranges[0][0];
-    const lastHigh = ranges[ranges.length - 1][1];
-    const range = mode === 'compound'
-      ? IDBKeyRange.bound([firstLow, minKey], [lastHigh, maxKey])
-      : IDBKeyRange.bound(firstLow, lastHigh);
+  while (r < total && resumeLower !== null) {
+    assertNotAborted(signal);
+    const lastUpper = ranges[total - 1].upper;
+    const curLower = resumeLower;
+    const curLowerOpen = resumeLowerOpen;
 
-    let req: IDBRequest<IDBCursor | null>;
-    try {
-      req = mode === 'nonUniqueIndex'
-        ? source.openKeyCursor(range, 'nextunique')
-        : source.openKeyCursor(range);
-    } catch (err) {
-      finishReject(signal?.aborted ? createAbortError() : err);
-      return;
-    }
+    // Phase 1: key-only jumping cursor over the remaining half-open ranges.
+    const probe = await new Dexie.Promise<{
+      done: boolean;
+      nextRangeIdx: number;
+      nextLower: string | null;
+      nextLowerOpen: boolean;
+    }>((resolve, reject) => {
+      let settled = false;
+      const finishResolve = (result: {
+        done: boolean;
+        nextRangeIdx: number;
+        nextLower: string | null;
+        nextLowerOpen: boolean;
+      }) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve(result);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      };
+      const onAbort = () => finishReject(createAbortError());
+      signal?.addEventListener('abort', onAbort, { once: true });
 
-    let r = 0;
-    const total = ranges.length;
+      const range = curLowerOpen
+        ? lastUpper === null
+          ? isCompound
+            ? IDBKeyRange.lowerBound([curLower, maxKey], true)
+            : IDBKeyRange.lowerBound(curLower, true)
+          : isCompound
+            ? IDBKeyRange.bound([curLower, maxKey], [lastUpper, minKey], true, true)
+            : IDBKeyRange.bound(curLower, lastUpper, true, true)
+        : buildHalfOpenWordIdKeyRange(curLower, lastUpper, isCompound, minKey);
 
-    req.onerror = (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('Non-ASCII key scan failed.')));
-    };
-
-    req.onsuccess = () => {
-      if (settled) return;
-      if (signal?.aborted) {
-        finishReject(createAbortError());
-        return;
-      }
-      const cursor = req.result;
-      if (!cursor) {
-        finishResolve();
-        return;
-      }
-
-      const rawKey = cursor.key;
-      const wordId = (mode === 'compound' ? (rawKey as [WordId, unknown])[0] : rawKey) as WordId;
-
-      while (r < total && wordId > ranges[r][1]) {
-        r++;
-      }
-      if (r >= total) {
-        finishResolve();
-        return;
-      }
-
+      let req: IDBRequest<IDBCursor | null>;
       try {
-        if (wordId < ranges[r][0]) {
-          cursor.continue(mode === 'compound' ? [ranges[r][0], minKey] : ranges[r][0]);
-          return;
-        }
-        onMatch(wordId);
-        if (mode === 'compound') {
-          // Jump past all remaining timestamps for this wordId in a single B-tree seek.
-          cursor.continue([wordId, maxKey]);
-        } else {
-          cursor.continue();
-        }
+        req = mode === 'nonUniqueIndex'
+          ? source.openKeyCursor(range, 'nextunique')
+          : source.openKeyCursor(range);
       } catch (err) {
         finishReject(signal?.aborted ? createAbortError() : err);
+        return;
       }
-    };
-  });
+
+      let steps = 0;
+
+      req.onerror = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('Non-ASCII key scan failed.')));
+      };
+
+      req.onsuccess = () => {
+        if (settled) return;
+        if (signal?.aborted) {
+          finishReject(createAbortError());
+          return;
+        }
+        const cursor = req.result;
+        if (!cursor) {
+          finishResolve({ done: true, nextRangeIdx: total, nextLower: null, nextLowerOpen: false });
+          return;
+        }
+
+        const rawKey = cursor.key;
+        const wordId = (isCompound ? (rawKey as [WordId, unknown])[0] : rawKey) as WordId;
+
+        while (r < total && isAtOrPastRangeUpper(wordId, ranges[r].upper)) {
+          r++;
+        }
+        if (r >= total) {
+          finishResolve({ done: true, nextRangeIdx: total, nextLower: null, nextLowerOpen: false });
+          return;
+        }
+
+        steps++;
+        try {
+          if (wordId < ranges[r].lower) {
+            if (steps >= MAX_NON_ASCII_CURSOR_STEPS) {
+              finishResolve({ done: false, nextRangeIdx: r, nextLower: ranges[r].lower, nextLowerOpen: false });
+              return;
+            }
+            cursor.continue(isCompound ? [ranges[r].lower, minKey] : ranges[r].lower);
+            return;
+          }
+          onMatch(wordId);
+          if (steps >= MAX_NON_ASCII_CURSOR_STEPS) {
+            finishResolve({ done: false, nextRangeIdx: r, nextLower: wordId, nextLowerOpen: true });
+            return;
+          }
+          if (isCompound) {
+            cursor.continue([wordId, maxKey]);
+          } else {
+            cursor.continue();
+          }
+        } catch (err) {
+          finishReject(signal?.aborted ? createAbortError() : err);
+        }
+      };
+    });
+
+    if (probe.done || probe.nextLower === null) return;
+    r = probe.nextRangeIdx;
+    resumeLower = probe.nextLower;
+    resumeLowerOpen = probe.nextLowerOpen;
+
+    // Phase 2: bounded batching across remaining half-open prefix ranges `[resumeLower, lastUpper)`.
+    let batchSize = ADAPTIVE_BATCH_MAX;
+    while (r < total && resumeLower !== null) {
+      assertNotAborted(signal);
+      const idbRange = resumeLowerOpen
+        ? lastUpper === null
+          ? isCompound
+            ? IDBKeyRange.lowerBound([resumeLower, maxKey], true)
+            : IDBKeyRange.lowerBound(resumeLower, true)
+          : isCompound
+            ? IDBKeyRange.bound([resumeLower, maxKey], [lastUpper, minKey], true, true)
+            : IDBKeyRange.bound(resumeLower, lastUpper, true, true)
+        : buildHalfOpenWordIdKeyRange(resumeLower, lastUpper, isCompound, minKey);
+
+      const batchWordIds = await fetchRefWordIdBatch(source, mode, idbRange, batchSize, signal);
+      assertNotAborted(signal);
+
+      if (batchWordIds.length === 0) return;
+
+      let prevWordId = '';
+      let lastWordId = '';
+      let distinctCount = 0;
+
+      for (let i = 0; i < batchWordIds.length; i++) {
+        const wordId = batchWordIds[i];
+        if (wordId === prevWordId) continue;
+        prevWordId = wordId;
+        lastWordId = wordId;
+        distinctCount++;
+        while (r < total && isAtOrPastRangeUpper(wordId, ranges[r].upper)) {
+          r++;
+        }
+        if (r >= total) return;
+        if (wordId >= ranges[r].lower) {
+          onMatch(wordId);
+        }
+      }
+
+      if (batchWordIds.length < batchSize) return;
+
+      while (r < total && isAtOrPastRangeUpper(lastWordId, ranges[r].upper)) {
+        r++;
+      }
+      if (r >= total) return;
+
+      if (lastWordId < ranges[r].lower) {
+        resumeLower = ranges[r].lower;
+        resumeLowerOpen = false;
+      } else {
+        resumeLower = lastWordId;
+        resumeLowerOpen = true;
+      }
+      if (distinctCount <= 16) {
+        // Heavy duplicate timestamps/memberships: return to cursor so `[wordId, maxKey]` skips duplicates in 1 seek.
+        break;
+      }
+    }
+  }
 }
 
 function sessionWordIds(session: LearningSession): Iterable<WordId> {
@@ -506,6 +813,8 @@ function activeSessions(database: WordFlowDatabase) {
     ['spelling', 'wordbook', 'active'], ['spelling', 'allWordbooks', 'active'],
   );
 }
+
+type TxOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
 
 export function createImportDraftPreviewService(database: WordFlowDatabase) {
   async function previewImportDraft(
@@ -568,20 +877,28 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
       ? [database.runtimeState, database.wordbooks, database.dictionaryImports]
       : [database.runtimeState, database.wordbooks, ...wordIdentityTables(database)];
 
+    // Detect whether we are nested inside a caller-owned transaction on this database.
+    // Nested previews MUST NOT call `tx.abort()` or let a sub-transaction rejection abort the parent transaction.
+    const outerTx = Dexie.currentTransaction;
+    const isNestedInSameDb = outerTx !== null && outerTx.db === database;
+
     try {
-      return await database.transaction('r', txTables, async (tx) => {
+      const outcome = await database.transaction('r', txTables, async (tx): Promise<TxOutcome<ImportDraftPreviewResult>> => {
+        const ownsTransaction = !isNestedInSameDb && !(tx as { parent?: unknown }).parent;
         let txFinished = false;
         const onTxAbort = () => {
-          if (txFinished) return;
+          if (txFinished || !ownsTransaction) return;
           try {
             tx.abort();
           } catch {
             // Transaction may already be committing or aborted.
           }
         };
-        signal?.addEventListener('abort', onTxAbort, { once: true });
+        if (ownsTransaction) {
+          signal?.addEventListener('abort', onTxAbort, { once: true });
+        }
 
-        try {
+        const runPreviewBody = async (): Promise<ImportDraftPreviewResult> => {
           assertNotAborted(signal);
           // Read generation, target wordbook, and active dictionary version in parallel while
           // preserving exact error precedence (generation-unavailable > generation-changed > not-found).
@@ -695,16 +1012,14 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
             }
           }
 
-          // 3. Case-insensitive candidate lookup ONLY for unresolved spellings (or explicit selections).
-          // Uses a single jumping key-only cursor per table inside the same snapshot transaction so
-          // unrelated dictionary, member, card, note, and review history keys are skipped via B-tree seeks,
-          // duplicate review timestamps are skipped per WordId, and AbortSignal terminates immediately.
+          // 3. Adaptive case-insensitive candidate lookup ONLY for unresolved spellings (or explicit selections).
           const candidateSets = new Map<string, Set<WordId>>();
           if (unresolvedSpellings.length > 0) {
             assertNotAborted(signal);
             const unresolvedKeys = [...new Set(unresolvedSpellings.map(normalizeWordForMatch))]
               .filter(Boolean)
               .sort(compareText);
+            const unresolvedKeySet = new Set<string>(unresolvedKeys);
             for (const key of unresolvedKeys) {
               candidateSets.set(key, new Set<WordId>());
             }
@@ -726,8 +1041,9 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
               else nonAsciiUnresolved.push(key);
             }
             const asciiKeySet = new Set<string>(asciiUnresolved);
+            const asciiTrie = asciiUnresolved.length > 0 ? buildAsciiCaseTrie(asciiUnresolved) : null;
 
-            let nonAsciiRanges: Array<[string, string]> = [];
+            let nonAsciiRanges: WordIdPrefixRange[] = [];
             if (nonAsciiUnresolved.length > 0) {
               const { tightPrefixes, generalKeys } = classifyNonAsciiKeys(nonAsciiUnresolved);
               const combinedPrefixes = generalKeys.length > 0
@@ -742,7 +1058,7 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
 
             const refSources: Array<{
               source: IDBObjectStore | IDBIndex;
-              mode: 'pk' | 'nonUniqueIndex' | 'compound';
+              mode: RefSourceMode;
             }> = [
               { source: idbTx.objectStore(database.wordbookMembers.name).index('wordId'), mode: 'nonUniqueIndex' },
               { source: idbTx.objectStore(database.wordNotes.name), mode: 'pk' },
@@ -752,7 +1068,7 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
               { source: idbTx.objectStore(database.spellingReviews.name).index('[wordId+reviewedAt]'), mode: 'compound' },
             ];
 
-            // Bounded schema-constant set of concurrent read-only cursors (<= 9 tables).
+            // Bounded schema-constant set of concurrent read-only scanners (at most 14 tasks when mixed ASCII+non-ASCII).
             const scanTasks: Array<Promise<void>> = [];
 
             if (activeVersion !== null) {
@@ -760,6 +1076,7 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
                 scanSortedNormalizedKeys(
                   idbTx.objectStore(database.dictionary.name).index('[version+normalizedWord]'),
                   unresolvedKeys,
+                  unresolvedKeySet,
                   activeVersion,
                   addDictIdentity,
                   signal,
@@ -771,6 +1088,7 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
               scanSortedNormalizedKeys(
                 idbTx.objectStore(database.customWords.name).index('normalizedWord'),
                 unresolvedKeys,
+                unresolvedKeySet,
                 null,
                 addIdentity,
                 signal,
@@ -778,12 +1096,12 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
             );
 
             for (const { source, mode } of refSources) {
-              if (asciiUnresolved.length > 0) {
+              if (asciiTrie !== null) {
                 scanTasks.push(
                   scanCaseInsensitiveAsciiWordIds(
                     source,
-                    mode === 'compound',
-                    asciiUnresolved,
+                    mode,
+                    asciiTrie,
                     asciiKeySet,
                     minKey,
                     maxKey,
@@ -921,12 +1239,37 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
             ambiguousInputCount,
             ambiguousUniqueCount: ambiguousInputs.size,
           };
+        };
+
+        try {
+          if (ownsTransaction) {
+            const value = await runPreviewBody();
+            return { ok: true, value };
+          }
+          // Nested inside a caller-owned transaction: catch errors inside the sub-transaction scope so Dexie
+          // resolves the sub-transaction cleanly without calling `parent._reject(err)` or aborting caller writes.
+          try {
+            const value = await runPreviewBody();
+            return { ok: true, value };
+          } catch (error) {
+            return { ok: false, error };
+          }
         } finally {
           txFinished = true;
-          signal?.removeEventListener('abort', onTxAbort);
+          if (ownsTransaction) {
+            signal?.removeEventListener('abort', onTxAbort);
+          }
         }
       });
+
+      if (!outcome.ok) {
+        throw outcome.error;
+      }
+      return outcome.value;
     } catch (error) {
+      if (error instanceof DataGenerationError) {
+        throw error;
+      }
       if (signal?.aborted) {
         throw createAbortError();
       }
