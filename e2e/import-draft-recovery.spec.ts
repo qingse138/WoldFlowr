@@ -485,23 +485,62 @@ test('8D-2b P2-1 / C-16 / C-20: 真实非空历史评分表下跳扫有界、首
     const state = {
       enabled: false,
       triggerOnFirstKey: false,
+      holdSecondKey: false,
       triggered: false,
       abortedAtCount: null as number | null,
+      oldTxAborted: false,
       previewTxCount: 0,
       reviewCursorOpens: 0,
       reviewKeyCallbacks: 0,
+      reviewGetAllCalls: 0,
       reviewKeysAfterAbort: 0,
       unhandled: [] as string[],
-      reset(trigger: boolean) {
+      reset(trigger: boolean, holdSecond = false) {
         this.enabled = true;
         this.triggerOnFirstKey = trigger;
+        this.holdSecondKey = holdSecond;
         this.triggered = false;
         this.abortedAtCount = null;
+        this.oldTxAborted = false;
         this.previewTxCount = 0;
         this.reviewCursorOpens = 0;
         this.reviewKeyCallbacks = 0;
+        this.reviewGetAllCalls = 0;
         this.reviewKeysAfterAbort = 0;
       },
+    };
+    const origGetAll = IDBIndex.prototype.getAll;
+    const origContinue = IDBCursor.prototype.continue;
+    IDBCursor.prototype.continue = function (...args) {
+      const storeName = (this.source as IDBIndex)?.objectStore?.name;
+      const tx = (this.source as IDBIndex)?.objectStore?.transaction;
+      if (
+        state.enabled &&
+        state.holdSecondKey &&
+        state.abortedAtCount === null &&
+        tx &&
+        previewTxs.has(tx) &&
+        (storeName === 'user4_recallReviews' || storeName === 'user4_spellingReviews')
+      ) {
+        // Keep the active readonly IDBTransaction open with a harmless readonly probe read
+        // until Playwright delivers the file replacement and real AbortController.abort() fires.
+        const keepAlive = () => {
+          if (!state.enabled || !state.holdSecondKey || state.abortedAtCount !== null) return;
+          try {
+            const ping = tx.objectStore('runtimeState4').get('generation');
+            ping.onsuccess = keepAlive;
+            ping.onerror = (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+            };
+          } catch {
+            // Transaction already aborted by real signal.abort() -> tx.abort()!
+          }
+        };
+        keepAlive();
+        return;
+      }
+      return origContinue.apply(this, args);
     };
     AbortController.prototype.abort = function (...args) {
       if (state.enabled && state.triggered && state.abortedAtCount === null) {
@@ -525,8 +564,25 @@ test('8D-2b P2-1 / C-16 / C-20: 真实非空历史评分表下跳扫有界、首
       ) {
         state.previewTxCount++;
         previewTxs.add(tx);
+        tx.addEventListener('abort', () => {
+          if (state.enabled) state.oldTxAborted = true;
+        });
       }
       return tx;
+    };
+    IDBIndex.prototype.getAll = function (...args) {
+      const req = origGetAll.apply(this, args);
+      const storeName = this.objectStore?.name;
+      const tx = this.objectStore?.transaction;
+      if (
+        state.enabled &&
+        tx &&
+        previewTxs.has(tx) &&
+        (storeName === 'user4_recallReviews' || storeName === 'user4_spellingReviews')
+      ) {
+        state.reviewGetAllCalls++;
+      }
+      return req;
     };
     IDBIndex.prototype.openKeyCursor = function (...args) {
       const req = origIdxOpen.apply(this, args);
@@ -778,7 +834,7 @@ test('8D-2b P2-1 / C-16 / C-20: 真实非空历史评分表下跳扫有界、首
     'Word',
     ...Array.from({ length: 260 }, (_, j) => `${String.fromCharCode(97 + (j % 26))}-cancel-e2e-${j}`),
   ];
-  await page.evaluate(() => (window as unknown as { __e2eHistProbe: { reset: (t: boolean) => void } }).__e2eHistProbe.reset(true));
+  await page.evaluate(() => (window as unknown as { __e2eHistProbe: { reset: (t: boolean, h?: boolean) => void } }).__e2eHistProbe.reset(true, true));
   const hitPhaseB = new Promise<void>((resolve) => { triggerResolve = resolve; });
   const uploadB = page.getByLabel('选择导入文件').setInputFiles({
     name: 'hist-phase-b.csv',
@@ -802,11 +858,15 @@ test('8D-2b P2-1 / C-16 / C-20: 真实非空历史评分表下跳扫有界、首
     p.enabled = false;
     return {
       triggered: p.triggered as boolean,
+      abortedAtCount: p.abortedAtCount as number | null,
+      oldTxAborted: p.oldTxAborted as boolean,
       reviewKeysAfterAbort: p.reviewKeysAfterAbort as number,
       unhandled: p.unhandled as string[],
     };
   });
   expect(statsB.triggered).toBe(true);
+  expect(statsB.abortedAtCount).not.toBeNull();
+  expect(statsB.oldTxAborted).toBe(true);
   expect(statsB.reviewKeysAfterAbort).toBeLessThanOrEqual(4);
   unhandled.push(...statsB.unhandled);
 
@@ -814,6 +874,69 @@ test('8D-2b P2-1 / C-16 / C-20: 真实非空历史评分表下跳扫有界、首
   const expectedAfterB = structuredClone(expectedAfterA);
   (expectedAfterB.stores.wordbooks as Array<{ id: string; name: string }>).find((b) => b.id === bookB.id)!.name = '取消后改名';
   expect(afterPhaseB).toEqual(expectedAfterB);
+
+  // Phase C (P2-NEW-1 high-hit adaptive batching + P2-NEW-2 AB\uFFFFZ Unicode parity in real production PWA!):
+  // Seed AB\uFFFFZ directly into bookA members (exact U-1 fixture) without creating a customWord.
+  await peer.evaluate(async (bookAId) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open('WordFlow');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction(['user4_wordbookMembers'], 'readwrite');
+    tx.objectStore('user4_wordbookMembers').put({
+      wordbookId: bookAId,
+      wordId: 'word:v1:AB\uFFFFZ',
+      position: 999,
+    });
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  }, bookA.id);
+  const beforePhaseC = await readLearningData(page);
+
+  // Upload 200 UPPERCASE history-hitting words + ab\uFFFFz (existing in bookA via U-1!)
+  const wordsPhaseC = [
+    'Word',
+    'ab\uFFFFz',
+    ...Array.from({ length: 200 }, (_, j) => `${String.fromCharCode(97 + (j % 26))}histword${String(j).padStart(4, '0')}`.toUpperCase()),
+  ];
+  await page.evaluate(() => (window as unknown as { __e2eHistProbe: { reset: (t: boolean) => void } }).__e2eHistProbe.reset(true));
+  const hitPhaseC = new Promise<void>((resolve) => { triggerResolve = resolve; });
+  const uploadC = page.getByLabel('选择导入文件').setInputFiles({
+    name: 'hist-phase-c-highhit-unicode.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(wordsPhaseC.join('\n')),
+  });
+  await hitPhaseC;
+  const renameC = peerRenameBookB('高命中并发改名');
+  await uploadC;
+  // ab\uFFFFz matches word:v1:AB\uFFFFZ -> existing 1; 200 uppercase review-only hits -> addable 200!
+  await expect(page.getByText('可新增 200 个单词，目标已有 1 个')).toBeVisible();
+  await renameC;
+
+  const statsC = await page.evaluate(() => {
+    const p = (window as unknown as { __e2eHistProbe: Record<string, unknown> }).__e2eHistProbe;
+    p.enabled = false;
+    return {
+      previewTxCount: p.previewTxCount as number,
+      reviewKeyCallbacks: p.reviewKeyCallbacks as number,
+      reviewGetAllCalls: p.reviewGetAllCalls as number,
+      unhandled: p.unhandled as string[],
+    };
+  });
+  expect(statsC.previewTxCount).toBe(1);
+  // Adaptive high-hit switches to bounded getAll instead of 400+ serial cursor callbacks!
+  expect(statsC.reviewKeyCallbacks).toBeLessThanOrEqual(80);
+  expect(statsC.reviewGetAllCalls).toBeGreaterThanOrEqual(2);
+  unhandled.push(...statsC.unhandled);
+
+  const afterPhaseC = await readLearningData(page);
+  const expectedAfterC = structuredClone(beforePhaseC);
+  (expectedAfterC.stores.wordbooks as Array<{ id: string; name: string }>).find((b) => b.id === bookB.id)!.name = '高命中并发改名';
+  expect(afterPhaseC).toEqual(expectedAfterC);
 
   await peer.close();
   expect(unhandled).toEqual([]);

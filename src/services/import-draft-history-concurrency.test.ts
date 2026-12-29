@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { WordFlowDatabase } from '../db/database';
+import { userTableNames, WordFlowDatabase, type UserTableName } from '../db/database';
 import { now } from '../lib/clock';
 import { studyDateAt } from '../lib/study-day';
 import { createWordId, normalizeWordForMatch } from '../lib/word-identity';
@@ -823,10 +823,15 @@ describe('P2-1 historical review query, boundaries & differential parity (H-1..H
     // Confirm DB-A had strictly zero writes across all 120 differential runs
     expect(await snapshotAll(dbA)).toEqual(initialSnapA);
 
-    // Also verify invalid selection throws WordImportError('invalid-selection') in both preview and importWords
+    // Also verify invalid selection throws WordImportError('invalid-selection') in BOTH preview (DB-A) and official importWords (DB-B)
+    const invalidSel = new Map([['Us', createWordId('nonexistent')]]);
     await expect(
-      previewSvc.previewImportDraft(bookIdA, ['Us'], { selections: new Map([['Us', createWordId('nonexistent')]]) }),
+      previewSvc.previewImportDraft(bookIdA, ['Us'], { selections: invalidSel }),
     ).rejects.toSatisfy((e: unknown) => e instanceof WordImportError && e.code === 'invalid-selection');
+    await expect(
+      importSvc.importWords(bookIdB, ['Us'], { selections: invalidSel }, 0),
+    ).rejects.toSatisfy((e: unknown) => e instanceof WordImportError && e.code === 'invalid-selection');
+    expect(await snapshotAll(dbA)).toEqual(initialSnapA);
   }, 30_000);
 });
 
@@ -924,13 +929,14 @@ describe('P2-1 real isolated IDB concurrency & cancellation regressions (C-16..C
 
     expect(previewRes).toMatchObject({ validInputCount: 260, addableCount: 260, existingCount: 0 });
     const after = await snapshotAll(db);
-    // Only wordbooks (renamed B) and wordNotes (apple note) changed; all other 11 user tables + generation + dict unchanged!
+    // Only wordbooks (renamed B) and wordNotes (apple note) changed; assert ALL remaining 11 user tables + generation + dictionary + dictionaryImports are byte-identical!
     expect(after.generation).toEqual(before.generation);
     expect(after.dictionary).toEqual(before.dictionary);
     expect(after.dictionaryImports).toEqual(before.dictionaryImports);
-    expect(after.tables.wordbookMembers).toEqual(before.tables.wordbookMembers);
-    expect(after.tables.recallReviews).toEqual(before.tables.recallReviews);
-    expect(after.tables.spellingReviews).toEqual(before.tables.spellingReviews);
+    for (const tableName of userTableNames) {
+      if (tableName === 'wordbooks' || tableName === 'wordNotes') continue;
+      expect(after.tables[tableName], `unchanged table ${tableName}`).toEqual(before.tables[tableName]);
+    }
     expect((await db.wordbooks.get('book-b'))?.name).toBe('并发改名B');
     expect((await db.wordNotes.get(createWordId('apple')))?.text).toBe('并发保存的笔记');
   });
@@ -987,6 +993,7 @@ describe('P2-1 real isolated IDB concurrency & cancellation regressions (C-16..C
       },
     });
 
+    const beforeRatings = await snapshotAll(db);
     const res = await previewSvc.previewImportDraft('book-a', inputs, { expectedGeneration: 0 });
     probe.restore();
 
@@ -994,9 +1001,27 @@ describe('P2-1 real isolated IDB concurrency & cancellation regressions (C-16..C
     await Promise.all([recallPromise, spellingPromise]);
     expect(res).toMatchObject({ validInputCount: 200, addableCount: 200, existingCount: 0 });
 
-    // Verify both legitimate ratings were committed accurately
+    // Verify both legitimate ratings were committed accurately AND all unrelated tables + generation + dict are strictly unchanged
     expect(await db.recallReviews.count()).toBe(401);
     expect(await db.spellingReviews.count()).toBe(401);
+    expect(await db.recallCards.count()).toBe(1);
+    expect(await db.spellingCards.count()).toBe(1);
+    const afterRatings = await snapshotAll(db);
+    expect(afterRatings.generation).toEqual(beforeRatings.generation);
+    expect(afterRatings.dictionary).toEqual(beforeRatings.dictionary);
+    expect(afterRatings.dictionaryImports).toEqual(beforeRatings.dictionaryImports);
+    const ratingMutatedTables = new Set<UserTableName>([
+      'recallCards',
+      'recallReviews',
+      'spellingCards',
+      'spellingReviews',
+      'learningSessions',
+      'dailyPlans',
+    ]);
+    for (const tableName of userTableNames) {
+      if (ratingMutatedTables.has(tableName)) continue;
+      expect(afterRatings.tables[tableName], `unchanged table ${tableName}`).toEqual(beforeRatings.tables[tableName]);
+    }
   });
 
   it('C-20, C-21, C-22, C-30: abort at 1st key, mid-scan, and after recallReviews completes stops cursor promptly with zero unhandled rejections, then allows official import', async () => {
@@ -1070,24 +1095,35 @@ describe('P2-1 real isolated IDB concurrency & cancellation regressions (C-16..C
       expect(stats2.reviewKeySteps - keysAtAbort2).toBeLessThanOrEqual(2);
       expect(await snapshotAll(db)).toEqual(before);
 
-      // C-22: Abort right when recallReviews cursor finishes while spellingReviews cursor is still running
-      // Make spellingReviews have more matching targets than recallReviews by adding extra spelling-only words
+      // C-22: Abort right when recallReviews finishes while spellingReviews cursor is PROVEN still in-flight!
+      // Clear recallReviews to only 1 row ('a') while spellingReviews keeps 600 rows across a..z so recallReviews always finishes first.
+      await db.recallReviews.clear();
+      await db.recallReviews.put(makeRecallReview('c22-only', createWordId('aonlyrecall'), 1_700_000_000_000));
+      const snapC22 = await snapshotAll(db);
       const ctrl3 = new AbortController();
       let recallDoneTriggered = false;
+      let spellingDoneBeforeRecall = false;
+      let spellingDoneAtAll = false;
       const probe3 = instrumentReviewCursors(db, {
         onReviewCursorDone: (storeName) => {
+          if (storeName === db.spellingReviews.name) {
+            spellingDoneAtAll = true;
+            if (!recallDoneTriggered) spellingDoneBeforeRecall = true;
+          }
           if (storeName === db.recallReviews.name && !recallDoneTriggered) {
             recallDoneTriggered = true;
             ctrl3.abort();
           }
         },
       });
-      await previewSvc.previewImportDraft('book-a', inputs, { expectedGeneration: 0, signal: ctrl3.signal }).catch((e) => {
-        expect(e).toMatchObject({ name: 'AbortError' });
-      });
+      await expect(
+        previewSvc.previewImportDraft('book-a', inputs, { expectedGeneration: 0, signal: ctrl3.signal }),
+      ).rejects.toMatchObject({ name: 'AbortError' });
       probe3.restore();
       expect(recallDoneTriggered).toBe(true);
-      expect(await snapshotAll(db)).toEqual(before);
+      expect(spellingDoneBeforeRecall).toBe(false);
+      expect(spellingDoneAtAll).toBe(false);
+      expect(await snapshotAll(db)).toEqual(snapC22);
 
       // C-30: Immediately after aborting preview, initiate official importWords -> accurate, zero duplicate writes
       const official = await importSvc.importWords('book-a', ['apple', 'cherry', 'cherry', 'c30fresh'], undefined, 0);

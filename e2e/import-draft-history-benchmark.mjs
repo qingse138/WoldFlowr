@@ -25,10 +25,13 @@ function parseArgs(argv) {
   const opts = {
     browser: 'webkit',
     historyPerTable: [0, 10500],
+    spellingRowsOverride: null, // optional override (e.g. 0 for P-12 1,000 recall-only UI-high)
     distinctWordIds: null, // null = 1 distinct word per row; number = concentrate rows onto N distinct wordIds
+    workloads: ['unmatched'], // unmatched | hit10 | hit50 | hit90 | hit100 | astra-hits | same-prefix | unicode | case-variants
     inputCount: 1000,
     runs: 3,
     cancel: true,
+    cancelAt: 1, // 1 for P-13 1st key, 10 for P-14 mid-scan
     timeoutMs: 90_000,
     port: 4397,
     distDir: resolve(process.cwd(), 'dist'),
@@ -38,10 +41,13 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--browser') opts.browser = argv[++i];
     else if (arg === '--history') opts.historyPerTable = argv[++i].split(',').map((s) => Number(s.trim()));
+    else if (arg === '--spelling-rows') opts.spellingRowsOverride = Number(argv[++i]);
     else if (arg === '--distinct') opts.distinctWordIds = Number(argv[++i]);
+    else if (arg === '--workloads') opts.workloads = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (arg === '--inputs') opts.inputCount = Number(argv[++i]);
     else if (arg === '--runs') opts.runs = Number(argv[++i]);
     else if (arg === '--no-cancel') opts.cancel = false;
+    else if (arg === '--cancel-at') opts.cancelAt = Number(argv[++i]);
     else if (arg === '--timeout') opts.timeoutMs = Number(argv[++i]);
     else if (arg === '--port') opts.port = Number(argv[++i]);
     else if (arg === '--dist') opts.distDir = resolve(argv[++i]);
@@ -137,6 +143,77 @@ function buildUnmatchedCsv(count, round) {
   return lines.join('\n');
 }
 
+function buildWorkloadCsv(workload, count, round, poolSlice) {
+  const lines = ['Word'];
+  const poolLen = poolSlice.length;
+  // Exclude 'apple' and 'banana' which are seeded in book-a/dict so addable count stays clean.
+  const hitPool = poolSlice.filter((w) => {
+    const n = normalizeWordForMatch(w);
+    return n !== 'apple' && n !== 'banana';
+  });
+  const pickHitUpper = (idx) => hitPool[idx % hitPool.length].toUpperCase();
+
+  if (workload === 'unmatched') {
+    return buildUnmatchedCsv(count, round);
+  }
+  if (workload === 'astra-hits') {
+    // Exact Astra P-6 dataset: ecdict[100..100+count) uppercased (all 'a'-prefixed hits in history)
+    const start = Math.min(100, Math.max(0, poolLen - count));
+    for (let j = 0; j < count; j++) {
+      const w = poolSlice[(start + j) % poolLen];
+      lines.push(w.toUpperCase());
+    }
+    return lines.join('\n');
+  }
+  if (workload === 'hit10' || workload === 'hit50' || workload === 'hit90' || workload === 'hit100') {
+    const pct = workload === 'hit10' ? 0.1 : workload === 'hit50' ? 0.5 : workload === 'hit90' ? 0.9 : 1.0;
+    const hitCount = Math.round(count * pct);
+    const step = Math.max(1, Math.floor(hitPool.length / Math.max(1, hitCount)));
+    for (let j = 0; j < hitCount; j++) {
+      lines.push(pickHitUpper(j * step));
+    }
+    for (let j = 0; j < count - hitCount; j++) {
+      const letter = String.fromCharCode(97 + (j % 26));
+      lines.push(`${letter}-miss-${workload}-${round}-${j}`);
+    }
+    return lines.join('\n');
+  }
+  if (workload === 'same-prefix') {
+    // P-9: 100% same ASCII prefix ('a...') with 50% hits + 50% dense 'a'-misses
+    const half = Math.floor(count / 2);
+    for (let j = 0; j < half; j++) {
+      lines.push(pickHitUpper(j));
+    }
+    for (let j = 0; j < count - half; j++) {
+      lines.push(`ab-dense-miss-${round}-${String(j).padStart(4, '0')}`);
+    }
+    return lines.join('\n');
+  }
+  if (workload === 'case-variants') {
+    // P-10: dense mixed case variants hitting history entries (Title, UPPER, alternating)
+    for (let j = 0; j < count; j++) {
+      const base = hitPool[j % hitPool.length];
+      if (j % 3 === 0) lines.push(base.toUpperCase());
+      else if (j % 3 === 1) lines.push(base[0].toUpperCase() + base.slice(1).toLowerCase());
+      else lines.push([...base].map((ch, k) => (k % 2 === 0 ? ch.toUpperCase() : ch.toLowerCase())).join(''));
+    }
+    return lines.join('\n');
+  }
+  if (workload === 'unicode') {
+    // P-11: Unicode & non-ASCII prefixes (café, naïve, résumé, U+FFFF boundary, Emoji) mixed with ASCII hits
+    const half = Math.floor(count / 2);
+    const prefixes = ['café', 'naïve', 'résumé', 'über', 'αβγ', 'ab\uffffz', '😀word'];
+    for (let j = 0; j < half; j++) {
+      lines.push(`${prefixes[j % prefixes.length]}-${round}-${j}`);
+    }
+    for (let j = 0; j < count - half; j++) {
+      lines.push(pickHitUpper(j * 3));
+    }
+    return lines.join('\n');
+  }
+  return buildUnmatchedCsv(count, round);
+}
+
 const opts = parseArgs(process.argv.slice(2));
 const maxNeededWords = Math.max(
   1,
@@ -182,8 +259,11 @@ try {
           requests: 0,
           reviewCursorOpenCount: 0,
           reviewKeyCallbacks: 0,
+          reviewGetAllCalls: 0,
+          reviewGetAllRows: 0,
           reviewKeysBeforeAbort: null,
           reviewKeysAfterAbort: 0,
+          triggerThreshold: 1,
           abortTriggeredAt: null,
           firstReviewKeyAt: null,
           lastReviewKeyAt: null,
@@ -197,14 +277,17 @@ try {
           heldBookContinue: null,
           bookReadHoldCount: 0,
           createdBookId: null,
-          reset(mode = 'normal') {
+          reset(mode = 'normal', triggerThreshold = 1) {
             this.enabled = true;
             this.mode = mode;
+            this.triggerThreshold = triggerThreshold;
             this.txCount = 0;
             this.previewTxCount = 0;
             this.requests = 0;
             this.reviewCursorOpenCount = 0;
             this.reviewKeyCallbacks = 0;
+            this.reviewGetAllCalls = 0;
+            this.reviewGetAllRows = 0;
             this.reviewKeysBeforeAbort = null;
             this.reviewKeysAfterAbort = 0;
             this.abortTriggeredAt = null;
@@ -344,6 +427,14 @@ try {
               probe.requests++;
               const isReviewStore =
                 storeName === 'user4_recallReviews' || storeName === 'user4_spellingReviews';
+              if (isReviewStore && name === 'getAll') {
+                probe.reviewGetAllCalls++;
+                req.addEventListener('success', () => {
+                  if (probe.enabled && Array.isArray(req.result)) {
+                    probe.reviewGetAllRows += req.result.length;
+                  }
+                });
+              }
               if (isReviewStore && (name === 'openKeyCursor' || name === 'openCursor')) {
                 probe.reviewCursorOpenCount++;
                 req.addEventListener('success', () => {
@@ -356,7 +447,11 @@ try {
                     if (probe.abortTriggeredAt !== null) {
                       probe.reviewKeysAfterAbort++;
                     }
-                    if (probe.mode === 'trigger-on-review' && !probe.triggerFired) {
+                    if (
+                      probe.mode === 'trigger-on-review' &&
+                      !probe.triggerFired &&
+                      probe.reviewKeyCallbacks >= probe.triggerThreshold
+                    ) {
                       probe.triggerFired = true;
                       if (typeof probe.onTrigger === 'function') {
                         probe.onTrigger({ at: now, kind: 'review-key', keys: probe.reviewKeyCallbacks });
@@ -387,8 +482,9 @@ try {
       const expectedLastId =
         historyPerTable > 0 ? createWordId(ecdictPool[(historyPerTable - 1) % distinctTarget]) : null;
 
+      const spellingTarget = opts.spellingRowsOverride !== null ? opts.spellingRowsOverride : historyPerTable;
       const baseSeed = await page.evaluate(
-        async ({ historyPerTable, expectedFirstId, expectedLastId }) => {
+        async ({ historyPerTable, spellingTarget, expectedFirstId, expectedLastId }) => {
           const db = await new Promise((resolve, reject) => {
             const req = indexedDB.open('WordFlow');
             req.onsuccess = () => resolve(req.result);
@@ -423,7 +519,7 @@ try {
             ]);
             reuseReviews =
               rc === historyPerTable &&
-              sc === historyPerTable &&
+              sc === spellingTarget &&
               rFirst?.wordId === expectedFirstId &&
               rLast?.wordId === expectedLastId;
           }
@@ -483,7 +579,7 @@ try {
           db.close();
           return { version: ver, reuseReviews };
         },
-        { historyPerTable, expectedFirstId, expectedLastId },
+        { historyPerTable, spellingTarget, expectedFirstId, expectedLastId },
       );
 
       // Open peerPage on #/settings?panel=about (keeps a second tab connected without triggering wordbook stats reads).
@@ -547,7 +643,7 @@ try {
             chunkWords.push(poolSlice[idx % poolSlice.length]);
           }
           await peerPage.evaluate(
-            async ({ words, offset }) => {
+            async ({ words, offset, spellingTarget }) => {
               const db = await new Promise((resolve, reject) => {
                 const req = indexedDB.open('WordFlow');
                 req.onsuccess = () => resolve(req.result);
@@ -570,14 +666,16 @@ try {
                   task: 'review',
                   rating: 'Good',
                 });
-                sStore.put({
-                  id: `sr-${seq}`,
-                  wordId: wid,
-                  sessionId: 'hist-sess-s',
-                  studyDate: '2025-01-01',
-                  reviewedAt: ts + 500,
-                  rating: 'Good',
-                });
+                if (seq < spellingTarget) {
+                  sStore.put({
+                    id: `sr-${seq}`,
+                    wordId: wid,
+                    sessionId: 'hist-sess-s',
+                    studyDate: '2025-01-01',
+                    reviewedAt: ts + 500,
+                    rating: 'Good',
+                  });
+                }
               }
               await new Promise((res, rej) => {
                 tx.oncomplete = () => res();
@@ -586,9 +684,9 @@ try {
               });
               db.close();
             },
-            { words: chunkWords, offset: start },
+            { words: chunkWords, offset: start, spellingTarget },
           );
-          console.error(`[seed] ${opts.browser} reviews ${end}/${historyPerTable} per table (${(performance.now() - t0).toFixed(0)}ms)`);
+          console.error(`[seed] ${opts.browser} reviews ${end}/${historyPerTable} recall (${Math.min(end, spellingTarget)}/${spellingTarget} spelling) (${(performance.now() - t0).toFixed(0)}ms)`);
         }
         // Let any post-seed flushing settle before measurement
         await peerPage.waitForTimeout(500);
@@ -697,217 +795,234 @@ try {
       console.error('[step] taking baseline snapshot...');
       const baselineSnap = await takeSnapshot();
       console.error('[step] baseline snapshot done');
-      const idleRuns = [];
-      const concurrentRuns = [];
-      const cancelRuns = [];
+      const activePoolSlice = ecdictPool.slice(0, Math.max(1, distinctTarget));
 
-      // 1. Concurrent (uncancelled) runs + idle control before each
-      for (let r = 0; r < opts.runs; r++) {
-        console.error(`[step] run ${r + 1}: clearing file & running idle rename...`);
-        // Clear previous file so stale count text is gone before uploading next test file
-        const clearBtn = page.getByRole('button', { name: '清除文件' });
-        if (await clearBtn.isVisible().catch(() => false)) {
-          await clearBtn.click();
-          await page.getByText(/可新增 \d+ 个单词/).waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
-        }
-        const idle = await runPeerRename('book-b', 'B');
-        console.error(`[step] run ${r + 1}: idle=${idle.totalMs}ms, uploading csv...`);
-        idleRuns.push(idle);
+      for (const workload of opts.workloads) {
+        const idleRuns = [];
+        const concurrentRuns = [];
+        const cancelRuns = [];
 
-        const triggerMode = historyPerTable > 0 ? 'trigger-on-review' : 'trigger-on-preview-tx';
-        await page.evaluate((m) => window.__histProbe.reset(m), triggerMode);
-
-        // Start rAF frame-gap monitor
-        await page.evaluate(() => {
-          window.__rafRunning = true;
-          window.__rafMaxGap = 0;
-          let last = performance.now();
-          const tick = (now) => {
-            const gap = now - last;
-            if (gap > window.__rafMaxGap) window.__rafMaxGap = gap;
-            last = now;
-            if (window.__rafRunning) requestAnimationFrame(tick);
-          };
-          requestAnimationFrame(tick);
-        });
-
-        const triggerPromise = new Promise((resolveTrigger, rejectTrigger) => {
-          const timer = setTimeout(() => rejectTrigger(new Error(`Timed out waiting for ${triggerMode}`)), 30_000);
-          currentTriggerResolve = (info) => {
-            clearTimeout(timer);
-            resolveTrigger(info);
-          };
-        });
-
-        const csvText = buildUnmatchedCsv(opts.inputCount, r);
-        const setFilesPromise = page.getByLabel('选择导入文件').setInputFiles({
-          name: `unmatched-${r}.csv`,
-          mimeType: 'text/csv',
-          buffer: Buffer.from(csvText, 'utf8'),
-        });
-
-        // Wait for exact preview tx start (0-history) or 1st review cursor key (with history), then fire peer rename!
-        const trig = await triggerPromise;
-        console.error(`[step] run ${r + 1}: triggered (${JSON.stringify(trig)}), starting peer rename...`);
-        const writePromise = runPeerRename('book-b', 'B').then((res) => {
-          console.error(`[step] run ${r + 1}: peer rename resolved in ${res.totalMs}ms`);
-          return res;
-        });
-
-        let writeRes;
-        try {
-          await setFilesPromise;
-          console.error(`[step] run ${r + 1}: setFilesPromise done, waiting for summary text...`);
-          await page.getByText(`可新增 ${opts.inputCount} 个单词，目标已有 0 个`).waitFor({ timeout: opts.timeoutMs });
-          console.error(`[step] run ${r + 1}: summary text visible, awaiting writePromise...`);
-          writeRes = await writePromise;
-        } catch (err) {
-          const diag = await page.evaluate(() => ({
-            p: {
-              requests: window.__histProbe.requests,
-              reviewCursorOpenCount: window.__histProbe.reviewCursorOpenCount,
-              reviewKeyCallbacks: window.__histProbe.reviewKeyCallbacks,
-              previewTxStartAt: window.__histProbe.previewTxStartAt,
-              previewTxEndAt: window.__histProbe.previewTxEndAt,
-              unhandled: window.__histProbe.unhandled,
-            },
-            text: document.body.innerText.slice(0, 600),
-          })).catch((e) => ({ evalErr: e.message }));
-          console.error(`[step] run ${r + 1}: caught error:`, err.message, 'diag=', JSON.stringify(diag));
-          await Promise.race([writePromise.catch(() => {}), new Promise((res) => setTimeout(res, 2000))]);
-          throw err;
-        }
-
-        const metrics = await page.evaluate(() => {
-          window.__rafRunning = false;
-          const p = window.__histProbe;
-          p.enabled = false;
-          return {
-            previewTxMs:
-              p.previewTxStartAt !== null && p.previewTxEndAt !== null
-                ? +(p.previewTxEndAt - p.previewTxStartAt).toFixed(1)
-                : null,
-            txCount: p.txCount,
-            previewTxCount: p.previewTxCount,
-            requests: p.requests,
-            reviewCursorOpenCount: p.reviewCursorOpenCount,
-            reviewKeyCallbacks: p.reviewKeyCallbacks,
-            maxFrameGapMs: +window.__rafMaxGap.toFixed(1),
-            unhandled: [...p.unhandled],
-          };
-        });
-
-        const afterSnap = await takeSnapshot();
-        const diffs = Object.keys(baselineSnap).filter((k) => baselineSnap[k] !== afterSnap[k]);
-        concurrentRuns.push({
-          run: r + 1,
-          idleMs: idle.totalMs,
-          writeTotalMs: writeRes.totalMs,
-          writeWaitMs: writeRes.waitMs,
-          writeExecMs: writeRes.execMs,
-          ...metrics,
-          snapshotDiffs: diffs,
-        });
-      }
-
-      // 2. Cancel-after-1st-review-key runs (only when historyPerTable > 0 and --cancel enabled)
-      if (opts.cancel && historyPerTable > 0) {
+        // 1. Concurrent (uncancelled) runs + idle control before each
         for (let r = 0; r < opts.runs; r++) {
+          console.error(`[step] [${workload}] run ${r + 1}: clearing file & running idle rename...`);
           const clearBtn = page.getByRole('button', { name: '清除文件' });
           if (await clearBtn.isVisible().catch(() => false)) {
             await clearBtn.click();
             await page.getByText(/可新增 \d+ 个单词/).waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
           }
           const idle = await runPeerRename('book-b', 'B');
-          await page.evaluate(() => window.__histProbe.reset('trigger-on-review'));
+          idleRuns.push(idle);
+
+          const triggerMode = historyPerTable > 0 ? 'trigger-on-review' : 'trigger-on-preview-tx';
+          await page.evaluate((m) => window.__histProbe.reset(m, 1), triggerMode);
+
+          // Start rAF frame-gap monitor
+          await page.evaluate(() => {
+            window.__rafRunning = true;
+            window.__rafMaxGap = 0;
+            let last = performance.now();
+            const tick = (now) => {
+              const gap = now - last;
+              if (gap > window.__rafMaxGap) window.__rafMaxGap = gap;
+              last = now;
+              if (window.__rafRunning) requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          });
 
           const triggerPromise = new Promise((resolveTrigger, rejectTrigger) => {
-            const timer = setTimeout(() => rejectTrigger(new Error('Timed out waiting for trigger-on-review')), 30_000);
+            const timer = setTimeout(() => rejectTrigger(new Error(`Timed out waiting for ${triggerMode}`)), 30_000);
             currentTriggerResolve = (info) => {
               clearTimeout(timer);
               resolveTrigger(info);
             };
           });
 
-          const csvText = buildUnmatchedCsv(opts.inputCount, 100 + r);
-          const firstUpload = page.getByLabel('选择导入文件').setInputFiles({
-            name: `cancel-src-${r}.csv`,
+          const csvText = buildWorkloadCsv(workload, opts.inputCount, r, activePoolSlice);
+          const uiStart = performance.now();
+          const setFilesPromise = page.getByLabel('选择导入文件').setInputFiles({
+            name: `${workload}-${r}.csv`,
             mimeType: 'text/csv',
             buffer: Buffer.from(csvText, 'utf8'),
           });
 
-          const triggerInfo = await triggerPromise;
-
-          const replaceStart = performance.now();
-          const replacePromise = page.getByLabel('选择导入文件').setInputFiles({
-            name: `apple-only-${r}.csv`,
-            mimeType: 'text/csv',
-            buffer: Buffer.from('Word\napple\n', 'utf8'),
-          });
+          const trig = await triggerPromise;
+          console.error(`[step] [${workload}] run ${r + 1}: triggered (${JSON.stringify(trig)}), starting peer rename...`);
           const writePromise = runPeerRename('book-b', 'B');
 
-          let newPreviewDoneMs;
           let writeRes;
+          let uiTotalMs;
+          let summaryText;
           try {
-            await firstUpload;
-            await replacePromise;
-            await page.getByText('可新增 0 个单词，目标已有 1 个').waitFor({ timeout: opts.timeoutMs });
-            newPreviewDoneMs = +(performance.now() - replaceStart).toFixed(1);
+            await setFilesPromise;
+            const summaryLoc = page.getByText(/可新增 \d+ 个单词，目标已有 \d+ 个/);
+            await summaryLoc.waitFor({ timeout: opts.timeoutMs });
+            uiTotalMs = +(performance.now() - uiStart).toFixed(1);
+            summaryText = (await summaryLoc.textContent())?.trim() ?? '';
             writeRes = await writePromise;
           } catch (err) {
-            await writePromise.catch(() => {});
+            const diag = await page.evaluate(() => ({
+              p: {
+                requests: window.__histProbe.requests,
+                reviewCursorOpenCount: window.__histProbe.reviewCursorOpenCount,
+                reviewKeyCallbacks: window.__histProbe.reviewKeyCallbacks,
+                reviewGetAllCalls: window.__histProbe.reviewGetAllCalls,
+                reviewGetAllRows: window.__histProbe.reviewGetAllRows,
+                previewTxStartAt: window.__histProbe.previewTxStartAt,
+                previewTxEndAt: window.__histProbe.previewTxEndAt,
+                unhandled: window.__histProbe.unhandled,
+              },
+              text: document.body.innerText.slice(0, 600),
+            })).catch((e) => ({ evalErr: e.message }));
+            console.error(`[step] [${workload}] run ${r + 1}: caught error:`, err.message, 'diag=', JSON.stringify(diag));
+            await Promise.race([writePromise.catch(() => {}), new Promise((res) => setTimeout(res, 2000))]);
             throw err;
           }
 
           const metrics = await page.evaluate(() => {
+            window.__rafRunning = false;
             const p = window.__histProbe;
             p.enabled = false;
             return {
-              oldTxMs:
+              previewTxMs:
                 p.previewTxStartAt !== null && p.previewTxEndAt !== null
                   ? +(p.previewTxEndAt - p.previewTxStartAt).toFixed(1)
                   : null,
-              oldTxAborted: p.previewTxAborted,
+              txCount: p.txCount,
+              previewTxCount: p.previewTxCount,
               requests: p.requests,
               reviewCursorOpenCount: p.reviewCursorOpenCount,
               reviewKeyCallbacks: p.reviewKeyCallbacks,
-              reviewKeysBeforeAbort: p.reviewKeysBeforeAbort,
-              reviewKeysAfterAbort: p.reviewKeysAfterAbort,
+              reviewGetAllCalls: p.reviewGetAllCalls,
+              reviewGetAllRows: p.reviewGetAllRows,
+              maxFrameGapMs: +window.__rafMaxGap.toFixed(1),
               unhandled: [...p.unhandled],
             };
           });
 
           const afterSnap = await takeSnapshot();
           const diffs = Object.keys(baselineSnap).filter((k) => baselineSnap[k] !== afterSnap[k]);
-          cancelRuns.push({
+          concurrentRuns.push({
             run: r + 1,
-            triggerKind: triggerInfo?.kind ?? 'unknown',
             idleMs: idle.totalMs,
+            uiTotalMs,
+            summaryText,
             writeTotalMs: writeRes.totalMs,
             writeWaitMs: writeRes.waitMs,
             writeExecMs: writeRes.execMs,
-            newPreviewDoneMs,
             ...metrics,
             snapshotDiffs: diffs,
           });
         }
-      }
 
-      const summary = {
-        browser: opts.browser,
-        dbVersion: baseSeed.version,
-        historyPerTable,
-        totalHistoryRows: historyPerTable * 2,
-        distinctHistoryWordIds: distinctTarget,
-        inputCount: opts.inputCount,
-        idleMedianMs: median(idleRuns.map((x) => x.totalMs)),
-        concurrentWriteMedianMs: median(concurrentRuns.map((x) => x.writeTotalMs)),
-        concurrentRuns,
-        cancelWriteMedianMs: cancelRuns.length ? median(cancelRuns.map((x) => x.writeTotalMs)) : null,
-        cancelRuns,
-      };
-      allSummaries.push(summary);
-      console.log(JSON.stringify(summary, null, 2));
+        // 2. Cancel runs (when historyPerTable > 0 and --cancel enabled, only on first workload or explicit cancel)
+        if (opts.cancel && historyPerTable > 0 && workload === opts.workloads[0]) {
+          for (let r = 0; r < opts.runs; r++) {
+            const clearBtn = page.getByRole('button', { name: '清除文件' });
+            if (await clearBtn.isVisible().catch(() => false)) {
+              await clearBtn.click();
+              await page.getByText(/可新增 \d+ 个单词/).waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
+            }
+            const idle = await runPeerRename('book-b', 'B');
+            await page.evaluate((th) => window.__histProbe.reset('trigger-on-review', th), opts.cancelAt);
+
+            const triggerPromise = new Promise((resolveTrigger, rejectTrigger) => {
+              const timer = setTimeout(() => rejectTrigger(new Error('Timed out waiting for trigger-on-review')), 30_000);
+              currentTriggerResolve = (info) => {
+                clearTimeout(timer);
+                resolveTrigger(info);
+              };
+            });
+
+            const csvText = buildWorkloadCsv(workload, opts.inputCount, 100 + r, activePoolSlice);
+            const firstUpload = page.getByLabel('选择导入文件').setInputFiles({
+              name: `cancel-${workload}-${r}.csv`,
+              mimeType: 'text/csv',
+              buffer: Buffer.from(csvText, 'utf8'),
+            });
+
+            const triggerInfo = await triggerPromise;
+
+            const replaceStart = performance.now();
+            const replacePromise = page.getByLabel('选择导入文件').setInputFiles({
+              name: `apple-only-${r}.csv`,
+              mimeType: 'text/csv',
+              buffer: Buffer.from('Word\napple\n', 'utf8'),
+            });
+            const writePromise = runPeerRename('book-b', 'B');
+
+            let newPreviewDoneMs;
+            let writeRes;
+            try {
+              await firstUpload;
+              await replacePromise;
+              await page.getByText('可新增 0 个单词，目标已有 1 个').waitFor({ timeout: opts.timeoutMs });
+              newPreviewDoneMs = +(performance.now() - replaceStart).toFixed(1);
+              writeRes = await writePromise;
+            } catch (err) {
+              await writePromise.catch(() => {});
+              throw err;
+            }
+
+            const metrics = await page.evaluate(() => {
+              const p = window.__histProbe;
+              p.enabled = false;
+              return {
+                oldTxMs:
+                  p.previewTxStartAt !== null && p.previewTxEndAt !== null
+                    ? +(p.previewTxEndAt - p.previewTxStartAt).toFixed(1)
+                    : null,
+                cancelToTxEndMs:
+                  p.abortTriggeredAt !== null && p.previewTxEndAt !== null
+                    ? +(p.previewTxEndAt - p.abortTriggeredAt).toFixed(1)
+                    : null,
+                oldTxAborted: p.previewTxAborted,
+                requests: p.requests,
+                reviewCursorOpenCount: p.reviewCursorOpenCount,
+                reviewKeyCallbacks: p.reviewKeyCallbacks,
+                reviewGetAllCalls: p.reviewGetAllCalls,
+                reviewKeysBeforeAbort: p.reviewKeysBeforeAbort,
+                reviewKeysAfterAbort: p.reviewKeysAfterAbort,
+                unhandled: [...p.unhandled],
+              };
+            });
+
+            const afterSnap = await takeSnapshot();
+            const diffs = Object.keys(baselineSnap).filter((k) => baselineSnap[k] !== afterSnap[k]);
+            cancelRuns.push({
+              run: r + 1,
+              cancelAt: opts.cancelAt,
+              triggerKind: triggerInfo?.kind ?? 'unknown',
+              idleMs: idle.totalMs,
+              writeTotalMs: writeRes.totalMs,
+              writeWaitMs: writeRes.waitMs,
+              writeExecMs: writeRes.execMs,
+              newPreviewDoneMs,
+              ...metrics,
+              snapshotDiffs: diffs,
+            });
+          }
+        }
+
+        const summary = {
+          browser: opts.browser,
+          workload,
+          dbVersion: baseSeed.version,
+          recallRows: historyPerTable,
+          spellingRows: spellingTarget,
+          totalHistoryRows: historyPerTable + spellingTarget,
+          distinctHistoryWordIds: distinctTarget,
+          inputCount: opts.inputCount,
+          idleMedianMs: median(idleRuns.map((x) => x.totalMs)),
+          previewUiMedianMs: median(concurrentRuns.map((x) => x.uiTotalMs)),
+          concurrentWriteMedianMs: median(concurrentRuns.map((x) => x.writeTotalMs)),
+          concurrentRuns,
+          cancelWriteMedianMs: cancelRuns.length ? median(cancelRuns.map((x) => x.writeTotalMs)) : null,
+          cancelRuns,
+        };
+        allSummaries.push(summary);
+        console.log(JSON.stringify(summary, null, 2));
+      }
     } finally {
       await context.close();
       if (browser) await browser.close();
