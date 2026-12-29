@@ -1349,9 +1349,49 @@ SR-6/7/8 五轮各 1 项通过，耗时依次 6.6、6.6、11.3、6.6、6.6 秒�
 
 ### 永久回归与验证结果（第二轮定向修复后全量更新）
 
-- **新增与加固专项**：新增 [src/services/import-draft-round2-fixes.test.ts](../src/services/import-draft-round2-fixes.test.ts)（+8 项，覆盖 `nextAsciiCasingInTrie` 5,000+ 随机对照、半开 UTF-16 范围代数、**U-1..U-15** 双库与官方 `importWords` 逐 ID 与计数一致、**TX-1..TX-20** 独立/嵌套事务所有权与真实提交/回滚验证、210 组种子 `20260412` 随机差异对照含跨本 ID 校验与双库 `invalid-selection`）；加固 `import-draft-history-concurrency.test.ts`（C-16/17/18/19/31 全部 16 表逐值比对、C-22 实证拼写游标在途取消与必抛 `AbortError`、双库 `invalid-selection`）与 `e2e/import-draft-recovery.spec.ts`（Phase B 绑定预览事务并断言 `abortedAtCount !== null && oldTxAborted === true`，新增 Phase C 生产 PWA 高命中自适应批读与 `AB\uFFFFZ` Unicode 端到端回归）。
+- **新增与加固专项**：新增 [src/services/import-draft-round2-fixes.test.ts](../src/services/import-draft-round2-fixes.test.ts)（+8 项，覆盖 `nextAsciiCasingInTrie` 5,000+ 随机对照、半开 UTF-16 范围代数、**U-1..U-15** 双库与官方 `importWords` 逐项目标身份与计数一致、**TX-1..TX-20** 独立/嵌套事务所有权与真实提交/回滚验证、210 组种子 `20260412` 随机差异对照含跨本与单 ID 区分探针及双库 `invalid-selection`）；加固 `import-draft-history-concurrency.test.ts`（C-16/17/18/19/31 全部 16 表逐值比对、C-22 实证拼写游标在途取消与必抛 `AbortError`、双库 `invalid-selection`）与 `e2e/import-draft-recovery.spec.ts`（Phase B 绑定预览事务并断言 `abortedAtCount !== null && oldTxAborted === true`，新增 Phase C 生产 PWA 高命中自适应批读与 `AB\uFFFFZ` Unicode 端到端回归）。
 - **专项 3 轮与双时区**：4 套导入草稿专项连续 3 轮均 **40/40**（`4.76s` / `4.6s` / `4.6s`）；10 文件直接相关套件（含 `backup.test.ts`）在 `TZ=UTC`（`12.37s`）与 `TZ=Asia/Shanghai`（`12.20s`）均 **210/210** 通过。
 - **默认并行全量 `npm test` 连续五轮**：81 文件 **740/740** 全部一次通过（较 732 基线净增 8 项，0 失败、0 跳过），五轮耗时 `18.00s`、`17.35s`、`17.55s`、`17.46s`、`17.57s`。
 - **构建与普通 E2E**：`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项）通过；`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**（1.9m）。
 - **双端生产 PWA（Chromium + WebKit）**：直接相关 4 套（`import-draft-recovery.spec.ts`、`pwa-audit.spec.ts`、`wordbook-refinement.spec.ts`、`study-readonly-interfaces.spec.ts`）首次联合运行 **55/56**（WebKit **28/28** 全通过；Chromium 27/28，仅第 4 项 Phase B 新增的 `oldTxAborted` 强断言因新版 `O(L)` 字典树在 Chromium 上约 2ms 即完成 260 词扫描、早于 Playwright IPC 投递替换文件而收到 `false`，属测试夹具竞态，零业务缺陷）。为测试探针 Phase B 补充只读保活门控后，双端重跑 `import-draft-recovery.spec.ts` **8/8 全部通过**（Chromium 4/4 `2.0/1.8/1.6/2.1s`、WebKit 4/4 `16.9/15.7/14.7/35.7s`，Phase B `abortedAtCount !== null && oldTxAborted === true` 与 Phase C 高命中 + `AB\uFFFFZ` 均通过，0 失败、0 跳过）。
 - **尚存限制与透明说明**：① `recallReviews`/`spellingReviews` 在触发高命中批读后使用 `IDBIndex.getAll` 仅提取 `wordId`（未命中/稀疏场景仍为 100% 仅键 `openKeyCursor`），源于 IndexedDB 规范中复合索引 `getAllKeys` 仅返回 UUID 主键且 Windows WebKit 单步游标存在约 `15.3 ms` IPC 往返下限；`wordNotes`、词典、自定义词、成员与双卡全程保持 100% 仅键读取。② Windows WebKit 50k/100k 扩展历史受限于单次 `put` 约 15ms 的建数耗时，本轮在 Node 与 Chromium 全量实测至 100,000 行，WebKit 完整实测 0 / 1,000 / 21,000（不同词 + 集中 500 词）全部核心档位。③ 既有 WebKit SW 启动及离线导航偶发风险仍需后续独立跟踪（本批未修改正式 SW），iPhone / iPad 真机验收、8D-3 全应用综合验收与主题设计尚未开始。
+
+### PR #32 第三轮最小定向修复（P2-A / P2-B / 异常优先级）
+
+> 基线与范围：沿用分支 `ag/import-draft-recovery-performance` 与原 Draft PR #32，修复前 HEAD `4b7b6cbb4354df38ffba13990ac14308e5aa268a`（远端 CI `52517288137`），`main` 基线 `0eb409e23182bcbabd14950961c2c98cf1238531`。仅改动授权文件：`src/lib/prefix-ranges.ts`（新增纯 UTF-16 前缀区间辅助模块）、`src/services/dictionary-data.ts`（仅修正 `readWordCandidates` 非 ASCII 前缀读取范围）、`src/lib/word-case-prefixes.ts`、`src/services/import-draft-preview-helpers.ts`、`src/services/import-draft-preview.ts` 及直接相关测试与文档。未修改 `src/services/word-import.ts` 写事务语义、`src/lib/word-identity.ts` 身份规则、Dexie v4/原生 40、索引、13 表、`runtimeState4.generation`、Backup v5、`runDataWrite`/`trackAppWrite`、FSRS-6、8A/8B/8C 服务、SW、依赖、CI 或全局测试配置。
+
+#### 1. 两项 P2 与异常优先级根因、修复前复现与正式修复
+
+1. **P2-A（Unicode 预览与正式导入 `importWords` 身份不一致）**：
+   - **修复前复现（`4b7b6cb`）**：在隔离双库重放独立审查 `audit32-4b7b6cb/u.log` 全部 24 组用例，确认 **10/24 失败**（`A\uFFFFb`、`A\uFFFF`、`A\uFFFF\uFFFFZ`、`\uFFFF\uFFFFZ`、`😀\uFFFFZ` × `{member, history}`）：例如仅成员存在 `word:v1:A\uFFFFb` 时输入 `a\uFFFFb`，预览返回 `{ existing: 1, addable: 0 }`，而正式 `importWords` 遗漏 `A\uFFFFb` 并新建 `word:v1:a\uFFFFb` 及空白自定义占位词。
+   - **根因**：`src/services/dictionary-data.ts` 的 `readWordCandidates` 对非 ASCII 前缀调用 Dexie 4.4.7 `table.where('wordId').startsWithAnyOf(prefixes)`，其内部实现等价于 `inAnyRange(prefixes.map(s => [s, s + '\uffff']))` 且默认 `includeUppers: false`（排他上界 `prefix + '\uffff'`），从而漏掉 `prefix + '\uffff'` 及所有 `prefix + '\uffff' + suffix`。
+   - **正式修复**：抽取纯字符串区间模块 [src/lib/prefix-ranges.ts](../src/lib/prefix-ranges.ts)（`computeStrictPrefixUpperBound`、`buildMergedPrefixRanges`），供 `dictionary-data.ts` 与 `import-draft-preview-helpers.ts` 共同复用（避免业务查询反向依赖预览服务）。`readWordCandidates` 改用 `table.where('wordId').inAnyRange(finiteRanges, { includeLowers: true, includeUppers: false })`（全 `0xFFFF` 无有限上界时用 `aboveOrEqual`），不改变既有 `matchWordId` 业务契约，修复后 `u.log` **24/24 全部一致**，`lookupWord`、`previewImportDraft` 与 `importWords` 三方完全对齐。
+2. **P2-B（Unicode 冷启动导致嵌套外层写事务部分提交）**：
+   - **修复前复现（`4b7b6cb`）**：在独立冷进程中，未预热 `word-case-prefixes.ts` 缓存，外层兼容 `runDataWrite` 先写入 `pre` 再嵌套调用 `previewImportDraft('book-a', ['éclair'], { signal })`：微任务取消被捕获时第二笔 `post` 抛 `TransactionInactiveError` 且 `pre` 已落库；未捕获取消时同样保留 `pre`（发生部分提交）；即使无取消也触发 `TransactionInactiveError` 且 `pre` 提前提交。
+   - **根因**：`previewImportDraft` 在识别 `Dexie.currentTransaction` 之前 `await prepareCaseKeySearch`，而 `word-case-prefixes.ts` 冷启动每 65,536 码位执行 `setTimeout(0)` 宏任务让出，使外层无待决请求的原生 `IDBTransaction` 提前自动提交。
+   - **正式修复**：
+     - 在 [src/lib/word-case-prefixes.ts](../src/lib/word-case-prefixes.ts) 将首字符映射构建优化为精确的 BMP（`0x0000–0x33FF`、`0xA000–0xABFF`、`0xF900–0xFFFF`）+ SMP（`0x10000–0x1FFFF`）+ Unicode 3.12 解析法韩文音节（`0xAC00–0xD7A3`），经 Node/Chromium/WebKit 全码位（`0..0x10FFFF`）穷举对照证实与全量扫描 **0 差异**，耗时由 ~108–136 ms 降至 ~16–24 ms；提供零让出 `prepareCaseKeySearchSync` 与保留分段异步且支持按调用方独立取消（`options?.signal`）与异常自愈清理的 `prepareCaseKeySearch`。
+     - 在 [src/services/import-draft-preview.ts](../src/services/import-draft-preview.ts) 于任何异步等待前先行检测 `Dexie.currentTransaction`：处于活跃外层事务（含冷启动或共享异步初始化在途 `UB-13`）时直接走 `prepareCaseKeySearchSync` 保持零宏任务让出与完整外层事务原子性；独立调用继续使用异步可取消的 `prepareCaseKeySearch`。
+3. **异常优先级与 P3 修正**：
+   - 调整前置 `Promise.allSettled` 判定顺序及底层 `onerror`/外层 `catch` 规整逻辑，仅当 `signal?.aborted` 且底层错误属于取消派生（`AbortError` / `TransactionInactiveError` / `InvalidStateError`）时规整为 `AbortError`；已确定的 `DataGenerationError`（`generation-unavailable` / `generation-changed`）、`WordbookError`、`WordImportError` 与真实原生 `DataError` 即使随后发生 `signal.abort()` 亦完整保留。同步修正 `import-draft-preview.ts` 过时的 `>= 16` 步注释，并加固 `import-draft-round2-fixes.test.ts` 的 `TX-16`（改为原生非法键 `DataError`）、`TX-17`（补充嵌套校验）与 210 组差异单 ID 区分探针。
+
+#### 2. 真实浏览器冷启动（Chromium + WebKit 各 3 轮）与 WebKit 性能保护
+
+- **Chromium + WebKit 独立冷上下文实证（每组全新 `browser.newContext()`，零预热，共 30/30 全通过）**：
+  - Chromium（每项 3 轮）：`UB-1` 正常冷嵌套 `16.7 / 16.4 / 16.3 ms`（预热后 `1.1–1.4 ms`，`complete`，仅 `wordbooks` 含 `pre+post`）；`UB-6` 冷取消捕获 `15.0 / 15.0 / 15.2 ms`（`complete`，`pre+post`）；`UB-7` 冷取消未捕获 `14.6 / 15.1 / 14.6 ms`（`abort`，16 存储与事务前完全一致）；`UB-8` 捕获后外层自抛 `14.7 / 14.7 / 16.6 ms`（`abort`，16 存储完全一致）；`UB-13` 共享异步初始化在途嵌套 `15.3 / 15.3 / 15.6 ms`（`complete`，`pre+post` 且独立调用返回 `existing: 1`）。
+  - WebKit（每项 3 轮）：`UB-1` `280 / 275 / 280 ms`（预热后 `229–230 ms`，`complete`，`pre+post`）；`UB-6` `63 / 62 / 61 ms`（`complete`，`pre+post`）；`UB-7` `44 / 45 / 45 ms`（`abort`，16 存储零变更）；`UB-8` `45 / 45 / 44 ms`（`abort`，16 存储零变更）；`UB-13` `288 / 276 / 273 ms`（`complete`，`pre+post` 且独立调用返回 `existing: 1`）。
+- **Windows WebKit 生产 PWA 性能保护复核（`e2e/import-draft-history-benchmark.mjs`，全部 `snapshotDiffs = []`、`unhandled = []`）**：
+  - `P-1` 21,000 历史 1,000 未命中：并发改名 **`455 ms`** `[454,455,456]`（22 游标键 / 0 批读 / 15 req）。
+  - `P-6` 21,000 历史 1,000 高命中：并发改名 **`277 ms`** `[275,277,277]`（12 游标键 / 4 批读 4,432 行 / 19 req，最大帧间隔 `31–32 ms`）。
+  - `P-12` 1,000 背诵真实 CSV：并发改名 **`150 ms`** `[151,150,150]`（6 游标键 / 1 批读 994 行 / 16 req；注：首次在深路径新建冷 WebKit 配置时出现 1 次 `#/settings` 15s 初始化超时，换用短配置路径与端口 `4398` 后 3/3 完成）。
+  - `P-11` 21,000 历史 Unicode 混合：并发改名 **`1,878 ms`** `[1878,1881,1873]`（首轮冷 Unicode 缓存 UI `2,795.7 ms` / 最大帧间隔 `31 ms`，第 2/3 轮预热后 UI `2,644.7 / 2,633.4 ms` / 最大帧间隔 `32–33 ms`，与 `4b7b6cb` 中位 `1,872 ms` 一致无退化）。
+  - `P-7` 21,000 集中 500 词：并发改名 **`398 ms`** `[398,397,398]`（12 游标键 / 12 批读 / 27 req）。
+  - `P-13` 首键取消：`26 / 29 / 29 ms`（中位 **`29 ms`**，`cancelToTxEnd 4–7 ms`，`oldTxAborted: true`，取消后仅 `1` 键）；`P-14` 第 10 键取消：`63 ms`（空闲 `63 ms` / `writeWait 16 ms`，`cancelToTxEnd 5 ms`，`oldTxAborted: true`，取消后 `1` 键）。
+
+#### 3. 第三轮正式验证结果
+
+- **新增永久测试**：新增 [src/services/import-draft-round3-fixes.test.ts](../src/services/import-draft-round3-fixes.test.ts)（+8 项：纯区间与全码位 `0..0x10FFFF` 零差异等价校验、完整重放 `u.log` 24 组、`UA-1..UA-18` 覆盖全引用表与 Backup v5、`UB-1..UB-20` 真模块隔离冷启动、`actual.log` 全部 8 组代次与原生 `DataError` 异常优先级矩阵）；在 `e2e/import-draft-recovery.spec.ts` 新增真实生产 PWA `P2-A PM7` 端到端回归（覆盖 `a\uFFFFb`、`a\uFFFF`、`😀\uFFFFz` 恢复草稿预览与正式 `开始导入`）。
+- **定向与双时区**：4 套核心专项连续 3 轮均 **36/36**（`2.77s / 2.75s / 2.68s`）；10 文件直接相关套件在 `TZ=UTC`（`5.23s`）与 `TZ=Asia/Shanghai`（`4.79s`）均 **173/173** 通过。
+- **默认并行全量 `npm test` 连续五轮**：82 文件 **748/748** 全部一次通过（较 `4b7b6cb` 740 项净增 8 项，0 失败、0 跳过），五轮耗时 `17.27s`、`17.34s`、`17.75s`、`17.72s`、`17.78s`。
+- **构建与普通 E2E**：`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项）通过；`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**（`1.8m`）。
+- **双端生产 PWA（Chromium + WebKit）**：4 套联合（`import-draft-recovery.spec.ts`、`pwa-audit.spec.ts`、`wordbook-refinement.spec.ts`、`study-readonly-interfaces.spec.ts`）原有 56 项 **56/56 首次全部通过（0 失败、0 跳过）**；新增第 5 项 PM7 端到端用例在开发期经两处夹具修正（清理 `createBook` 默认示例词、切换至「文件」标签并进入恢复草稿态）后，双端重跑 `import-draft-recovery.spec.ts` **10/10 全部通过**（Chromium 5/5 `2.1/1.8/1.6/2.1/1.5s`，WebKit 5/5 `18.0/16.1/13.9/36.2/11.5s`）。既有 WebKit SW 启动/冷配置初始化偶发超时问题仍未宣称关闭，iPhone/iPad 真机验收仍待执行。

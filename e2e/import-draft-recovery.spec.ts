@@ -942,3 +942,180 @@ test('8D-2b P2-1 / C-16 / C-20: 真实非空历史评分表下跳扫有界、首
   expect(unhandled).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
+
+test('8D-2b P2-A PM7: 单字符前缀 U+FFFF 与非 BMP+U+FFFF 成员在生产 PWA 预览与正式导入完全一致且零重复占位', async ({ page, pages }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+
+  const initial = await readLearningData(page);
+  const bookA = initial.stores.wordbooks[0] as { id: string; name: string };
+  const seededIds = ['word:v1:A\uFFFFb', 'word:v1:A\uFFFF', 'word:v1:\u{1F600}\uFFFFZ'];
+
+  // Clear sample words from createBook and seed ONLY member-only Unicode identities (zero customWords/cards/dict)
+  await page.evaluate(
+    async ({ bookId, wordIds }) => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('WordFlow');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const tx = db.transaction(['user4_wordbookMembers'], 'readwrite');
+      const store = tx.objectStore('user4_wordbookMembers');
+      store.clear();
+      wordIds.forEach((wordId, idx) => {
+        store.put({ wordbookId: bookId, wordId, position: idx });
+      });
+      await new Promise<void>((res, rej) => {
+        tx.oncomplete = () => res();
+        tx.onerror = () => rej(tx.error);
+      });
+      db.close();
+    },
+    { bookId: bookA.id, wordIds: seededIds },
+  );
+
+  const baseline = await readLearningData(page);
+  expect(baseline.stores.customWords).toEqual([]);
+  expect(
+    (baseline.stores.wordbookMembers as Array<{ wordId: string }>).map((m) => m.wordId).sort(),
+  ).toEqual([...seededIds].sort());
+
+  // 1. Exact PM7 counterexample: upload 2-line CSV (`Word\na\uFFFFb`) and enter recovered-draft preview on bookA
+  await page.goto(pages.url + '#/books');
+  await page.goto(pages.url + '#/books/' + bookA.id + '/import');
+  await page.getByRole('radio', { name: '文件' }).click();
+  await page.getByLabel('选择导入文件').setInputFiles({
+    name: 'pm7.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('Word\na\uFFFFb\n', 'utf8'),
+  });
+  await expect(page.getByText(/共 1 行数据 · 识别到 1 个单词/)).toBeVisible();
+
+  // Enter recovered-draft mode (target disappears during verifyCreated -> return to bookA with draft preserved)
+  await page.getByRole('button', { name: /选择目标单词本/ }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('新建单词本', { exact: true }).fill('PM7临时本');
+  const gate = await page.evaluateHandle(() => {
+    const origAdd = IDBObjectStore.prototype.add;
+    const origGet = IDBObjectStore.prototype.get;
+    const state = { creates: 0, reads: 0, held: false, release: () => {}, origAdd, origGet };
+    IDBObjectStore.prototype.add = function (value, key) {
+      if (this.name === 'user4_wordbooks') state.creates++;
+      return origAdd.call(this, value, key);
+    };
+    IDBObjectStore.prototype.get = function (key) {
+      if (
+        state.creates &&
+        this.name === 'runtimeState4' &&
+        key === 'generation' &&
+        this.transaction.mode === 'readonly' &&
+        this.transaction.objectStoreNames.length === 1
+      ) {
+        state.reads++;
+        if (state.reads === 2) {
+          const req = origGet.call(this, key);
+          Object.defineProperty(req, 'onsuccess', {
+            set(handler: (event: Event) => void) {
+              req.addEventListener(
+                'success',
+                (event) => {
+                  state.held = true;
+                  state.release = () => handler.call(req, event);
+                },
+                { once: true },
+              );
+            },
+          });
+          return req;
+        }
+      }
+      return origGet.call(this, key);
+    };
+    return state;
+  });
+  await dialog.getByRole('button', { name: '创建', exact: true }).click();
+  await expect.poll(() => gate.evaluate((s) => s.held)).toBe(true);
+  // Delete the temporary book so verifyCreated triggers recovered-draft mode without keeping any extra book
+  await page.evaluate(async (keepId) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open('WordFlow');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction(['user4_wordbooks'], 'readwrite');
+    const store = tx.objectStore('user4_wordbooks');
+    const all = await new Promise<Array<{ id: string }>>((res, rej) => {
+      const r = store.getAll();
+      r.onsuccess = () => res(r.result as Array<{ id: string }>);
+      r.onerror = () => rej(r.error);
+    });
+    for (const b of all) {
+      if (b.id !== keepId) store.delete(b.id);
+    }
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  }, bookA.id);
+  await gate.evaluate((s) => {
+    IDBObjectStore.prototype.add = s.origAdd;
+    IDBObjectStore.prototype.get = s.origGet;
+    s.release();
+  });
+  await expect(page.getByText('目标词本已不可用')).toBeVisible();
+  await page.getByRole('button', { name: '返回原目标并保留草稿' }).click();
+
+  // Recovered-draft preview must recognize existing `word:v1:A\uFFFFb` (addable 0, existing 1) with zero writes
+  await expect(page.getByText('可新增 0 个单词，目标已有 1 个')).toBeVisible();
+  expect(await readLearningData(page)).toEqual(baseline);
+
+  // Also test replacing CSV while in recovered-draft mode with `a\uFFFF` + `😀\uFFFFz`
+  await page.getByLabel('选择导入文件').setInputFiles({
+    name: 'pm7-extra.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('Word\na\uFFFF\n\u{1F600}\uFFFFz\n', 'utf8'),
+  });
+  await expect(page.getByText('可新增 0 个单词，目标已有 2 个')).toBeVisible();
+  expect(await readLearningData(page)).toEqual(baseline);
+
+  // Switch back to exact PM7 CSV (`a\uFFFFb`) and submit official import
+  await page.getByLabel('选择导入文件').setInputFiles({
+    name: 'pm7-submit.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('Word\na\uFFFFb\n', 'utf8'),
+  });
+  await expect(page.getByText('可新增 0 个单词，目标已有 1 个')).toBeVisible();
+  await page.getByRole('button', { name: '开始导入', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '导入结果' })).toBeVisible();
+  const boxes = page.locator('[class*="summaryBox"]');
+  await expect(boxes.nth(0)).toContainText('0');
+  await expect(boxes.nth(0)).toContainText('成功加入');
+  await expect(boxes.nth(1)).toContainText('1');
+  await expect(boxes.nth(1)).toContainText('重复跳过');
+  await expect(boxes.nth(2)).toContainText('0');
+  await expect(boxes.nth(2)).toContainText('未匹配词典');
+
+  // Database must remain 100% identical to baseline: no duplicate lowercase WordId, no placeholder customWord!
+  expect(await readLearningData(page)).toEqual(baseline);
+
+  // 2. Also submit `a\uFFFF` + `😀\uFFFFz` via official import and confirm zero extra placeholders
+  await page.getByRole('button', { name: '继续导入', exact: true }).click();
+  await page.getByRole('radio', { name: '文件' }).click();
+  await page.getByLabel('选择导入文件').setInputFiles({
+    name: 'pm7-extra-submit.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('Word\na\uFFFF\n\u{1F600}\uFFFFz\n', 'utf8'),
+  });
+  await expect(page.getByText(/共 2 行数据 · 识别到 2 个单词/)).toBeVisible();
+  await page.getByRole('button', { name: '开始导入', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '导入结果' })).toBeVisible();
+  await expect(boxes.nth(0)).toContainText('0');
+  await expect(boxes.nth(1)).toContainText('2');
+  expect(await readLearningData(page)).toEqual(baseline);
+  expect(pageErrors).toEqual([]);
+});

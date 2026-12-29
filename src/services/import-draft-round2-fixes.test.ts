@@ -5,6 +5,7 @@ import { createWordId, normalizeWordForMatch } from '../lib/word-identity';
 import type { DictionaryEntry, FsrsCardState, RecallReview, SpellingReview, WordId } from '../types';
 import { createBackupService } from './backup';
 import { DataGenerationError, runDataWrite } from './data-generation';
+import { wordIdentityTables } from './dictionary-data';
 import { createDictionaryService } from './dictionary';
 import { createImportDraftPreviewService } from './import-draft-preview';
 import {
@@ -746,26 +747,59 @@ describe('P2-NEW-3 transaction ownership & nested cancel safety (TX-1..TX-20)', 
     await expect(p1).rejects.toMatchObject({ name: 'AbortError' });
     await expect(p2).resolves.toMatchObject({ existingCount: 1, addableCount: 1 });
 
-    // TX-16: real IndexedDB error MUST NOT be disguised as AbortError when signal is not aborted
+    // TX-16: real native IndexedDB DataError MUST NOT be disguised as AbortError (both without abort and with late microtask abort)
     const origOpenKey = IDBIndex.prototype.openKeyCursor;
-    IDBIndex.prototype.openKeyCursor = function () {
-      throw new DOMException('Simulated index read failure', 'DataError');
+    let injectNativeDataError = true;
+    IDBIndex.prototype.openKeyCursor = function (...args: Parameters<typeof origOpenKey>) {
+      if (injectNativeDataError) {
+        injectNativeDataError = false;
+        return origOpenKey.call(this, Number.NaN as unknown as IDBKeyRange);
+      }
+      return origOpenKey.apply(this, args);
     };
-    const c16 = new AbortController();
-    await expect(
-      svc.previewImportDraft('book-a', ['tx16errword'], { expectedGeneration: 0, signal: c16.signal }),
-    ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
-    IDBIndex.prototype.openKeyCursor = origOpenKey;
+    try {
+      const c16 = new AbortController();
+      await expect(
+        svc.previewImportDraft('book-a', ['tx16errword'], { expectedGeneration: 0, signal: c16.signal }),
+      ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
 
-    // TX-17: generation-changed & generation-unavailable precedence (both standalone and nested)
+      // Also verify native DataError followed by late microtask abort keeps DataError (never masked as AbortError)
+      const c16Late = new AbortController();
+      injectNativeDataError = true;
+      IDBIndex.prototype.openKeyCursor = function (...args: Parameters<typeof origOpenKey>) {
+        if (injectNativeDataError) {
+          injectNativeDataError = false;
+          queueMicrotask(() => c16Late.abort());
+          return origOpenKey.call(this, Number.NaN as unknown as IDBKeyRange);
+        }
+        return origOpenKey.apply(this, args);
+      };
+      await expect(
+        svc.previewImportDraft('book-a', ['tx16errword2'], { expectedGeneration: 0, signal: c16Late.signal }),
+      ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
+    } finally {
+      IDBIndex.prototype.openKeyCursor = origOpenKey;
+    }
+
+    // TX-17: generation-changed & generation-unavailable precedence (both standalone and nested, including with late abort)
     await expect(svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 99 })).rejects.toSatisfy(
       (e: unknown) => e instanceof DataGenerationError && e.code === 'generation-changed',
     );
+    await runDataWrite(db, 0, [db.wordbooks, ...wordIdentityTables(db)], async () => {
+      await expect(svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 99 })).rejects.toSatisfy(
+        (e: unknown) => e instanceof DataGenerationError && e.code === 'generation-changed',
+      );
+    });
     const savedGen = await db.runtimeState.get('generation');
     await db.runtimeState.delete('generation');
     await expect(svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 0 })).rejects.toSatisfy(
       (e: unknown) => e instanceof DataGenerationError && e.code === 'generation-unavailable',
     );
+    await db.transaction('r', [db.runtimeState, db.wordbooks, ...wordIdentityTables(db)], async () => {
+      await expect(svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 0 })).rejects.toSatisfy(
+        (e: unknown) => e instanceof DataGenerationError && e.code === 'generation-unavailable',
+      );
+    });
     if (savedGen) await db.runtimeState.put(savedGen);
 
     // TX-19: 30x rapid cancel/restart cycles -> zero listener leaks, zero unhandled rejections, zero writes
@@ -845,17 +879,21 @@ describe('Round 2 differential parity: 210 fixed-seed randomized cases (case-den
       await db.wordbooks.bulkPut([
         { id: 'book-a', name: 'A', createdAt: 1000 },
         { id: 'book-other', name: 'Other', createdAt: 2000 },
+        { id: 'book-probe-pm7', name: 'ProbePM7', createdAt: 3000 },
       ]);
       await db.wordbookMembers.bulkPut([
         { wordbookId: 'book-a', wordId: createWordId('apple'), position: 0 },
         { wordbookId: 'book-a', wordId: createWordId('AB\uFFFFZ'), position: 1 },
         { wordbookId: 'book-a', wordId: createWordId('AB😀Z'), position: 2 },
         { wordbookId: 'book-a', wordId: createWordId('HistHit05'), position: 3 },
+        { wordbookId: 'book-a', wordId: createWordId('A\uFFFFb'), position: 4 },
         { wordbookId: 'book-other', wordId: createWordId('OtherOnly'), position: 0 },
         { wordbookId: 'book-other', wordId: createWordId('AmbCase'), position: 1 },
         { wordbookId: 'book-other', wordId: createWordId('AMBCASE'), position: 2 },
         { wordbookId: 'book-other', wordId: createWordId('Amb\uFFFFX'), position: 3 },
         { wordbookId: 'book-other', wordId: createWordId('AMB\uFFFFx'), position: 4 },
+        // Single-member probe wordbook used to prove concrete resolved WordId identity (not merely equal counts).
+        { wordbookId: 'book-probe-pm7', wordId: createWordId('A\uFFFFb'), position: 0 },
       ]);
       // 40 dense ASCII history hits + 10 Unicode history hits across recallReviews & spellingReviews
       const rRows: RecallReview[] = [];
@@ -886,7 +924,7 @@ describe('Round 2 differential parity: 210 fixed-seed randomized cases (case-den
     const tokenPool = [
       'apple', 'APPLE', 'Apple', 'aPpLe', 'us', 'US', 'Us',
       'café', 'CAFÉ', 'Cafe\u0301', 'straße', 'STRASSE', 'naïve',
-      'ab\uFFFFz', 'AB\uFFFFZ', 'ab😀z', '\uFFFFlead',
+      'ab\uFFFFz', 'AB\uFFFFZ', 'a\uFFFFb', 'A\uFFFFb', 'ab😀z', '\uFFFFlead',
       'customone', 'otheronly', 'ambcase', 'amb\uFFFFx', 'REVAMB',
       'hist\uFFFFtag', 'spell\uFFFFtag', 'éclair',
       ...Array.from({ length: 24 }, (_, i) => `DICTW${String(i).padStart(2, '0')}`),
@@ -955,7 +993,7 @@ describe('Round 2 differential parity: 210 fixed-seed randomized cases (case-den
       expect(preview.ambiguousInputCount, `case ${c}`).toBe(official.counts.ambiguous);
       expect(preview.ambiguousUniqueCount, `case ${c}`).toBe(ambUniqueB);
 
-      // Cross-book per-ID check on every 15th case: preview against book-other proves concrete resolved WordIds match B!
+      // Cross-book and single-ID disambiguating probe on every 15th case: proves concrete resolved WordIds match B!
       if (c % 15 === 0) {
         const otherMembers = new Set(
           (
@@ -971,6 +1009,14 @@ describe('Round 2 differential parity: 210 fixed-seed randomized cases (case-den
           selections,
         });
         expect(previewOther.existingCount, `case ${c} cross-book ID check`).toBe(expectedOtherExisting);
+
+        // Single-ID probe: `book-probe-pm7` holds ONLY `word:v1:A\uFFFFb`, distinguishing it from `word:v1:a\uFFFFb`.
+        const expectedPm7Existing = resolvedUniqueIdsB.has(createWordId('A\uFFFFb')) ? 1 : 0;
+        const previewPm7Probe = await previewSvc.previewImportDraft('book-probe-pm7', spellings, {
+          expectedGeneration: 0,
+          selections,
+        });
+        expect(previewPm7Probe.existingCount, `case ${c} concrete PM7 ID probe`).toBe(expectedPm7Existing);
       }
 
       // Revert DB-B writes so each case starts from identical DB state
