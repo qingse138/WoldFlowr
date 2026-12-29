@@ -9,6 +9,7 @@
 | 标识与时间 | `WordId`、`WordbookId`、`Timestamp`、`StudyDate` |
 | 词典与个人内容 | `DictionaryEntry`、`CustomWord`、`WordNote` |
 | 单词本与成员 | `Wordbook`、`WordbookMember`、`WordWordbookMembership`、`WordWordbookList` |
+| 导入草稿核对 | `ImportDraftPreviewOptions`、`ImportDraftPreviewResult`（`src/services/import-draft-preview.ts`） |
 | FSRS 状态 | `FsrsMemoryState`、`FsrsCardState` |
 | 背诵 | `RecallRating`、`RecallCard`、`RecallTask`、`RecallReview` |
 | 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview`、`SpellingTrainingOptions`、`SpellingCheckpoint`、`SpellingSubmission`、`SpellingRoundReview`、`SpellingRoundAnsweredItem`、`SpellingRoundMistakeItem`、`SpellingResetSource`、`SpellingResetRequest`、`SpellingResetAffectedWordbook`、`SpellingResetActiveSessionImpact`、`SpellingResetPreview`、`ConfirmSpellingResetInput`、`SpellingResetResult` |
@@ -267,6 +268,40 @@ importWordFile(wordbookId: WordbookId, file: File, options?: WordImportFileOptio
 importWords(wordbookId: WordbookId, spellings: readonly string[], options?: WordImportOptions, generation?: DataGeneration): Promise<WordImportResult>
 removeUnmatchedImportWord(wordbookId: WordbookId, wordId: WordId, generation?: DataGeneration): Promise<{ removed: boolean; placeholderDeleted: boolean }>
 ```
+
+导入草稿批量只读核对从 `src/services/import-draft-preview.ts` 导入：
+
+```ts
+interface ImportDraftPreviewOptions {
+  expectedGeneration?: DataGeneration
+  selections?: ReadonlyMap<string, WordId>
+  signal?: AbortSignal
+}
+
+interface ImportDraftPreviewResult {
+  wordbookId: WordbookId
+  generation: DataGeneration
+  activeDictionaryVersion: string | null
+  rawInputCount: number
+  validInputCount: number
+  ignoredInputCount: number
+  uniqueTargetCount: number
+  addableCount: number
+  matchedAddableCount: number
+  unmatchedAddableCount: number
+  existingCount: number
+  duplicateInputCount: number
+  ambiguousInputCount: number
+  ambiguousUniqueCount: number
+}
+
+previewImportDraft(wordbookId: WordbookId, spellings: readonly string[], options?: ImportDraftPreviewOptions): Promise<ImportDraftPreviewResult>
+createImportDraftPreviewService(database: WordFlowDatabase): { previewImportDraft }
+```
+
+- `previewImportDraft` 仅使用单个只读事务，在同一快照内依次校验持久代次（传入 `expectedGeneration` 且不匹配时抛 `DataGenerationError('generation-changed')`，不可读抛 `generation-unavailable`）、目标词本存在性（缺失抛 `WordbookError('wordbook-not-found')`）、当前已激活词典版本、精确及大小写候选身份（涵盖词典、自定义词条、成员/笔记/背诵与拼写卡片和流水及活跃会话，复用与 `importWords` 一致的 `cleanImportSpellings` 与 `matchWordId` 顺序规则）以及 `[wordbookId+wordId]` 目标成员归属。纯只读零写入，绝不替代正式 `importWords` 事务内校验与授权。
+- 小批量直接按组合键批量查核，大批量采用按唯一主键/首字符分桶的有界仅键读取（不反序列化词典正文、笔记正文、评分记录或无关词本成员），并在分块边界响应 `signal` 中止（抛出 `AbortError`）。非数组输入、非法代次或控制字符返回 `WordImportError('invalid-input')`，空白项计入 `ignoredInputCount`。
+- 计数与正式 `importWords` 保持精确对应：`validInputCount === counts.total`、`addableCount === counts.added`、`matchedAddableCount === counts.matched`、`unmatchedAddableCount === counts.unmatched`、`duplicateInputCount === counts.duplicate`、`ambiguousInputCount === counts.ambiguous`；同时提供去重目标维度的 `uniqueTargetCount`、`existingCount` 与 `ambiguousUniqueCount`（按清洗后输入去重）供界面预览。
 
 - 手动输入把整项视为一个拼写。粘贴和 TXT 使用换行、空格、英文及全角逗号和分号分隔。CSV 支持标准引号和转义，默认逗号分隔，可通过 `csvDelimiter` 选择分号或制表符。
 - CSV 预览返回列信息和前 10 条非空数据行，`rowCount` 是表头之外的非空记录数，`words` 是已选列的全部清理后拼写。自动选列适用于单列，或有唯一可识别单词表头的文件，例如 `Word`、`Headword`、`Vocabulary`、`英文单词` 和 `英語詞彙`。多列且无法唯一确定时，`selectedColumn` 和 `words` 为 `null`，界面可传入从 0 开始的 `csvWordColumn`。设置 `csvHeader: false` 可保留首行数据，设置 `true` 则明确首个非空记录为表头。

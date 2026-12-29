@@ -34,13 +34,14 @@ import { WordbookPicker } from '../components/WordbookPicker';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
 import { useWordbooks } from '../hooks/useWordbooks';
-import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
+import { getWordSpelling } from '../lib/word-identity';
 import {
   getWordDetails,
   lookupWord,
   saveCustomWord,
   type WordDetails,
 } from '../services/dictionary';
+import { previewImportDraft } from '../services/import-draft-preview';
 import {
   importWordFile,
   importWordInput,
@@ -54,7 +55,7 @@ import {
   type WordImportFileOptions,
   type WordImportResult,
 } from '../services/word-import';
-import { getWordbook, listWordbooksForWord } from '../services/wordbooks';
+import { getWordbook } from '../services/wordbooks';
 import { DataGenerationError, getDataGeneration, type DataGeneration } from '../services/data-generation';
 import type { CustomWord, Wordbook, WordbookId, WordId } from '../types';
 import styles from './ImportPage.module.css';
@@ -179,35 +180,17 @@ type DraftCheck = { requestKey: string; bookId: WordbookId; tab: ImportTab; inpu
 async function checkDraftWords(
   { input, tab, bookId }: DraftCheck,
   generation: DataGeneration,
-  current: () => boolean,
-) {
+  signal: AbortSignal,
+): Promise<string> {
   const words = typeof input === 'string'
     ? parseWordImport({ format: tab === 'paste' ? 'paste' : 'manual', text: input })
     : input;
-  const ids = new Set<WordId>();
-  const missing = new Set<string>();
-  let ambiguous = 0;
-  let existing = 0;
-  for (const word of new Set(words)) {
-    if (!current()) return null;
-    const match = await lookupWord(word);
-    if (match.kind === 'ambiguous') {
-      ambiguous++;
-    } else if (match.kind === 'matched') {
-      ids.add(match.entry.wordId);
-    } else {
-      const key = normalizeWordForMatch(word);
-      if (!missing.has(key)) ids.add(createWordId(word));
-      missing.add(key);
-    }
-  }
-  for (const id of ids) {
-    if (!current()) return null;
-    const { wordbooks } = await listWordbooksForWord(id, generation);
-    if (wordbooks.some(book => book.wordbookId === bookId)) existing++;
-  }
-  return `可新增 ${ids.size - existing} 个单词，目标已有 ${existing} 个` +
-    (ambiguous ? `，另有 ${ambiguous} 个待确认拼写` : '');
+  const preview = await previewImportDraft(bookId, words, {
+    expectedGeneration: generation,
+    signal,
+  });
+  return `可新增 ${preview.addableCount} 个单词，目标已有 ${preview.existingCount} 个` +
+    (preview.ambiguousUniqueCount ? `，另有 ${preview.ambiguousUniqueCount} 个待确认拼写` : '');
 }
 
 type DraftPreviewState =
@@ -222,16 +205,20 @@ function RecoveredDraftPreview({ draft }: { draft: DraftCheck }) {
   const [retryNonce, setRetryNonce] = useState(0);
   const [state, setState] = useState<DraftPreviewState>({ status: 'loading' });
   const activeTokenRef = useRef<symbol | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
 
   useEffect(() => {
+    const currentDraft = draftRef.current;
     const token = Symbol('draft-check');
+    const controller = new AbortController();
     activeTokenRef.current = token;
     const isCurrent = () => activeTokenRef.current === token;
     setState({ status: 'loading' });
 
-    void checkDraftWords(draft, generation, isCurrent).then(
+    void checkDraftWords(currentDraft, generation, controller.signal).then(
       (text) => {
-        if (!isCurrent() || !text) return;
+        if (!isCurrent()) return;
         setState({ status: 'ready', summary: text });
       },
       (error: unknown) => {
@@ -254,11 +241,12 @@ function RecoveredDraftPreview({ draft }: { draft: DraftCheck }) {
     });
 
     return () => {
+      controller.abort();
       if (activeTokenRef.current === token) {
         activeTokenRef.current = null;
       }
     };
-  }, [draft, generation, retryNonce]);
+  }, [draft.requestKey, generation, retryNonce]);
 
   if (state.status === 'loading') {
     return <p role="status" className={styles.previewMeta}>正在核对目标词本…</p>;
