@@ -375,7 +375,7 @@ describe('PR30 导入目标提交后核对', () => {
     } else {
       await screen.findByRole('button', { name: '选择目标单词本，当前为 ' + (scenario.includes('改名') ? '新名称' : '同名') });
       expect(path()).toBe(bookImportPath(created!.id));
-      if (scenario.includes('连续失败')) expect(checks).toHaveBeenCalledTimes(4);
+      if (scenario.includes('连续失败')) expect(checks).toHaveBeenCalledTimes(5);
     }
     expect(create).toHaveBeenCalledOnce();
     expect(await snapshot()).toEqual(baseline);

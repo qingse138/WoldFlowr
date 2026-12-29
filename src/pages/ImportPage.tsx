@@ -172,12 +172,15 @@ function describeImportFileError(err: unknown, ext: string): string {
 }
 
 type CreatedTarget = { book: Wordbook; generation: DataGeneration };
-type DraftCheck = { bookId: WordbookId; tab: ImportTab; input: string | string[] };
+type DraftCheck = { requestKey: string; bookId: WordbookId; tab: ImportTab; input: string | string[] };
 
 // Parsing is independent of the destination. Only re-evaluate membership when
 // recovering a draft. The import transaction still decides the final counts.
-async function checkDraftWords({ input, tab, bookId }: DraftCheck, generation: DataGeneration,
-  current: () => boolean) {
+async function checkDraftWords(
+  { input, tab, bookId }: DraftCheck,
+  generation: DataGeneration,
+  current: () => boolean,
+) {
   const words = typeof input === 'string'
     ? parseWordImport({ format: tab === 'paste' ? 'paste' : 'manual', text: input })
     : input;
@@ -207,22 +210,84 @@ async function checkDraftWords({ input, tab, bookId }: DraftCheck, generation: D
     (ambiguous ? `，另有 ${ambiguous} 个待确认拼写` : '');
 }
 
+type DraftPreviewState =
+  | { status: 'loading' }
+  | { status: 'ready'; summary: string }
+  | { status: 'restored'; message: string }
+  | { status: 'error'; message: string };
+
 // A long list or an invalid draft must not prevent returning to the editor.
 function RecoveredDraftPreview({ draft }: { draft: DraftCheck }) {
   const generation = useDataGeneration();
-  const [summary, setSummary] = useState('正在核对目标词本…');
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [state, setState] = useState<DraftPreviewState>({ status: 'loading' });
+  const activeTokenRef = useRef<symbol | null>(null);
+
   useEffect(() => {
-    let active = true;
-    void checkDraftWords(draft, generation, () => active).then(
-      text => { if (active && text) setSummary(text); },
-      error => {
-        if (active) setSummary(error instanceof DataGenerationError
-          ? error.message : '暂时无法核对目标词本中的重复词，请检查草稿。');
+    const token = Symbol('draft-check');
+    activeTokenRef.current = token;
+    const isCurrent = () => activeTokenRef.current === token;
+    setState({ status: 'loading' });
+
+    void checkDraftWords(draft, generation, isCurrent).then(
+      (text) => {
+        if (!isCurrent() || !text) return;
+        setState({ status: 'ready', summary: text });
       },
+      (error: unknown) => {
+        if (!isCurrent()) return;
+        if (error instanceof DataGenerationError && error.code === 'generation-changed') {
+          setState({ status: 'restored', message: error.message });
+          return;
+        }
+        setState({
+          status: 'error',
+          message: error instanceof DataGenerationError
+            ? error.message
+            : '暂时无法核对目标词本中的重复词，请检查草稿。',
+        });
+      },
+    ).finally(() => {
+      if (activeTokenRef.current === token) {
+        activeTokenRef.current = null;
+      }
+    });
+
+    return () => {
+      if (activeTokenRef.current === token) {
+        activeTokenRef.current = null;
+      }
+    };
+  }, [draft, generation, retryNonce]);
+
+  if (state.status === 'loading') {
+    return <p role="status" className={styles.previewMeta}>正在核对目标词本…</p>;
+  }
+  if (state.status === 'ready') {
+    return <p role="status" className={styles.previewMeta}>{state.summary}</p>;
+  }
+  if (state.status === 'restored') {
+    return (
+      <div className={styles.draftNotice}>
+        <InlineMessage tone="error">{state.message}</InlineMessage>
+        <Link to="/books" target="_blank" rel="noopener noreferrer" className={styles.draftLink}>
+          在新页面重新打开单词本
+        </Link>
+      </div>
     );
-    return () => { active = false; };
-  }, [draft, generation]);
-  return <p role="status" className={styles.previewMeta}>{summary}</p>;
+  }
+  return (
+    <div className={styles.draftNotice}>
+      <p role="status" className={styles.previewMeta}>{state.message}</p>
+      <Button
+        variant="secondary"
+        compact
+        onClick={() => setRetryNonce((n) => n + 1)}
+      >
+        重新核对
+      </Button>
+    </div>
+  );
 }
 
 type TargetRecovery = CreatedTarget & {
@@ -255,8 +320,8 @@ export function ImportPage() {
   const [lostTarget, setLostTarget] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [draftRestored, setDraftRestored] = useState(false);
-  const [draftCheck, setDraftCheck] = useState<DraftCheck | null>(null);
-  const prepared = useRef<{ book: Wordbook; check: DraftCheck | null } | null>(null);
+  const [draftCheckEnabled, setDraftCheckEnabled] = useState(false);
+  const prepared = useRef<{ book: Wordbook; checkDraft: boolean } | null>(null);
 
   const [tab, setTab] = useState<ImportTab>('manual');
   const [manualText, setManualText] = useState('');
@@ -273,6 +338,8 @@ export function ImportPage() {
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [fileWords, setFileWords] = useState<string[] | null>(null);
+  const [fileWordsSeq, setFileWordsSeq] = useState(0);
+  const [fileParseToken, setFileParseToken] = useState(0);
   const [csvPreview, setCsvPreview] = useState<WordImportCsvPreview | null>(null);
   const filePreviewSeqRef = useRef(0);
 
@@ -334,12 +401,11 @@ export function ImportPage() {
     setDraftError(null);
     const loaded = prepared.current;
     prepared.current = null;
-    setDraftCheck(null);
     if (loaded && loaded.book.id === bookId) {
       setTargetBook(loaded.book);
       setBookLoadError(null);
       setBookLoading(false);
-      setDraftCheck(loaded.check);
+      if (loaded.checkDraft) setDraftCheckEnabled(true);
       return;
     }
     setTargetBook(null);
@@ -400,6 +466,8 @@ export function ImportPage() {
     const enc = toEncodingOption(encoding);
     setFileLoading(true);
     setFileError(null);
+    setFileWords(null);
+    setCsvPreview(null);
 
     if (ext === 'csv') {
       const options: WordImportFileOptions = {
@@ -410,13 +478,14 @@ export function ImportPage() {
       };
       void previewWordImportCsvFile(selectedFile, options).then(
         (preview) => {
-          if (seq !== filePreviewSeqRef.current) return;
+          if (seq !== filePreviewSeqRef.current || !aliveRef.current) return;
           setCsvPreview(preview);
           setFileWords(preview.words);
+          setFileWordsSeq(seq);
           setFileLoading(false);
         },
         (err: unknown) => {
-          if (seq !== filePreviewSeqRef.current) return;
+          if (seq !== filePreviewSeqRef.current || !aliveRef.current) return;
           setCsvPreview(null);
           setFileWords(null);
           setFileError(describeImportFileError(err, ext));
@@ -428,20 +497,21 @@ export function ImportPage() {
 
     void parseWordImportFile(selectedFile, { encoding: enc }).then(
       (words) => {
-        if (seq !== filePreviewSeqRef.current) return;
+        if (seq !== filePreviewSeqRef.current || !aliveRef.current) return;
         setCsvPreview(null);
         setFileWords(words);
+        setFileWordsSeq(seq);
         setFileLoading(false);
       },
       (err: unknown) => {
-        if (seq !== filePreviewSeqRef.current) return;
+        if (seq !== filePreviewSeqRef.current || !aliveRef.current) return;
         setCsvPreview(null);
         setFileWords(null);
         setFileError(describeImportFileError(err, ext));
         setFileLoading(false);
       },
     );
-  }, [selectedFile, encoding, csvHeaderChoice, csvDelimiter, userCsvColumn]);
+  }, [selectedFile, encoding, csvHeaderChoice, csvDelimiter, userCsvColumn, fileParseToken]);
 
   const ambiguousGroups = result?.ambiguous;
   useEffect(() => {
@@ -534,6 +604,16 @@ export function ImportPage() {
     };
   }, [result, visibleUnmatchedLimit]);
 
+  const invalidateFilePreview = (loading: boolean) => {
+    filePreviewSeqRef.current += 1;
+    setFileLoading(loading);
+    setFileWords(null);
+    setCsvPreview(null);
+    setFileError(null);
+    setSubmitError(null);
+    setFileParseToken((n) => n + 1);
+  };
+
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const picked = event.target.files?.[0] ?? null;
     event.target.value = '';
@@ -542,7 +622,16 @@ export function ImportPage() {
     setUserCsvColumn(undefined);
     setCsvHeaderChoice('auto');
     setCsvDelimiter(',');
-    setSubmitError(null);
+    invalidateFilePreview(true);
+  };
+
+  const handleClearFile = () => {
+    if (importing) return;
+    setSelectedFile(null);
+    setUserCsvColumn(undefined);
+    setCsvHeaderChoice('auto');
+    setCsvDelimiter(',');
+    invalidateFilePreview(false);
   };
 
   const activeCsvColumn = userCsvColumn ?? csvPreview?.selectedColumn ?? null;
@@ -646,6 +735,7 @@ export function ImportPage() {
       if (!aliveRef.current || epoch !== pageEpochRef.current) return;
 
       hydratedUnmatchedRef.current = new Set();
+      setDraftCheckEnabled(false);
       setResult(buildResultState(importRes, boundBook));
       setSelections(new Map());
       setAmbiguousError(null);
@@ -920,13 +1010,15 @@ export function ImportPage() {
     if (operationLockRef.current !== null || pendingDeleteItem) return;
     pageEpochRef.current += 1;
     hydratedUnmatchedRef.current = new Set();
+    filePreviewSeqRef.current += 1;
     setResult(null);
-    setDraftCheck(null);
+    setDraftCheckEnabled(false);
     setSelections(new Map());
     setAmbiguousError(null);
     setManualText('');
     setPasteText('');
     setSelectedFile(null);
+    setFileLoading(false);
     setFileWords(null);
     setCsvPreview(null);
     setFileError(null);
@@ -978,21 +1070,55 @@ export function ImportPage() {
   const displayedBookName = result ? result.bookName : targetBook.name;
   const canSwitchTargetBook = result === null && !anyAsyncBusy;
   const pickerCurrent = () => aliveRef.current && pickerEpoch === pageEpochRef.current && canSwitchTargetBook;
-  const draftInput = tab === 'file' ? fileWords : tab === 'paste' ? pasteText : manualText;
+
+  const activeDraftCheck: DraftCheck | null = (() => {
+    if (!draftCheckEnabled || result !== null || lostTarget) return null;
+    if (tab === 'file') {
+      if (!selectedFile || fileLoading || Boolean(fileError) || !fileWords || fileWords.length === 0) {
+        return null;
+      }
+      return {
+        requestKey: `${pageEpochRef.current}:${targetBook.id}:file:${fileWordsSeq}`,
+        bookId: targetBook.id,
+        tab: 'file',
+        input: fileWords,
+      };
+    }
+    if (tab === 'paste') {
+      if (!pasteText.trim() || pasteText !== debouncedPaste || pastePreview.error || pastePreview.words.length === 0) {
+        return null;
+      }
+      return {
+        requestKey: `${pageEpochRef.current}:${targetBook.id}:paste:${pasteText}`,
+        bookId: targetBook.id,
+        tab: 'paste',
+        input: pastePreview.words,
+      };
+    }
+    if (!manualText.trim()) return null;
+    return {
+      requestKey: `${pageEpochRef.current}:${targetBook.id}:manual:${manualText}`,
+      bookId: targetBook.id,
+      tab: 'manual',
+      input: manualText,
+    };
+  })();
 
   // Load the destination before replacing the route, so the mounted form still
   // owns the original book, File, parsing options and text if the target vanished.
-  async function enterTarget(id: WordbookId, current: () => boolean, created = false) {
-    const hasDraft = Boolean(selectedFile || manualText || pasteText);
-    // A draft may outlive delivery of a previously captured generation. Validate
-    // its authorization alongside the destination load, not in a retry loop.
+  // Always validate live generation regardless of whether a draft exists.
+  async function enterTarget(
+    id: WordbookId,
+    current: () => boolean,
+    expectedGeneration: DataGeneration = generation,
+  ) {
     const [destination, live] = await Promise.allSettled([
       getWordbook(id),
-      created && !hasDraft ? generation : getDataGeneration(),
+      getDataGeneration(),
     ]);
     if (!current()) return;
     if (live.status === 'rejected') throw live.reason;
-    if (live.value !== generation) throw new DataGenerationError('generation-changed');
+    if (live.value !== expectedGeneration) throw new DataGenerationError('generation-changed');
     if (destination.status === 'rejected') throw destination.reason;
     const found = destination.value;
     if (!found) {
@@ -1002,14 +1128,14 @@ export function ImportPage() {
       setDraftError(id === bookId ? '原目标也已不可用，请重新选择。' : null);
       return;
     }
-    const check = lostTarget && draftInput?.length ? { bookId: id, tab, input: draftInput } : null;
+    const enableDraftCheck = lostTarget;
     if (id === bookId) {
       setTargetBook(found);
-      setDraftCheck(check);
+      if (enableDraftCheck) setDraftCheckEnabled(true);
       setLostTarget(false);
       setDraftError(null);
     } else {
-      prepared.current = { book: found, check };
+      prepared.current = { book: found, checkDraft: enableDraftCheck };
       await navigate(bookImportPath(id), { replace: true });
     }
   }
@@ -1070,7 +1196,7 @@ export function ImportPage() {
         setRecovery({ ...target, problem: 'list' });
       } else {
         problem = 'selection';
-        await enterTarget(latest.id, current, true);
+        await enterTarget(latest.id, current, target.generation);
         if (current()) {
           setRecovery(null);
           setPickerEpoch(null);
@@ -1488,7 +1614,17 @@ export function ImportPage() {
                     {selectedFile && (
                       <div className={styles.fileSelected}>
                         <span className={styles.fileName}>{selectedFile.name}</span>
-                        <span>{(selectedFile.size / 1024).toFixed(1)} KB</span>
+                        <span className={styles.fileMeta}>
+                          <span>{(selectedFile.size / 1024).toFixed(1)} KB</span>
+                          <Button
+                            variant="secondary"
+                            compact
+                            disabled={importing}
+                            onClick={handleClearFile}
+                          >
+                            清除文件
+                          </Button>
+                        </span>
                       </div>
                     )}
 
@@ -1502,7 +1638,10 @@ export function ImportPage() {
                           className={styles.select}
                           value={encoding}
                           disabled={importing}
-                          onChange={(e) => setEncoding(e.target.value as EncodingChoice)}
+                          onChange={(e) => {
+                            setEncoding(e.target.value as EncodingChoice);
+                            if (selectedFile) invalidateFilePreview(true);
+                          }}
                         >
                           <option value="auto">自动（UTF-8 / UTF-16）</option>
                           <option value="gb18030">GB18030（中文 CSV）</option>
@@ -1529,6 +1668,7 @@ export function ImportPage() {
                             onChange={(next) => {
                               setCsvHeaderChoice(next);
                               setUserCsvColumn(undefined);
+                              invalidateFilePreview(true);
                             }}
                           />
                         </div>
@@ -1543,6 +1683,7 @@ export function ImportPage() {
                             onChange={(next) => {
                               setCsvDelimiter(next);
                               setUserCsvColumn(undefined);
+                              invalidateFilePreview(true);
                             }}
                           />
                         </div>
@@ -1586,7 +1727,10 @@ export function ImportPage() {
                                     ]
                                       .filter(Boolean)
                                       .join(' ')}
-                                    onClick={() => setUserCsvColumn(col.index)}
+                                    onClick={() => {
+                                      setUserCsvColumn(col.index);
+                                      invalidateFilePreview(true);
+                                    }}
                                   >
                                     {label}
                                   </button>
@@ -1682,8 +1826,11 @@ export function ImportPage() {
                   </>
                 )}
 
-                {draftCheck && draftCheck.bookId === targetBook.id && draftCheck.tab === tab && draftCheck.input === draftInput && (
-                  <RecoveredDraftPreview draft={draftCheck} />
+                {activeDraftCheck && (
+                  <RecoveredDraftPreview
+                    key={activeDraftCheck.requestKey}
+                    draft={activeDraftCheck}
+                  />
                 )}
                 <Button
                   type="submit"
