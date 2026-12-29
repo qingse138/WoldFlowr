@@ -1,7 +1,7 @@
 import { Dexie } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
 import { db } from '../db/instance';
-import { prepareCaseKeySearch } from '../lib/word-case-prefixes';
+import { prepareCaseKeySearch, prepareCaseKeySearchSync } from '../lib/word-case-prefixes';
 import { createWordId, getWordSpelling, matchWordId, normalizeWordForMatch } from '../lib/word-identity';
 import type { LearningSession, WordbookId, WordId } from '../types';
 import { DataGenerationError, readDataGeneration, type DataGeneration } from './data-generation';
@@ -82,6 +82,23 @@ function assertNotAborted(signal?: AbortSignal): void {
   }
 }
 
+function isAbortDerivedError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (
+    error.name === 'AbortError' ||
+    error.name === 'TransactionInactiveError' ||
+    error.name === 'InvalidStateError'
+  ) {
+    return true;
+  }
+  const inner = (error as { inner?: unknown }).inner;
+  return inner instanceof Error && inner !== error && isAbortDerivedError(inner);
+}
+
+function normalizeAbortError(error: unknown, signal?: AbortSignal): unknown {
+  return signal?.aborted && isAbortDerivedError(error) ? createAbortError() : error;
+}
+
 /**
  * Wrap a single native `IDBRequest` in a `Dexie.Promise` with immediate `AbortSignal` settlement
  * and error-bubbling suppression so a rejected/aborted read never aborts a caller-owned outer transaction.
@@ -113,14 +130,14 @@ function awaitIdbRequest<T>(
     try {
       req = createRequest();
     } catch (err) {
-      finishReject(signal?.aborted ? createAbortError() : err);
+      finishReject(normalizeAbortError(err, signal));
       return;
     }
 
     req.onerror = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error(errorMessage)));
+      finishReject(normalizeAbortError(req.error ?? new Error(errorMessage), signal));
     };
     req.onsuccess = () => {
       if (settled) return;
@@ -183,7 +200,7 @@ async function scanSortedNormalizedKeys(
       try {
         req = index.openKeyCursor(range);
       } catch (err) {
-        finishReject(signal?.aborted ? createAbortError() : err);
+        finishReject(normalizeAbortError(err, signal));
         return;
       }
 
@@ -194,7 +211,7 @@ async function scanSortedNormalizedKeys(
       req.onerror = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('Normalized key scan failed.')));
+        finishReject(normalizeAbortError(req.error ?? new Error('Normalized key scan failed.'), signal));
       };
 
       req.onsuccess = () => {
@@ -237,7 +254,7 @@ async function scanSortedNormalizedKeys(
           try {
             cursor.continue();
           } catch (err) {
-            finishReject(signal?.aborted ? createAbortError() : err);
+            finishReject(normalizeAbortError(err, signal));
           }
         } else {
           consecutiveHits = 0;
@@ -248,7 +265,7 @@ async function scanSortedNormalizedKeys(
           try {
             cursor.continue(version !== null ? [version, sortedKeys[idx]] : sortedKeys[idx]);
           } catch (err) {
-            finishReject(signal?.aborted ? createAbortError() : err);
+            finishReject(normalizeAbortError(err, signal));
           }
         }
       };
@@ -353,14 +370,14 @@ function scanSingleNormalizedKeyCursor(
     try {
       req = index.openKeyCursor(range);
     } catch (err) {
-      finishReject(signal?.aborted ? createAbortError() : err);
+      finishReject(normalizeAbortError(err, signal));
       return;
     }
 
     req.onerror = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('Single-key cursor scan failed.')));
+      finishReject(normalizeAbortError(req.error ?? new Error('Single-key cursor scan failed.'), signal));
     };
     req.onsuccess = () => {
       if (settled) return;
@@ -380,7 +397,7 @@ function scanSingleNormalizedKeyCursor(
       try {
         cursor.continue();
       } catch (err) {
-        finishReject(signal?.aborted ? createAbortError() : err);
+        finishReject(normalizeAbortError(err, signal));
       }
     };
   });
@@ -436,7 +453,7 @@ async function fetchRefWordIdBatch(
  * Adaptive case-insensitive lookup for ASCII targets over any `WordId` store or index.
  * - Uses an O(L) ASCII case trie (`nextAsciiCasingInTrie`) instead of an O(K*L) per-step loop.
  * - Starts with a key-only jumping cursor so 0-hit / sparse / cancelled queries perform minimal key-only seeks.
- * - When high-hit density triggers (`>= 6` consecutive hits or `>= 16` cursor steps), transitions to
+ * - When high-hit density triggers (`>= 6` consecutive hits, `>= 10` total hits, or `>= 30` cursor steps), transitions to
  *   trie-guided bounded batches (`getAllKeys` for PK/member stores; bounded `wordId`-only extraction for reviews),
  *   skipping gaps and remaining duplicate timestamps via `nextAsciiCasingInTrie(trie, lastWordId)`, and
  *   automatically reverting to key-only cursor jumping whenever hit density drops.
@@ -486,7 +503,7 @@ async function scanCaseInsensitiveAsciiWordIds(
       try {
         req = source.openKeyCursor(range);
       } catch (err) {
-        finishReject(signal?.aborted ? createAbortError() : err);
+        finishReject(normalizeAbortError(err, signal));
         return;
       }
 
@@ -497,7 +514,7 @@ async function scanCaseInsensitiveAsciiWordIds(
       req.onerror = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('WordId key scan failed.')));
+        finishReject(normalizeAbortError(req.error ?? new Error('WordId key scan failed.'), signal));
       };
 
       req.onsuccess = () => {
@@ -549,7 +566,7 @@ async function scanCaseInsensitiveAsciiWordIds(
         try {
           cursor.continue(isCompound ? [nextTarget, minKey] : nextTarget);
         } catch (err) {
-          finishReject(signal?.aborted ? createAbortError() : err);
+          finishReject(normalizeAbortError(err, signal));
         }
       };
     });
@@ -677,7 +694,7 @@ async function scanNonAsciiPrefixWordIds(
           ? source.openKeyCursor(range, 'nextunique')
           : source.openKeyCursor(range);
       } catch (err) {
-        finishReject(signal?.aborted ? createAbortError() : err);
+        finishReject(normalizeAbortError(err, signal));
         return;
       }
 
@@ -686,7 +703,7 @@ async function scanNonAsciiPrefixWordIds(
       req.onerror = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        finishReject(signal?.aborted ? createAbortError() : (req.error ?? new Error('Non-ASCII key scan failed.')));
+        finishReject(normalizeAbortError(req.error ?? new Error('Non-ASCII key scan failed.'), signal));
       };
 
       req.onsuccess = () => {
@@ -733,7 +750,7 @@ async function scanNonAsciiPrefixWordIds(
             cursor.continue();
           }
         } catch (err) {
-          finishReject(signal?.aborted ? createAbortError() : err);
+          finishReject(normalizeAbortError(err, signal));
         }
       };
     });
@@ -858,15 +875,22 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
       }
     }
 
-    // Precompute non-ASCII Unicode leading-character alternatives outside the Dexie transaction
-    // so no timers or non-IDB async awaits ever run inside the read-only transaction.
+    // Detect caller transaction context BEFORE any async work that could yield to timers
+    // and prematurely auto-commit an outer IndexedDB transaction (e.g. cold-start Unicode setup).
+    const outerTx = Dexie.currentTransaction;
+    const isNestedInSameDb = outerTx !== null && outerTx.db === database;
+
     let generalNonAsciiPrefixes: string[] = [];
     if (nonAsciiNormKeys.length > 0) {
       const { generalKeys } = classifyNonAsciiKeys(nonAsciiNormKeys);
       if (generalKeys.length > 0) {
-        const { prefixes } = await prepareCaseKeySearch(generalKeys);
-        assertNotAborted(signal);
-        generalNonAsciiPrefixes = prefixes;
+        if (outerTx !== null) {
+          generalNonAsciiPrefixes = prepareCaseKeySearchSync(generalKeys).prefixes;
+        } else {
+          const { prefixes } = await prepareCaseKeySearch(generalKeys, { signal });
+          assertNotAborted(signal);
+          generalNonAsciiPrefixes = prefixes;
+        }
       }
     }
 
@@ -876,11 +900,6 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
     const txTables = words.length === 0
       ? [database.runtimeState, database.wordbooks, database.dictionaryImports]
       : [database.runtimeState, database.wordbooks, ...wordIdentityTables(database)];
-
-    // Detect whether we are nested inside a caller-owned transaction on this database.
-    // Nested previews MUST NOT call `tx.abort()` or let a sub-transaction rejection abort the parent transaction.
-    const outerTx = Dexie.currentTransaction;
-    const isNestedInSameDb = outerTx !== null && outerTx.db === database;
 
     try {
       const outcome = await database.transaction('r', txTables, async (tx): Promise<TxOutcome<ImportDraftPreviewResult>> => {
@@ -901,18 +920,33 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
         const runPreviewBody = async (): Promise<ImportDraftPreviewResult> => {
           assertNotAborted(signal);
           // Read generation, target wordbook, and active dictionary version in parallel while
-          // preserving exact error precedence (generation-unavailable > generation-changed > not-found).
+          // preserving exact error precedence (`generation-unavailable` > `generation-changed` >
+          // already-determined non-abort business/read error > cancellation).
           const [genResult, bookResult, dictResult] = await Promise.allSettled([
             readDataGeneration(database),
             requireWordbook(database, wordbookId),
             database.dictionaryImports.get('builtin'),
           ]);
+          if (genResult.status === 'rejected' && genResult.reason instanceof DataGenerationError) {
+            throw genResult.reason;
+          }
+          if (genResult.status === 'fulfilled') {
+            if (expectedGeneration !== undefined && genResult.value !== expectedGeneration) {
+              throw new DataGenerationError('generation-changed');
+            }
+          }
+          if (genResult.status === 'rejected' && !isAbortDerivedError(genResult.reason)) {
+            throw genResult.reason;
+          }
+          if (bookResult.status === 'rejected' && !isAbortDerivedError(bookResult.reason)) {
+            throw bookResult.reason;
+          }
+          if (dictResult.status === 'rejected' && !isAbortDerivedError(dictResult.reason)) {
+            throw dictResult.reason;
+          }
           assertNotAborted(signal);
           if (genResult.status === 'rejected') throw genResult.reason;
           const liveGeneration = genResult.value;
-          if (expectedGeneration !== undefined && liveGeneration !== expectedGeneration) {
-            throw new DataGenerationError('generation-changed');
-          }
           if (bookResult.status === 'rejected') throw bookResult.reason;
           if (dictResult.status === 'rejected') throw dictResult.reason;
           const activeVersion = dictResult.value?.activeVersion ?? null;
@@ -1267,10 +1301,14 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
       }
       return outcome.value;
     } catch (error) {
-      if (error instanceof DataGenerationError) {
+      if (
+        error instanceof DataGenerationError ||
+        error instanceof WordbookError ||
+        error instanceof WordImportError
+      ) {
         throw error;
       }
-      if (signal?.aborted) {
+      if (signal?.aborted && isAbortDerivedError(error)) {
         throw createAbortError();
       }
       throw error;
