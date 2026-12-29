@@ -1070,11 +1070,14 @@ test.describe('PR30 统计阅读位置', () => {
     const late = await holdRefresh(page, 'focus', true);
     await page.goto(pages.url + '#/settings?panel=all');
     await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+    await expect(page.getByText(/^存储持久化：(已获批|未获批|浏览器不支持|无法确认)$/)).toBeVisible();
     await page.evaluate(() => scrollTo(0, 123));
     const other = await readingPosition(page);
     expect(other.y).toBe(123);
     await releaseStatisticsRead(page, late);
     expect(await readingPosition(page)).toEqual(other);
+    await expect(trend(page)).toHaveCount(0);
+    await expect(page.getByRole('table', { name: '每日学习数量' })).toHaveCount(0);
     await page.goto(before.url);
     expect((await chartPosition(page, '2028-02-29')).visible).toBe(true);
     expect((await readingPosition(page)).y).not.toBe(before.y);

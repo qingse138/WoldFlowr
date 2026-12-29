@@ -131,6 +131,7 @@ test.describe('阶段五第八批 B：五项核心只读接口生产 PWA 验收'
   test('2. 今日巩固重复评分真实已练习词表与未翻面防泄密 + 离线词典冷启动本地真实词条数', async ({
     page,
     pages,
+    context,
   }) => {
     const fixture = await setupSmallFixtureAndBook(page, pages, '巩固8B词本', ['abandon', 'ability']);
 
@@ -171,6 +172,34 @@ test.describe('阶段五第八批 B：五项核心只读接口生产 PWA 验收'
     await listPanel.getByRole('button', { name: '关闭' }).click();
     await assertUnchanged(page, beforeList);
 
+    // 真实重复评分后，词数不变，评分次数增加，当前题重新遮挡。
+    await page.getByRole('button', { name: '显示释义' }).click();
+    await page.getByRole('button', { name: '模糊', exact: true }).click();
+    await page.getByRole('button', { name: '继续巩固' }).click();
+    await expect(page.getByRole('heading', { name: 'abandon' })).toBeVisible();
+    const repeated = await readLearningData(page);
+    expect(repeated.stores.consolidationRatings).toHaveLength(3);
+    expect(repeated).toEqual({
+      ...beforeList,
+      stores: {
+        ...beforeList.stores,
+        consolidationRatings: expect.arrayContaining([
+          ...beforeList.stores.consolidationRatings,
+          expect.objectContaining({ wordId: 'word:v1:abandon', rating: 'Hard' }),
+        ]),
+        consolidationSessions: [expect.objectContaining({ id: (beforeList.stores.consolidationSessions[0] as { id: string }).id })],
+      },
+    });
+    await page.getByRole('button', { name: '词表' }).click();
+    await expect(listPanel.getByText(/已练习 · 2 词（共 3 次评分）/)).toBeVisible();
+    const current = listPanel.getByRole('list', { name: '本轮已练习单词' })
+      .getByRole('listitem').filter({ hasText: 'abandon' });
+    await expect(current.getByText('已评分 2 次')).toBeVisible();
+    await expect(current.getByText('已练过 · 仍需重复')).toBeVisible();
+    await expect(current.getByText(/当前卡片未翻面/)).toBeVisible();
+    await listPanel.getByRole('button', { name: '关闭' }).click();
+    await assertUnchanged(page, repeated);
+
     // P3-2：模拟无广播完整恢复推进代次，重开巩固词表后应清除旧计数/旧列表与重试按钮，显示恢复提示
     await page.evaluate(async () => {
       await new Promise<void>((resolve, reject) => {
@@ -199,6 +228,14 @@ test.describe('阶段五第八批 B：五项核心只读接口生产 PWA 验收'
     await go(page, pages, '/settings?panel=dictionary');
     const expectedCount = fixture.totalEntries.toLocaleString('zh-CN');
     await expect(page.getByText(`${expectedCount} 条`)).toBeVisible();
+    const beforeOffline = await readLearningData(page);
+    await page.close();
+    await context.setOffline(true);
+    const offline = await context.newPage();
+    await go(offline, pages, '/settings?panel=dictionary');
+    expect(await offline.evaluate(() => navigator.onLine)).toBe(false);
+    await expect(offline.getByText(`${expectedCount} 条`)).toBeVisible();
+    await assertUnchanged(offline, beforeOffline);
   });
 
   test('3. 词条详情多词本归属、跨页更新、归属刷新不丢笔记草稿，以及无广播完整恢复后旧代次隔离', async ({
@@ -275,7 +312,7 @@ test.describe('阶段五第八批 B：五项核心只读接口生产 PWA 验收'
     });
 
     const beforeStaleRefresh = await readLearningData(page);
-    await page.waitForTimeout(200);
+    await expect(membershipRegion.getByText('词本乙-已改名')).toBeVisible();
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await expect(membershipRegion.getByText(/代次|恢复|重新打开/)).toBeVisible();
     await assertUnchanged(page, beforeStaleRefresh);

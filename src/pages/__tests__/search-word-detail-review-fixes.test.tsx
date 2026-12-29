@@ -691,11 +691,38 @@ describe('阶段五第五批 PR #22 审查缺陷定向回归测试（P2-1 / P3-1
       bookMissingSpy.mockRestore();
       await deleteWordbook(bookA.id, g1);
 
+      const beforeRetry = await snapshotAllUserTables();
+      const saveAgain = vi.spyOn(dictionaryService, 'saveCustomWord');
+      const joinAgain = vi.spyOn(wordbooksService, 'addWordbookWords');
+      const generationRead = createDeferred<void>();
+      const started = createDeferred<void>();
+      const readGeneration = dataGenerationService.getDataGeneration;
+      const check = vi.spyOn(dataGenerationService, 'getDataGeneration').mockImplementationOnce(async () => {
+        const generation = await readGeneration();
+        started.resolve();
+        await generationRead.promise;
+        return generation;
+      });
       await user.click(retryBookABtn);
+      await started.promise;
+      expect(screen.getByText(/词条已保存。加入「主词本A」失败/)).toBeTruthy();
+      expect((retryBookABtn as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => {
+        generationRead.resolve();
+        await check.mock.results[0].value;
+      });
+      check.mockRestore();
+      expect(saveAgain).not.toHaveBeenCalled();
+      expect(joinAgain).toHaveBeenCalledTimes(1);
+      expect(joinAgain.mock.calls[0][0]).toBe(bookA.id);
+      expect(joinAgain.mock.calls[0][2]).toBe(g1);
+      saveAgain.mockRestore();
+      joinAgain.mockRestore();
+      expect(await snapshotAllUserTables()).toEqual(beforeRetry);
       expect(await screen.findByText(/词条已保存。加入「主词本A」失败/)).toBeTruthy();
       expect(screen.queryByRole('button', { name: '重试加入「主词本A」' })).toBeNull();
-      expect(screen.getByRole('button', { name: '选择其他单词本加入…' })).toBeTruthy();
-      expect(screen.getByRole('button', { name: '查看已保存词条' })).toBeTruthy();
+      expect((screen.getByRole('button', { name: '选择其他单词本加入…' }) as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByRole('button', { name: '查看已保存词条' }) as HTMLButtonElement).disabled).toBe(false);
 
       // Case 3: Full restore takes priority over word-not-found
       const backupService = createBackupService(db);

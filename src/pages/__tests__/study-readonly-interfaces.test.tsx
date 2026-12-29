@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { MemoryRouter } from 'react-router';
@@ -21,6 +21,7 @@ import * as consolidationService from '../../services/consolidation-sessions';
 import { rateConsolidation, startConsolidationSession } from '../../services/consolidation-sessions';
 import { getDataGeneration } from '../../services/data-generation';
 import * as dictionaryLocalStats from '../../services/dictionary-local-stats';
+import * as dictionaryService from '../../services/dictionary';
 import { saveCustomWord, saveWordNote } from '../../services/dictionary';
 import { rateRecall, startRecallSession } from '../../services/recall-sessions';
 import * as spellingService from '../../services/spelling-sessions';
@@ -43,7 +44,7 @@ import {
 import type { WordId } from '../../types';
 import { WordDetail } from '../WordDetailPage';
 import { renderApp, resetDb, seedDictionary } from './helpers';
-import { dictionaryInitController } from './mock-dictionary-init';
+import { dictionaryInitController, dictionaryInitMock } from './mock-dictionary-init';
 
 vi.mock('../../services/dictionary-init', async () => {
   const mod = await import('./mock-dictionary-init');
@@ -58,6 +59,29 @@ function createDeferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+function Switcher({ wApple, wBanana }: { wApple: WordId; wBanana: WordId }) {
+  const [wid, setWid] = useState<WordId>(wApple);
+  return (
+    <MemoryRouter>
+      <DataGenerationProvider restored={false}>
+        <DictionaryProvider>
+          <SettingsProvider>
+            <WordbooksProvider>
+              <ToastProvider>
+                <button type="button" onClick={() => setWid(wBanana)}>
+                  切到 banana
+                </button>
+                <button type="button" onClick={() => setWid(wApple)}>切到 apple</button>
+                <WordDetail validWordId={wid} hideNavBar />
+              </ToastProvider>
+            </WordbooksProvider>
+          </SettingsProvider>
+        </DictionaryProvider>
+      </DataGenerationProvider>
+    </MemoryRouter>
+  );
 }
 
 async function snapshot13TablesAndGeneration() {
@@ -77,7 +101,7 @@ async function snapshot13TablesAndGeneration() {
     consolidationSessions,
     consolidationRatings,
   ] = await Promise.all([
-    getDataGeneration(),
+    db.runtimeState.get('generation').then(row => row?.value),
     db.customWords.toArray(),
     db.wordNotes.toArray(),
     db.wordbooks.toArray(),
@@ -117,6 +141,8 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
 
   beforeEach(async () => {
     await resetDb();
+    // resetDb preserves runtimeState. Each case owns its generation, including after a silent restore.
+    await db.runtimeState.put({ id: 'generation', value: 0 });
     dictionaryInitController.reset();
     await seedDictionary([
       { word: 'apple', translation: 'n. 苹果', phonetic: 'ˈæpl' },
@@ -236,6 +262,16 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     expect(calledInput.wordbookId).toBe(book.id);
     expect('limit' in calledInput).toBe(false);
     expect(calledGen).toBe(0);
+    const newRound = await startSpy.mock.results[0].value;
+    expect(newRound.current.wordId).toBe(wApple);
+    const afterStart = await snapshot13TablesAndGeneration();
+    expect(afterStart.tables.learningSessions).toHaveLength(beforeView.tables.learningSessions.length + 1);
+    expect(afterStart).toEqual({
+      ...beforeView,
+      tables: { ...beforeView.tables, learningSessions: expect.arrayContaining([
+        ...beforeView.tables.learningSessions, newRound.session,
+      ]) },
+    });
     // 导航到新轮次并开始答题
     expect(await screen.findByText('根据中文释义拼写')).toBeTruthy();
 
@@ -246,6 +282,26 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     expect(await screen.findByText(/当前学习词本已切换/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /重练本轮错词/ })).toBeNull();
     expect(screen.getByRole('button', { name: /查看本轮错词/ })).toBeTruthy();
+    cleanup();
+    await deleteWordbook(book.id, 0);
+    const deleted = await snapshot13TablesAndGeneration();
+    renderApp(spellingRoundPath(sessionId));
+    expect(await screen.findByText(/原单词本已删除/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /重练本轮错词/ })).toBeNull();
+    // A deleted source can trigger a second snapshot during settings hydration.
+    // Complete an explicit foreground read and its chained review before opening history.
+    const reviews = vi.spyOn(spellingService, 'getSpellingRoundReview');
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await waitFor(() => expect(reviews).toHaveBeenCalled());
+    await act(async () => { await reviews.mock.results.at(-1)!.value; });
+    const historyButton = () => screen.getByRole('button', { name: /查看本轮错词/ }) as HTMLButtonElement;
+    await waitFor(() => expect(historyButton().disabled).toBe(false));
+    fireEvent.click(historyButton());
+    const history = await screen.findByRole('dialog', { name: '本轮错词' });
+    expect(within(history).getByText('apple')).toBeTruthy();
+    expect(within(history).getByText('cherry')).toBeTruthy();
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(await snapshot13TablesAndGeneration()).toEqual(deleted);
   });
 
   it('CE-5 / CE-7：拼写练习已答词表零已答空状态、提交后更新、打开关闭保留输入草稿与提示、且不泄露当前待答词和后续队列', async () => {
@@ -274,6 +330,8 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
 
     // 1. 先输入未提交草稿，再打开已答词表 -> 零已答空状态且绝不泄露 apple/banana/cherry
     await user.type(input, 'app');
+    await user.click(screen.getByRole('button', { name: '首字母' }));
+    await screen.findByText('首字母：a');
     const beforeOpen = await snapshot13TablesAndGeneration();
     await user.click(screen.getByRole('button', { name: '已答' }));
     const panel = await screen.findByLabelText('本轮已答词表');
@@ -287,22 +345,39 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     // 未提交草稿完整保留！
     expect((screen.getByLabelText('拼写答案') as HTMLInputElement).value).toBe('app');
 
+    expect(screen.getByText('首字母：a')).toBeTruthy();
+    expect((await getSpellingSession(sessionId)).current?.operationId).toBe(view!.current!.operationId);
+
     // 2. 提交第 1 题 apple -> 进入下一题 banana，输入草稿 'ban' 后再打开已答词表
     await user.clear(input);
     await user.type(input, 'apple');
     await user.click(screen.getByRole('button', { name: '提交答案' }));
+    const feedback = await screen.findByRole('region', { name: '答案反馈' });
+    await within(feedback).findByText('n. 苹果');
+    const feedbackText = feedback.textContent;
+    const saved = await snapshot13TablesAndGeneration();
+    await user.click(screen.getByRole('button', { name: '已答' }));
+    const answered = within(await screen.findByLabelText('本轮已答词表'));
+    expect(await answered.findByText('提示后对')).toBeTruthy();
+    await user.click(answered.getByRole('button', { name: '关闭' }));
+    expect(screen.getByRole('region', { name: '答案反馈' }).textContent).toBe(feedbackText);
+    expect(await snapshot13TablesAndGeneration()).toEqual(saved);
     await user.click(await screen.findByRole('button', { name: '继续下一题' }));
 
     const nextInput = (await screen.findByLabelText('拼写答案')) as HTMLInputElement;
     await user.type(nextInput, 'ban');
+    const checkpoint = await snapshot13TablesAndGeneration();
+    vi.spyOn(spellingService, 'getSpellingRoundReview').mockRejectedValueOnce(new Error('review read'));
     await user.click(screen.getByRole('button', { name: '已答' }));
     const panel2 = await screen.findByLabelText('本轮已答词表');
+    await user.click(await within(panel2).findByRole('button', { name: '重新读取' }));
     expect(await within(panel2).findByText('apple')).toBeTruthy();
     expect(within(panel2).getByText(/已真实提交 1 次 · 1 个不同单词/)).toBeTruthy();
     expect(within(panel2).queryByText('banana')).toBeNull();
     expect(within(panel2).queryByText('cherry')).toBeNull();
     await user.click(within(panel2).getByRole('button', { name: '关闭' }));
     expect((screen.getByLabelText('拼写答案') as HTMLInputElement).value).toBe('ban');
+    expect(await snapshot13TablesAndGeneration()).toEqual(checkpoint);
   });
 
   it('CE-6 / CE-7：今日巩固真实已练习词表区分评分数与词数、体现重复双态、未翻面不泄露当前词释义，且总结页可查看', async () => {
@@ -336,11 +411,13 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     );
 
     const beforeView = await snapshot13TablesAndGeneration();
+    vi.spyOn(consolidationService, 'getConsolidationRoundReview').mockRejectedValueOnce(new Error('list'));
     renderApp(consolidationRoundPath(cId));
     expect(await screen.findByRole('button', { name: '显示释义' })).toBeTruthy();
 
     await user.click(screen.getByRole('button', { name: '词表' }));
     const panel = await screen.findByLabelText('本轮巩固词表');
+    await user.click(await within(panel).findByRole('button', { name: '重试' }));
     expect(await within(panel).findByText(/已练习 · 2 词（共 2 次评分）/)).toBeTruthy();
     expect(within(panel).getByText('已练过 · 仍需重复')).toBeTruthy();
     // 当前未翻面的 apple 在词表中绝不提前泄露中文释义「n. 苹果」
@@ -356,6 +433,17 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     await user.click(screen.getByRole('button', { name: '词表' }));
     const panelRevealed = await screen.findByLabelText('本轮巩固词表');
     expect(await within(panelRevealed).findByText('n. 苹果')).toBeTruthy();
+    await user.click(within(panelRevealed).getByRole('button', { name: '关闭' }));
+    expect(await snapshot13TablesAndGeneration()).toEqual(beforeView);
+    await user.click(await screen.findByRole('button', { name: /熟练/ }));
+    await screen.findByText('巩固练习总结');
+    const summary = within(await screen.findByRole('region', { name: '本轮已练习词表' }));
+    await summary.findByText(/2 词 · 3 次评分/);
+    const completed = await snapshot13TablesAndGeneration();
+    await user.click(summary.getByRole('button', { name: '查看详情' }));
+    expect(summary.getByText(/共评分 2 次/)).toBeTruthy();
+    expect(summary.getByText(/共评分 1 次/)).toBeTruthy();
+    expect(await snapshot13TablesAndGeneration()).toEqual(completed);
   });
 
   it('CE-8 / CE-9 / CE-10 / CE-11 / CE-12：词条详情所属词本、大小写隔离、前台刷新、A→B→A 迟到隔离、及笔记编辑期间保留草稿与 8A 并发保护', async () => {
@@ -398,6 +486,7 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     });
 
     // 连续触发 focus + pageshow + visibilitychange（验证去重防无界重复读取）
+    const afterExternalChange = await snapshot13TablesAndGeneration();
     const listSpy = vi.spyOn(wordbookService, 'listWordbooksForWord');
     act(() => {
       window.dispatchEvent(new Event('focus'));
@@ -416,6 +505,8 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     expect(await screen.findByText(/笔记已在其他页面修改/)).toBeTruthy();
     expect((await db.wordNotes.get(wApple))?.text).toBe('他页抢先保存的笔记');
 
+    expect(await snapshot13TablesAndGeneration()).toEqual(afterExternalChange);
+
     // 3. CE-11：词条 A → B 快速切换时，A 的迟到归属查询结果不得污染 B
     cleanup();
     const deferredA = createDeferred<Awaited<ReturnType<typeof wordbookService.listWordbooksForWord>>>();
@@ -425,29 +516,7 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
       return originalList(wid, gen);
     });
 
-    function Switcher() {
-      const [wid, setWid] = useState<WordId>(wApple);
-      return (
-        <MemoryRouter>
-          <DataGenerationProvider restored={false}>
-            <DictionaryProvider>
-              <SettingsProvider>
-                <WordbooksProvider>
-                  <ToastProvider>
-                    <button type="button" onClick={() => setWid(wBanana)}>
-                      切到 banana
-                    </button>
-                    <WordDetail validWordId={wid} hideNavBar />
-                  </ToastProvider>
-                </WordbooksProvider>
-              </SettingsProvider>
-            </DictionaryProvider>
-          </DataGenerationProvider>
-        </MemoryRouter>
-      );
-    }
-
-    render(<Switcher />);
+    render(<Switcher wApple={wApple} wBanana={wBanana} />);
     expect(await screen.findByText('apple')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '切到 banana' }));
     expect(await screen.findByText('banana')).toBeTruthy();
@@ -468,10 +537,123 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     // 4. CE-10：删除词本与无归属展示
     cleanup();
     vi.restoreAllMocks();
-    await deleteWordbook(book1.id, 0);
     renderApp(wordPath(wApple));
+    await screen.findByText('考研核心-新版');
+    await deleteWordbook(book1.id, 0);
+    const afterDeletion = await snapshot13TablesAndGeneration();
+    act(() => { window.dispatchEvent(new Event('focus')); });
     const afterDeleteRegion = within(await screen.findByRole('region', { name: '所属单词本' }));
     expect(await afterDeleteRegion.findByText('尚未加入任何单词本。')).toBeTruthy();
+    expect(await snapshot13TablesAndGeneration()).toEqual(afterDeletion);
+  });
+
+  it.each(['resolve', 'reject'])('CE-11：A→B→A 旧 %s 与 finally 不覆盖新归属、不解除新请求合并', async outcome => {
+    const user = userEvent.setup();
+    const apple = createWordId('apple');
+    const banana = createWordId('banana');
+    const book = await createWordbook('旧名称', 0);
+    await addWordbookWords(book.id, [apple], 0);
+    const list = wordbookService.listWordbooksForWord;
+    const old = await list(apple, 0);
+    const late = createDeferred<typeof old>();
+    const pending = createDeferred<void>();
+    const spy = vi.spyOn(wordbookService, 'listWordbooksForWord')
+      .mockReturnValueOnce(late.promise)
+      .mockImplementationOnce(list)
+      .mockImplementationOnce(async (...args) => {
+        await pending.promise;
+        return list(...args);
+      });
+    render(<Switcher wApple={apple} wBanana={banana} />);
+    await waitFor(() => expect(spy).toHaveBeenCalledWith(apple, 0));
+    await user.click(screen.getByRole('button', { name: '切到 banana' }));
+    await screen.findByText('尚未加入任何单词本。');
+    await renameWordbook(book.id, '当前名称', 0);
+    const before = await snapshot13TablesAndGeneration();
+    await user.click(screen.getByRole('button', { name: '切到 apple' }));
+    await waitFor(() => expect(spy.mock.calls.map(([id]) => id)).toEqual([apple, banana, apple]));
+    await act(async () => {
+      if (outcome === 'resolve') late.resolve(old);
+      else late.reject(new Error('stale membership'));
+    });
+    const region = () => within(screen.getByRole('region', { name: '所属单词本' }));
+    expect(region().getByText('正在读取所属单词本…')).toBeTruthy();
+    expect(region().queryByText(/旧名称|读取所属单词本失败/)).toBeNull();
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('pageshow'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(spy).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      pending.resolve();
+      await spy.mock.results[2].value;
+    });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(4));
+    await act(async () => { await spy.mock.results[3].value; });
+    expect(region().getByText('当前名称')).toBeTruthy();
+    expect(region().queryByText(/旧名称|读取所属单词本失败/)).toBeNull();
+    expect(spy).toHaveBeenCalledTimes(4);
+    expect(await snapshot13TablesAndGeneration()).toEqual(before);
+  });
+
+  it('CE-12：归属刷新保留原 expected，预检后他页抢写触发真实 NOTE_CHANGED', async () => {
+    const user = userEvent.setup();
+    const apple = createWordId('apple');
+    const book = await createWordbook('旧词本名', 0);
+    await addWordbookWords(book.id, [apple], 0);
+    const original = await saveWordNote(apple, { text: '原笔记', examples: ['example'] }, 0, null);
+    renderApp(wordPath(apple));
+    const region = within(await screen.findByRole('region', { name: '所属单词本' }));
+    await region.findByText('旧词本名');
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    const draft = screen.getByLabelText('笔记') as HTMLTextAreaElement;
+    await user.clear(draft);
+    await user.type(draft, '我的草稿');
+    await renameWordbook(book.id, '新词本名', 0);
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await region.findByText('新词本名');
+    expect(draft.value).toBe('我的草稿');
+
+    const save = dictionaryService.saveWordNote;
+    const gate = createDeferred<void>();
+    const attempt = vi.spyOn(dictionaryService, 'saveWordNote').mockImplementationOnce(async (...args) => {
+      await gate.promise;
+      return save(...args);
+    });
+    await user.click(screen.getByRole('button', { name: '保存笔记' }));
+    await waitFor(() => expect(attempt).toHaveBeenCalledTimes(1));
+    expect(attempt.mock.calls[0][3]).toEqual(original);
+    const external = await save(apple, { text: '他页新笔记', examples: [] }, 0, original);
+    const before = await snapshot13TablesAndGeneration();
+    await act(async () => {
+      gate.resolve();
+      await expect(attempt.mock.results[0].value).rejects.toMatchObject({ code: 'NOTE_CHANGED' });
+    });
+    await screen.findByText(/笔记已在其他页面修改/);
+    expect(attempt).toHaveBeenCalledTimes(1);
+    expect((screen.getByLabelText('笔记') as HTMLTextAreaElement).value).toBe('我的草稿');
+    expect(await db.wordNotes.get(apple)).toEqual(external);
+    expect(await snapshot13TablesAndGeneration()).toEqual(before);
+  });
+
+  it('CE-16：归属读取失败不阻塞词条与笔记，局部重读恢复真实成员', async () => {
+    const user = userEvent.setup();
+    const book = await createWordbook('归属重读', 0);
+    const apple = createWordId('apple');
+    await addWordbookWords(book.id, [apple], 0);
+    const before = await snapshot13TablesAndGeneration();
+    const failed = vi.spyOn(wordbookService, 'listWordbooksForWord').mockRejectedValue(new Error('membership'));
+    renderApp(wordPath(apple));
+    const region = within(await screen.findByRole('region', { name: '所属单词本' }));
+    await region.findByText(/读取所属单词本失败/);
+    await user.click(await screen.findByRole('button', { name: '添加笔记' }));
+    await user.type(screen.getByLabelText('笔记'), '未提交');
+    failed.mockRestore();
+    await user.click(region.getByRole('button', { name: '重新读取' }));
+    await region.findByText('归属重读');
+    expect((screen.getByLabelText('笔记') as HTMLTextAreaElement).value).toBe('未提交');
+    expect(await snapshot13TablesAndGeneration()).toEqual(before);
   });
 
   it('CE-13 / CE-14 / CE-16：设置离线词典真实本地词条数、离线冷启动、新版本导入中保留旧数、激活后更新、读取失败只读重试且不重复计数', async () => {
@@ -519,6 +701,7 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     // 4. 读取失败 -> 准确区分「数量读取失败」并提供只读重试，绝不触发 initializeDictionary
     cleanup();
     const initSpy = vi.spyOn(dictionaryInitController, 'reset');
+    const beforeRetry = await snapshot13TablesAndGeneration();
     statsSpy.mockResolvedValueOnce({
       status: 'unknown',
       activeVersion: null,
@@ -528,10 +711,65 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     renderApp('/settings?panel=dictionary');
     expect(await screen.findByText('数量读取失败')).toBeTruthy();
     const retryBtn = screen.getByRole('button', { name: '重新读取数量' });
+    const initCalls = dictionaryInitMock.initializeDictionary.mock.calls.length;
     await user.click(retryBtn);
     expect(await screen.findByText('2 条')).toBeTruthy();
     expect(initSpy).not.toHaveBeenCalled();
+    expect(dictionaryInitMock.initializeDictionary).toHaveBeenCalledTimes(initCalls);
+    expect(await snapshot13TablesAndGeneration()).toEqual(beforeRetry);
   });
+
+  it.each(['generation-unavailable', 'removed', 'switched', 'deleted'])(
+    'CE-4 / CE-15：旧重练按钮遇到 %s，真实服务拒绝越界创建', async change => {
+      const user = userEvent.setup();
+      const apple = createWordId('apple');
+      const book = await createWordbook('原词本', 0);
+      const other = await createWordbook('其他词本', 0);
+      await addWordbookWords(book.id, [apple], 0);
+      const round = await startSpellingSession({
+        wordbookId: book.id, requestId: createSpellingRequestId(), studyDate: today,
+        selection: 'manual', wordIds: [apple], prompt: 'translation',
+      }, 0);
+      await submitSpellingAnswer({
+        sessionId: round!.session.id, operationId: round!.current!.operationId,
+        answer: 'wrong', activeDurationMs: 1000,
+      }, 0);
+      renderApp(spellingRoundPath(round!.session.id));
+      const start = await screen.findByRole('button', { name: /重练本轮错词（1 词）/ });
+      const gate = createDeferred<void>();
+      const realStart = spellingService.startSpellingSession;
+      const spy = vi.spyOn(spellingService, 'startSpellingSession').mockImplementationOnce(async (...args) => {
+        await gate.promise;
+        return realStart(...args);
+      });
+      await user.click(start);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0][1]).toBe(0);
+      if (change === 'removed') await removeWordbookWords(book.id, [apple], 0);
+      if (change === 'switched') await setActiveWordbook(other.id, 0);
+      if (change === 'deleted') await deleteWordbook(book.id, 0);
+      const before = await snapshot13TablesAndGeneration();
+      if (change === 'generation-unavailable') await db.runtimeState.delete('generation');
+      await act(async () => {
+        gate.resolve();
+        const result = spy.mock.results[0].value;
+        if (change === 'removed') await expect(result).resolves.toBeNull();
+        else await expect(result).rejects.toMatchObject({
+          code: change === 'generation-unavailable' ? change : 'book-changed',
+        });
+      });
+      if (change === 'generation-unavailable') {
+        await screen.findByText(/启动错词重练失败/);
+        expect(await db.runtimeState.get('generation')).toBeUndefined();
+      } else {
+        await waitFor(() => expect(screen.queryByRole('button', { name: /重练本轮错词（1 词）/ })).toBeNull());
+      }
+      expect(screen.queryByLabelText('拼写答案')).toBeNull();
+      expect(await snapshot13TablesAndGeneration()).toEqual({
+        ...before, generation: change === 'generation-unavailable' ? undefined : before.generation,
+      });
+    },
+  );
 
   it('CE-15：无广播完整恢复推进持久代次后，旧页面只读查询与旧错词重练意图全部安全锁定', async () => {
     const user = userEvent.setup();
@@ -569,9 +807,13 @@ describe('阶段五第八批 B：五项核心只读接口界面层集成回归�
     expect(await getDataGeneration()).toBe(1);
 
     const beforeClick = await snapshot13TablesAndGeneration();
+    expect(beforeClick.tables.learningSessions.map(row => row.id)).toContain(sessionId);
+    const stale = vi.spyOn(spellingService, 'startSpellingSession');
     await user.click(retryBtn);
 
     expect(await screen.findByRole('button', { name: '重新打开首页' })).toBeTruthy();
+    expect(stale.mock.calls[0][1]).toBe(0);
+    await expect(stale.mock.results[0].value).rejects.toMatchObject({ code: 'generation-changed' });
     expect(await snapshot13TablesAndGeneration()).toEqual(beforeClick);
   });
 });

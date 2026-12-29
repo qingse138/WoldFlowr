@@ -24,6 +24,7 @@ import {
   startConsolidationSession,
 } from '../../services/consolidation-sessions';
 import { DataGenerationError, readDataGeneration } from '../../services/data-generation';
+import { initializeDictionary } from '../../services/dictionary-init';
 import { saveCustomWord } from '../../services/dictionary';
 import { rateRecall, startSelectedRecallSession } from '../../services/recall-sessions';
 import * as sessionAbandonService from '../../services/session-abandon';
@@ -47,6 +48,13 @@ import { ConsolidationPage } from '../ConsolidationPage';
 import { ConsolidationRoundPage } from '../ConsolidationRoundPage';
 import { SpellingPage } from '../SpellingPage';
 import { SpellingRoundPage } from '../SpellingRoundPage';
+
+// DictionaryProvider captures initializeDictionary at module load, before a per-test spy can attach.
+// Keep the real initializer and record its promises so unmount cannot leak work into the next case.
+vi.mock('../../services/dictionary-init', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../services/dictionary-init')>();
+  return { ...actual, initializeDictionary: vi.fn(actual.initializeDictionary) };
+});
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -222,11 +230,18 @@ describe('PR #29 Independent Review Fixes (P1-1 A1–A12, P2-1 B1–B8, P3-1 C1�
     await resetDb();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
-    vi.restoreAllMocks();
-    vi.useRealTimers();
-    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    const initializer = vi.mocked(initializeDictionary);
+    try {
+      // trackAppWrite registered its continuation first. Await only actual calls from this case.
+      await Promise.all(initializer.mock.results.map(result => result.value));
+    } finally {
+      initializer.mockClear();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    }
   });
 
   // =========================================================================
@@ -727,7 +742,24 @@ describe('PR #29 Independent Review Fixes (P1-1 A1–A12, P2-1 B1–B8, P3-1 C1�
   // GROUP B: P2-1 — AbandonSessionSheet controlled target switching isolation
   // =========================================================================
 
-  it('B1, B2, B4, B7, B8: switching target A->B while A is submitting loads B cleanly; A late resolve does not pollute B or unlock B submission; parent re-render preserves lock; hasAppWrites accurate', async () => {
+  it('卸载词典后真实清单请求仍持有写保护，初始化结算才释放', async () => {
+    const manifest = deferred<Response>();
+    const fetchManifest = vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(manifest.promise);
+    const provider = render(<DictionaryProvider><span>词典</span></DictionaryProvider>);
+    try {
+      await waitFor(() => expect(fetchManifest).toHaveBeenCalledTimes(1));
+      expect(String(fetchManifest.mock.calls[0][0])).toContain('manifest.json');
+      provider.unmount();
+      expect(hasAppWrites()).toBe(true);
+      expect(initializeDictionary).toHaveBeenCalledTimes(1);
+    } finally {
+      manifest.resolve(new Response(null, { status: 404 }));
+    }
+    await expect(vi.mocked(initializeDictionary).mock.results[0].value).resolves.toMatchObject({ status: 'failed' });
+    expect(hasAppWrites()).toBe(false);
+  });
+
+  it.each(['A first', 'B first', 'A rejects'] as const)('B1, B2, B4, B7, B8: A→B write isolation (%s)', async order => {
     const { bookA, apple, banana, today } = await seedTwoBooksWithSpellingAndConsolidation();
     vi.setSystemTime(new Date(2026, 11, 25, 10, 2, 0));
     const sA = (
@@ -759,25 +791,24 @@ describe('PR #29 Independent Review Fixes (P1-1 A1–A12, P2-1 B1–B8, P3-1 C1�
     )!.session;
 
     const gateA = deferred<void>();
+    const beforeWrites = await snapshotDb();
+    expect(hasAppWrites()).toBe(false);
+    const submitA = deferred<void>();
+    const committedA = deferred<void>();
     const gateB = deferred<void>();
     const realAbandon = sessionAbandonService.abandonSpellingSession;
-    const abandonSpy = vi
-      .spyOn(sessionAbandonService, 'abandonSpellingSession')
-      .mockImplementation((input, gen) => {
+    const abandonSpy = vi.spyOn(sessionAbandonService, 'abandonSpellingSession')
+      .mockImplementation(trackAppWrite(async (input, gen) => {
         if (input.sessionId === sA.id) {
-          return trackAppWrite(async () => {
-            await gateA.promise;
-            return realAbandon(input, gen);
-          })();
+          await submitA.promise;
+          const result = await realAbandon(input, gen);
+          committedA.resolve();
+          await gateA.promise;
+          return result;
         }
-        if (input.sessionId === sB.id) {
-          return trackAppWrite(async () => {
-            await gateB.promise;
-            return realAbandon(input, gen);
-          })();
-        }
+        await gateB.promise;
         return realAbandon(input, gen);
-      });
+      }));
 
     const onAbandoned = vi.fn();
     const onClose = vi.fn();
@@ -836,36 +867,64 @@ describe('PR #29 Independent Review Fixes (P1-1 A1–A12, P2-1 B1–B8, P3-1 C1�
     expect(hasAppWrites()).toBe(true);
     expect((confirmB as HTMLButtonElement).disabled).toBe(true);
 
-    // B2 + B4 + B8: Now resolve A late!
-    // Must NOT close B, must NOT call onAbandoned for A, must NOT release B's submit lock,
-    // and hasAppWrites() MUST remain true because B is still in flight!
-    await act(async () => {
-      gateA.resolve();
-      await Promise.resolve();
-    });
-    // Wait until A's DB row is genuinely abandoned
-    await waitFor(async () => {
-      const rowA = await db.table(userStore('learningSessions')).get(sA.id);
-      expect(rowA?.status).toBe('abandoned');
-    });
-    expect(onAbandoned).toHaveBeenCalledTimes(0);
-    expect(onClose).toHaveBeenCalledTimes(0);
+    expect(abandonSpy.mock.calls.map(([input]) => input.sessionId)).toEqual([sA.id, sB.id]);
+    const [writeA, writeB] = abandonSpy.mock.results.map(result => result.value);
+    submitA.resolve();
+    await committedA.promise;
+    expect((await db.table(userStore('learningSessions')).get(sA.id))?.status).toBe('abandoned');
     expect(hasAppWrites()).toBe(true);
-    expect((within(dialog).getByRole('button', { name: '确认放弃' }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(within(dialog).getByRole('button', { name: '确认放弃' }));
-    expect(abandonSpy).toHaveBeenCalledTimes(2);
 
-    // Now resolve B -> B commits, onAbandoned called once for B, onClose called once, hasAppWrites() becomes false!
+    if (order === 'A first') {
+      await act(async () => {
+        gateA.resolve();
+        await writeA;
+      });
+      expect(onAbandoned).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(hasAppWrites()).toBe(true);
+      const stillLocked = within(dialog).getByRole('button', { name: '确认放弃' }) as HTMLButtonElement;
+      expect(stillLocked.disabled).toBe(true);
+      fireEvent.click(stillLocked);
+      expect(abandonSpy).toHaveBeenCalledTimes(2);
+    }
+
     await act(async () => {
       gateB.resolve();
-      await Promise.resolve();
+      await writeB;
     });
-    await waitFor(() => expect(onAbandoned).toHaveBeenCalledTimes(1));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onAbandoned).toHaveBeenCalledTimes(1);
+    if (order !== 'A first') {
+      // B has closed and both DB commits are visible, but A still owns a write guard.
+      expect(hasAppWrites()).toBe(true);
+      await act(async () => {
+        if (order === 'A rejects') {
+          gateA.reject(new Error('late A'));
+          await expect(writeA).rejects.toThrow('late A');
+        } else {
+          gateA.resolve();
+          await writeA;
+        }
+      });
+    }
+    expect(onAbandoned).toHaveBeenCalledTimes(1);
     expect(onAbandoned.mock.calls[0][0].sessionId).toBe(sB.id);
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(hasAppWrites()).toBe(false);
     const rowB = await db.table(userStore('learningSessions')).get(sB.id);
     expect(rowB?.status).toBe('abandoned');
+    const expectedSessions = beforeWrites.tables.learningSessions.map(row => {
+      const target = [sA, sB].find(session => session.id === (row as { id: string }).id);
+      return target ? {
+        ...target, status: 'abandoned', completedAt: null,
+        updatedAt: expect.any(Number), abandonedAt: expect.any(Number),
+        spelling: { request: target.spelling!.request, hintsUsed: [] },
+      } : row;
+    });
+    expectExact13TablesAndGenerationEqual(await snapshotDb(), {
+      ...beforeWrites,
+      tables: { ...beforeWrites.tables, learningSessions: expectedSessions },
+    });
   });
 
   it('B3, B5, B6 (NB-4): A late reject does not pollute B; A->B->A isolates first A; target=null then reopen loads cleanly', async () => {

@@ -140,17 +140,29 @@ describe('PR #24 审查修复：P2-1 前台复核在途交付保护（CE-7a–h�
     const dialog = await screen.findByRole('dialog', { name: '导出单词本' });
     await within(dialog).findByLabelText('TXT 导出预览');
     await user.click(within(dialog).getByRole('button', { name: '生成 TXT 文件' }));
-    const resultRegion = await within(dialog).findByRole('region', { name: '已生成的单词本导出文件' });
+    const currentResult = () => screen.getByRole('region', { name: '已生成的单词本导出文件' });
+    await within(dialog).findByRole('region', { name: '已生成的单词本导出文件' });
+    const shared = deferred<void>();
 
     // CE-7h: Legitimate share invokes navigator.share synchronously within click event.
     let syncCalled = false;
     shareMock.mockImplementationOnce(() => {
       syncCalled = true;
-      return Promise.resolve();
+      return shared.promise;
     });
-    fireEvent.click(within(resultRegion).getByRole('button', { name: '分享或保存文件' }));
+    fireEvent.click(within(currentResult()).getByRole('button', { name: '分享或保存文件' }));
     expect(syncCalled).toBe(true);
-    await within(resultRegion).findByRole('button', { name: '改用下载' });
+    expect(within(currentResult()).queryByRole('button', { name: '改用下载' })).toBeNull();
+    await act(async () => {
+      shared.resolve();
+      await shared.promise;
+    });
+    await waitFor(() => {
+      const region = within(currentResult());
+      expect(region.getByText(/系统分享窗口已关闭/)).toBeTruthy();
+      expect((region.getByRole('button', { name: '改用下载' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    const resultRegion = currentResult();
     shareMock.mockClear();
     createUrlSpy.mockClear();
 
@@ -219,6 +231,10 @@ describe('PR #24 审查修复：P2-1 前台复核在途交付保护（CE-7a–h�
     prevSpy.mockRestore();
 
     // CE-7g: Switch wordbook while a verification is in-flight -> late verification callback must NOT pollute book2!
+    const lateShare = deferred<void>();
+    shareMock.mockReturnValueOnce(lateShare.promise);
+    fireEvent.click(within(currentResult()).getByRole('button', { name: '分享或保存文件' }));
+    expect(shareMock).toHaveBeenCalledTimes(1);
     const lateGenDef = deferred<number>();
     genSpy.mockReturnValueOnce(lateGenDef.promise);
     act(() => {
@@ -238,6 +254,12 @@ describe('PR #24 审查修复：P2-1 前台复核在途交付保护（CE-7a–h�
     // CE-7d: Silent restore (generation 0 -> 1) invalidates generated file & locks!
     await user.click(within(dialog).getByRole('button', { name: '生成 TXT 文件' }));
     await within(dialog).findByRole('region', { name: '已生成的单词本导出文件' });
+    await act(async () => {
+      lateShare.resolve();
+      await lateShare.promise;
+    });
+    expect(within(currentResult()).queryByText(/系统分享窗口已关闭/)).toBeNull();
+    expect(within(currentResult()).queryByRole('button', { name: '改用下载' })).toBeNull();
     genSpy.mockResolvedValueOnce(before.generation + 1);
     await act(async () => {
       window.dispatchEvent(new Event('focus'));
