@@ -2,6 +2,15 @@
 
 ## 当前进度
 
+### 阶段五 8D-2b 导入目标恢复安全、CSV 预览一致性与大批量草稿核对性能
+
+- **[PR #31](https://github.com/qingse138/WoldFlowr/pull/31) 已正式合并，8D-2a 验收结束**。已核实 `main` 基线 `0eb409e23182bcbabd14950961c2c98cf1238531`（[CI 52425355619](https://github.com/qingse138/WoldFlowr/actions/runs/52425355619) 与 [Pages 52425355416](https://github.com/qingse138/WoldFlowr/actions/runs/52425355416) 均成功）。本批任务分支 `ag/import-draft-recovery-performance`，提交 Draft PR 等待独立审查，未合并，未进入 8D-3 或主题设计。
+- **FINAL-P3-1（无草稿创建目标旧代次导航）**：移除 `src/pages/ImportPage.tsx` `enterTarget` 中 `created && !hasDraft ? generation : getDataGeneration()` 特殊分支，无草稿与有草稿统一在目标加载阶段并发复核实时 `getDataGeneration()` 与 `target.generation`；代次变化阻止旧授权导航并呈现准确恢复提示与新页面重新打开入口，`generation-unavailable` 与普通读故障分别反馈且不误报恢复，保留只读重核与原创建写保护。
+- **FINAL-P3-2（CSV 预览旧成员数量闪烁）**：在文件替换、CSV 分隔符/表头/英文列/编码切换及新增只读「清除文件」操作时同步失效 `fileWords`/`csvPreview` 并推进单调解析序号与草稿请求键；新解析在途期间立即卸载/中止旧草稿核对，杜绝「正在解析文件…」下短暂显示旧成员计数，隔离迟到 `resolve`/`reject`/`finally`、同名同字节同词数换文件及快速 `A→B→A`，解析完成后按新真实输入重核并与正式导入保持一致。
+- **PERF-1（批量只读草稿核对服务）**：新增只读公共服务 [src/services/import-draft-preview.ts](src/services/import-draft-preview.ts)（`previewImportDraft` / `createImportDraftPreviewService`，同步 [INTERFACES.md](INTERFACES.md)），复用 `word-import.ts` 导出的 `cleanImportSpellings` 与既有 `matchWordId` 顺序规则；在单个只读事务快照内核对持久代次、目标词本存在性、激活词典版本、精确及大小写候选身份与 `[wordbookId+wordId]` 目标成员归属，小批量直查、大批量按唯一主键/首字符分桶仅键读取（不反序列化词典正文、笔记正文或评分记录、不扫描所有词本成员），支持 `AbortSignal` 分块中止与只读重试，彻底消除逐词串行事务。
+- **性能与验证**：同设备同 10,507 真实 ECDICT 词条 + 7,550 成员混合数据集对比（每档 3 次中位数）：Node + fake-indexeddb 10,000 词 `6,449.8 ms`（13,808 tx）→ `42.1 ms`（1 tx）；Chromium 生产 PWA 10,000 词 `6,480.0 ms`（13,811 tx / 61,137 req）→ `116.7 ms`（1 预览 tx / 38 req）；Windows WebKit 生产 PWA 100 词 `21,078.5 ms` → `1,378.7 ms`（热跑 `861.0 ms`）、1,000 词从 35s 超时（预计 >130s）→ `857.8 ms`、5,000 词 `859.8 ms`、10,000 词 `873.4 ms`（`exact` 10,000 词中位数 `355.5 ms`），全档零截断、13 表及词典零额外写入。新增 2 套 Vitest（+20 项覆盖 G-1..G-10、F-1..F-13、M-1..M-20 与 DB-A/DB-B 正式导入对照、B-1..B-15）连续 3 轮 20/20，10 相关文件 UTC 与 Asia/Shanghai 各 145/145，默认并行完整 `npm test` 连续 5 轮均 79 文件 720/720，构建与 `npm run test:e2e`（6/6）通过，双端生产 PWA 8 套回归合计 106 通过 / 0 失败 / 2 既有历史归档跳过（含新增 `e2e/import-draft-recovery.spec.ts` 双端 6/6 与 5 视口亮暗校验）。详见 [8D-2b 复现、基准与矩阵记录](docs/phase5-ui.md#phase5-8d2b)。
+- **工程边界与保留风险**：未修改 Dexie v4/原生 40、13 张用户逻辑表、`runtimeState4.generation`、`runDataWrite`、`trackAppWrite`、Backup v5、FSRS-6、评分/统计/导入写事务语义、第三方依赖、CI workflow、全局主题/导航或 Service Worker 正式逻辑，界面层零 Dexie 直接导入。既有 WebKit SW 启动及离线导航偶发风险仍需后续跟踪，iPhone/iPad 真机验收仍待执行。
+
 ### 阶段五 8D-2a 测试稳定性与 8B 覆盖
 
 - **[Draft PR #31](https://github.com/qingse138/WoldFlowr/pull/31) 补充修复**。首次 [CI](https://github.com/qingse138/WoldFlowr/actions/runs/52117820618) 在 T-1 A 先完成分支失败（698/699，构建未执行），Chromium 163 通过、13 跳过。独立挂起上个用例词典清单复现跨用例写保护。现在逐例等待已启动的真实词典初始化，新增卸载后延续保护的永久回归。五文件五轮各 58/58，完整第 19 至 28 轮各 700/700（原 688 项，净增 12 项），构建通过。详见[首次 CI 与补充反例](docs/phase5-ui.md#pr-31-首次-ci-与-t-1-补充修复)。未手动重跑 CI。
