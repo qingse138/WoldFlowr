@@ -317,6 +317,26 @@ test('8D-2b PERF-1 & 5 视口/深色模式: 大批量草稿单事务核对、零
   const pageErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
+  // Instrument cross-table preview transactions before Dexie opens (coverage.md E316)
+  await page.addInitScript(() => {
+    const origTx = IDBDatabase.prototype.transaction;
+    const state = { enabled: false, previewTxCount: 0 };
+    (window as unknown as { __e2eTxProbe: typeof state }).__e2eTxProbe = state;
+    IDBDatabase.prototype.transaction = function (storeNames, mode, options) {
+      if (state.enabled) {
+        const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+        if (
+          (mode === 'readonly' || mode === undefined) &&
+          names.includes('user4_recallReviews') &&
+          names.includes('user4_wordbookMembers')
+        ) {
+          state.previewTxCount++;
+        }
+      }
+      return origTx.call(this, storeNames, mode, options);
+    };
+  });
+
   await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
   await openShell(page, pages);
   await page.goto(pages.url + '#/');
@@ -403,8 +423,20 @@ test('8D-2b PERF-1 & 5 视口/深色模式: 大批量草稿单事务核对、零
   await expect(page.getByText('目标词本已不可用')).toBeVisible();
   const baseline = await readLearningData(page);
 
+  await page.evaluate(() => {
+    const p = (window as unknown as { __e2eTxProbe: { enabled: boolean; previewTxCount: number } }).__e2eTxProbe;
+    p.previewTxCount = 0;
+    p.enabled = true;
+  });
+
   await page.getByRole('button', { name: '返回原目标并保留草稿' }).click();
   await expect(page.getByText('可新增 498 个单词，目标已有 2 个')).toBeVisible();
+  const previewTxCount = await page.evaluate(() => {
+    const p = (window as unknown as { __e2eTxProbe: { enabled: boolean; previewTxCount: number } }).__e2eTxProbe;
+    p.enabled = false;
+    return p.previewTxCount;
+  });
+  expect(previewTxCount).toBe(1);
   expect(await readLearningData(page)).toEqual(baseline);
 
   // Verify 5 required viewports + dark mode for zero horizontal overflow & button reachability
@@ -429,5 +461,361 @@ test('8D-2b PERF-1 & 5 视口/深色模式: 大批量草稿单事务核对、零
       await expect(page.getByText('可新增 498 个单词，目标已有 2 个')).toBeVisible();
     }
   }
+  expect(pageErrors).toEqual([]);
+});
+
+test('8D-2b P2-1 / C-16 / C-20: 真实非空历史评分表下跳扫有界、首键取消立即停扫并放行他页改名且零额外写入', async ({ page, context, pages }) => {
+  const pageErrors: string[] = [];
+  const unhandled: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  let triggerResolve: (() => void) | null = null;
+  await page.exposeFunction('__e2eReviewKeyHit', () => {
+    if (triggerResolve) {
+      const fn = triggerResolve;
+      triggerResolve = null;
+      fn();
+    }
+  });
+  // Install IDB transaction & review cursor probe via addInitScript before Dexie opens
+  await page.addInitScript(() => {
+    const origTx = IDBDatabase.prototype.transaction;
+    const origIdxOpen = IDBIndex.prototype.openKeyCursor;
+    const origAbort = AbortController.prototype.abort;
+    const state = {
+      enabled: false,
+      triggerOnFirstKey: false,
+      triggered: false,
+      abortedAtCount: null as number | null,
+      previewTxCount: 0,
+      reviewCursorOpens: 0,
+      reviewKeyCallbacks: 0,
+      reviewKeysAfterAbort: 0,
+      unhandled: [] as string[],
+      reset(trigger: boolean) {
+        this.enabled = true;
+        this.triggerOnFirstKey = trigger;
+        this.triggered = false;
+        this.abortedAtCount = null;
+        this.previewTxCount = 0;
+        this.reviewCursorOpens = 0;
+        this.reviewKeyCallbacks = 0;
+        this.reviewKeysAfterAbort = 0;
+      },
+    };
+    AbortController.prototype.abort = function (...args) {
+      if (state.enabled && state.triggered && state.abortedAtCount === null) {
+        state.abortedAtCount = state.reviewKeyCallbacks;
+      }
+      return origAbort.apply(this, args);
+    };
+    window.addEventListener('unhandledrejection', (ev) => {
+      state.unhandled.push(String(ev.reason));
+    });
+    const previewTxs = new WeakSet<IDBTransaction>();
+    IDBDatabase.prototype.transaction = function (storeNames, mode, options) {
+      const tx = origTx.call(this, storeNames, mode, options);
+      const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+      if (
+        state.enabled &&
+        (mode === 'readonly' || mode === undefined) &&
+        names.includes('user4_recallReviews') &&
+        names.includes('user4_spellingReviews') &&
+        names.includes('user4_wordbookMembers')
+      ) {
+        state.previewTxCount++;
+        previewTxs.add(tx);
+      }
+      return tx;
+    };
+    IDBIndex.prototype.openKeyCursor = function (...args) {
+      const req = origIdxOpen.apply(this, args);
+      const storeName = this.objectStore?.name;
+      const tx = this.objectStore?.transaction;
+      if (
+        state.enabled &&
+        tx &&
+        previewTxs.has(tx) &&
+        (storeName === 'user4_recallReviews' || storeName === 'user4_spellingReviews')
+      ) {
+        state.reviewCursorOpens++;
+        req.addEventListener('success', () => {
+          if (!state.enabled || !req.result) return;
+          state.reviewKeyCallbacks++;
+          if (state.abortedAtCount !== null) state.reviewKeysAfterAbort++;
+          if (state.triggerOnFirstKey && !state.triggered) {
+            state.triggered = true;
+            void (window as unknown as { __e2eReviewKeyHit: () => Promise<void> }).__e2eReviewKeyHit();
+          }
+        });
+      }
+      return req;
+    };
+    (window as unknown as { __e2eHistProbe: typeof state }).__e2eHistProbe = state;
+  });
+
+  await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+
+  // Create a second wordbook B for peer rename concurrency checks
+  await page.goto(pages.url + '#/books');
+  await page.getByRole('button', { name: '新建单词本' }).click();
+  await page.getByRole('dialog').getByLabel('单词本名称').fill('并发改名目标');
+  await page.getByRole('dialog').getByRole('button', { name: '创建' }).click();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：并发改名目标' })).toBeVisible();
+
+  const initial = await readLearningData(page);
+  const books = initial.stores.wordbooks as Array<{ id: string; name: string }>;
+  const bookA = books.find((b) => b.name === '手机测试词本')!;
+  const bookB = books.find((b) => b.name === '并发改名目标')!;
+  const pathA = pages.url + '#/books/' + bookA.id + '/import';
+
+  // Enter recovered-draft mode on bookA first
+  await page.goto(pathA);
+  await page.getByRole('radio', { name: '文件' }).click();
+  await page.getByLabel('选择导入文件').setInputFiles({
+    name: 'seed-draft.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('Word\nability\n'),
+  });
+  await expect(page.getByText(/共 1 行数据 · 识别到 1 个单词/)).toBeVisible();
+
+  await page.getByRole('button', { name: /选择目标单词本/ }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('新建单词本', { exact: true }).fill('历史待删临时本');
+  const gate = await page.evaluateHandle(() => {
+    const origAdd = IDBObjectStore.prototype.add;
+    const origGet = IDBObjectStore.prototype.get;
+    const state = { creates: 0, reads: 0, held: false, release: () => {}, origAdd, origGet };
+    IDBObjectStore.prototype.add = function (value, key) {
+      if (this.name === 'user4_wordbooks') state.creates++;
+      return origAdd.call(this, value, key);
+    };
+    IDBObjectStore.prototype.get = function (key) {
+      if (
+        state.creates &&
+        this.name === 'runtimeState4' &&
+        key === 'generation' &&
+        this.transaction.mode === 'readonly' &&
+        this.transaction.objectStoreNames.length === 1
+      ) {
+        state.reads++;
+        if (state.reads === 2) {
+          const req = origGet.call(this, key);
+          Object.defineProperty(req, 'onsuccess', {
+            set(handler: (event: Event) => void) {
+              req.addEventListener(
+                'success',
+                (event) => {
+                  state.held = true;
+                  state.release = () => handler.call(req, event);
+                },
+                { once: true },
+              );
+            },
+          });
+          return req;
+        }
+      }
+      return origGet.call(this, key);
+    };
+    return state;
+  });
+  await dialog.getByRole('button', { name: '创建', exact: true }).click();
+  await expect.poll(() => gate.evaluate((s) => s.held)).toBe(true);
+  const created = await readLearningData(page);
+  const tempBook = (created.stores.wordbooks as Array<{ id: string; name: string }>).find(
+    (x) => x.name === '历史待删临时本',
+  )!;
+
+  const peer = await context.newPage();
+  await peer.goto(pages.url + '#/books?book=' + tempBook.id);
+  await expect(peer.getByRole('button', { name: '切换浏览单词本：历史待删临时本' })).toBeVisible();
+  await peer.getByRole('button', { name: '单词本更多操作' }).click();
+  await peer.getByRole('dialog').getByRole('button', { name: '删除单词本' }).click();
+  await peer.getByRole('dialog', { name: '删除「历史待删临时本」？' }).getByRole('button', { name: '删除单词本' }).click();
+  await expect(peer.getByRole('button', { name: '切换浏览单词本：手机测试词本' })).toBeVisible();
+
+  await page.bringToFront();
+  await gate.evaluate((s) => {
+    IDBObjectStore.prototype.add = s.origAdd;
+    IDBObjectStore.prototype.get = s.origGet;
+    s.release();
+  });
+  await expect(page.getByText('目标词本已不可用')).toBeVisible();
+  await page.getByRole('button', { name: '返回原目标并保留草稿' }).click();
+  await expect(page.getByText('可新增 0 个单词，目标已有 1 个')).toBeVisible();
+
+  // Seed 600 recallReviews + 600 spellingReviews (1,200 total rows across a..z + HistReviewOnly)
+  await peer.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open('WordFlow');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction(['user4_recallReviews', 'user4_spellingReviews'], 'readwrite');
+    const rStore = tx.objectStore('user4_recallReviews');
+    const sStore = tx.objectStore('user4_spellingReviews');
+    const baseTs = 1700000000000;
+    for (let i = 0; i < 599; i++) {
+      const ch = String.fromCharCode(97 + (i % 26));
+      const wid = `word:v1:${ch}histword${String(i).padStart(4, '0')}`;
+      rStore.put({
+        id: `e2e-rr-${i}`,
+        wordId: wid,
+        sessionId: 'e2e-hist-r',
+        studyDate: '2026-01-01',
+        reviewedAt: baseTs + i * 1000,
+        task: 'review',
+        rating: 'Good',
+      });
+      sStore.put({
+        id: `e2e-sr-${i}`,
+        wordId: wid,
+        sessionId: 'e2e-hist-s',
+        studyDate: '2026-01-01',
+        reviewedAt: baseTs + i * 1000 + 500,
+        rating: 'Good',
+      });
+    }
+    // Review-only historical WordId (no card/note/member/dict/custom)
+    rStore.put({
+      id: 'e2e-rr-only',
+      wordId: 'word:v1:HistReviewOnly',
+      sessionId: 'e2e-hist-r',
+      studyDate: '2026-01-01',
+      reviewedAt: baseTs + 999_000,
+      task: 'review',
+      rating: 'Good',
+    });
+    sStore.put({
+      id: 'e2e-sr-only',
+      wordId: 'word:v1:SpellHistOnly',
+      sessionId: 'e2e-hist-s',
+      studyDate: '2026-01-01',
+      reviewedAt: baseTs + 999_500,
+      rating: 'Good',
+    });
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  });
+
+  // Helper to rename bookB via peer page's real IDB write transaction
+  async function peerRenameBookB(newName: string) {
+    await peer.evaluate(
+      async ({ id, name }) => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = indexedDB.open('WordFlow');
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        const tx = db.transaction(['runtimeState4', 'user4_wordbooks'], 'readwrite');
+        const book = await new Promise<{ id: string; name: string; createdAt: number } | undefined>((res, rej) => {
+          const r = tx.objectStore('user4_wordbooks').get(id);
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+        if (book) tx.objectStore('user4_wordbooks').put({ ...book, name });
+        await new Promise<void>((res, rej) => {
+          tx.oncomplete = () => res();
+          tx.onerror = () => rej(tx.error);
+        });
+        db.close();
+      },
+      { id: bookB.id, name: newName },
+    );
+  }
+
+  // Phase A (C-16): 260 unmatched a..z + 2 history-only identities; concurrent peer rename succeeds & cursor scan is bounded!
+  const beforePhaseA = await readLearningData(page);
+  const wordsPhaseA = [
+    'Word',
+    'histreviewonly',
+    'spellhistonly',
+    ...Array.from({ length: 260 }, (_, j) => `${String.fromCharCode(97 + (j % 26))}-never-e2e-${j}`),
+  ];
+  await page.evaluate(() => (window as unknown as { __e2eHistProbe: { reset: (t: boolean) => void } }).__e2eHistProbe.reset(true));
+  const hitPhaseA = new Promise<void>((resolve) => { triggerResolve = resolve; });
+  const uploadA = page.getByLabel('选择导入文件').setInputFiles({
+    name: 'hist-phase-a.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(wordsPhaseA.join('\n')),
+  });
+  await hitPhaseA;
+  const renameA = peerRenameBookB('已并发改名');
+  await uploadA;
+  await expect(page.getByText('可新增 262 个单词，目标已有 0 个')).toBeVisible();
+  await renameA;
+
+  const statsA = await page.evaluate(() => {
+    const p = (window as unknown as { __e2eHistProbe: Record<string, unknown> }).__e2eHistProbe;
+    p.enabled = false;
+    return {
+      previewTxCount: p.previewTxCount as number,
+      reviewCursorOpens: p.reviewCursorOpens as number,
+      reviewKeyCallbacks: p.reviewKeyCallbacks as number,
+      unhandled: p.unhandled as string[],
+    };
+  });
+  expect(statsA.previewTxCount).toBe(1);
+  expect(statsA.reviewCursorOpens).toBe(2);
+  // Bounded jumping cursor visits far fewer keys than the 1,200 seeded review rows!
+  expect(statsA.reviewKeyCallbacks).toBeLessThanOrEqual(120);
+  expect(statsA.unhandled).toEqual([]);
+
+  const afterPhaseA = await readLearningData(page);
+  const expectedAfterA = structuredClone(beforePhaseA);
+  (expectedAfterA.stores.wordbooks as Array<{ id: string; name: string }>).find((b) => b.id === bookB.id)!.name = '已并发改名';
+  expect(afterPhaseA).toEqual(expectedAfterA);
+
+  // Phase B (C-20): Enter review cursor on large unmatched CSV, immediately cancel by replacing with `abandon` CSV + peer rename!
+  const wordsPhaseB = [
+    'Word',
+    ...Array.from({ length: 260 }, (_, j) => `${String.fromCharCode(97 + (j % 26))}-cancel-e2e-${j}`),
+  ];
+  await page.evaluate(() => (window as unknown as { __e2eHistProbe: { reset: (t: boolean) => void } }).__e2eHistProbe.reset(true));
+  const hitPhaseB = new Promise<void>((resolve) => { triggerResolve = resolve; });
+  const uploadB = page.getByLabel('选择导入文件').setInputFiles({
+    name: 'hist-phase-b.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(wordsPhaseB.join('\n')),
+  });
+  await hitPhaseB;
+  const replaceB = page.getByLabel('选择导入文件').setInputFiles({
+    name: 'hist-replace-abandon.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('Word\nabandon\n'),
+  });
+  const renameB = peerRenameBookB('取消后改名');
+  await uploadB;
+  await replaceB;
+  await expect(page.getByText('可新增 0 个单词，目标已有 1 个')).toBeVisible();
+  await renameB;
+
+  const statsB = await page.evaluate(() => {
+    const p = (window as unknown as { __e2eHistProbe: Record<string, unknown> }).__e2eHistProbe;
+    p.enabled = false;
+    return {
+      triggered: p.triggered as boolean,
+      reviewKeysAfterAbort: p.reviewKeysAfterAbort as number,
+      unhandled: p.unhandled as string[],
+    };
+  });
+  expect(statsB.triggered).toBe(true);
+  expect(statsB.reviewKeysAfterAbort).toBeLessThanOrEqual(4);
+  unhandled.push(...statsB.unhandled);
+
+  const afterPhaseB = await readLearningData(page);
+  const expectedAfterB = structuredClone(expectedAfterA);
+  (expectedAfterB.stores.wordbooks as Array<{ id: string; name: string }>).find((b) => b.id === bookB.id)!.name = '取消后改名';
+  expect(afterPhaseB).toEqual(expectedAfterB);
+
+  await peer.close();
+  expect(unhandled).toEqual([]);
   expect(pageErrors).toEqual([]);
 });

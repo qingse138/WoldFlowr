@@ -673,4 +673,214 @@ describe('8D-2b FINAL-P3-2 CSV 预览一致性与大批量并发边界 (F-1 至 
     expect(screen.queryByRole('button', { name: '重新核对' })).toBeNull();
     expect(await snapshot()).toEqual(restored);
   });
+
+  it('C-23, C-24, C-25, C-26 & F-5 (encoding): 真实历史评分库下 5000→10 词、连续 10 次进入服务替换、编码切换、切本 A→B→A 与离页重入均真实中止且零积压', async () => {
+    // Seed real review history into the isolated DB before recovery
+    await db.recallReviews.bulkPut(
+      Array.from({ length: 300 }, (_, i) => ({
+        id: `ui-rr-${i}`,
+        wordId: createWordId(`${String.fromCharCode(97 + (i % 26))}histui${i}`),
+        sessionId: 'ui-hist-r',
+        studyDate: '2025-01-01',
+        reviewedAt: 1_700_000_000_000 + i * 1000,
+        task: 'review' as const,
+        rating: 'Good' as const,
+      })),
+    );
+    await db.spellingReviews.bulkPut(
+      Array.from({ length: 300 }, (_, i) => ({
+        id: `ui-sr-${i}`,
+        wordId: createWordId(`${String.fromCharCode(97 + (i % 26))}histui${i}`),
+        sessionId: 'ui-hist-s',
+        studyDate: '2025-01-01',
+        reviewedAt: 1_700_000_000_500 + i * 1000,
+        rating: 'Good' as const,
+      })),
+    );
+
+    const { go, targetBtn, pathA, pathB, baseline } = await recoverCsvDraft('列甲;列乙\napple;banana');
+    fireEvent.click(screen.getByRole('button', { name: '返回原目标并保留草稿' }));
+    expect(await screen.findByText('可新增 1 个单词，目标已有 0 个')).toBeTruthy();
+
+    const origPreview = draftPreview.previewImportDraft;
+    const records: Array<{ count: number; signal?: AbortSignal; settled: Promise<'ok' | 'abort' | 'err'> }> = [];
+    let onNextCall: (() => void) | null = null;
+    const spyPreview = vi.spyOn(draftPreview, 'previewImportDraft').mockImplementation((bookId, words, opts) => {
+      const p = origPreview(bookId, words, opts);
+      const settled = p.then(
+        () => 'ok' as const,
+        (err: unknown) => (
+          typeof err === 'object' && err !== null && 'name' in err && (err as { name: unknown }).name === 'AbortError'
+            ? ('abort' as const)
+            : ('err' as const)
+        ),
+      );
+      records.push({ count: words.length, signal: opts?.signal, settled });
+      if (onNextCall) {
+        const fn = onNextCall;
+        onNextCall = null;
+        fn();
+      }
+      return p;
+    });
+
+    const waitNextCall = () => new Promise<void>((resolve) => { onNextCall = resolve; });
+
+    // C-23: Real 5,000-word preview enters real DB service, immediately replaced by 10-word file
+    const words5000 = ['Word', ...Array.from({ length: 5000 }, (_, i) => `${String.fromCharCode(97 + (i % 26))}-ui5k-${i}`)].join('\n');
+    const words10 = ['Word', 'apple', ...Array.from({ length: 9 }, (_, i) => `uismall${i}`)].join('\n');
+    const entered5k = waitNextCall();
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeCsvFile(words5000, 'real-5000.csv')] },
+    });
+    await entered5k;
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeCsvFile(words10, 'real-10.csv')] },
+    });
+    expect(await screen.findByText('可新增 9 个单词，目标已有 1 个')).toBeTruthy();
+    expect(records[0].count).toBe(5000);
+    expect(records[0].signal?.aborted).toBe(true);
+    expect(await records[0].settled).toBe('abort');
+
+    // C-24: 10 consecutive rapid file replacements where EVERY ONE genuinely enters previewImportDraft
+    const startIdx = records.length;
+    for (let i = 0; i < 10; i++) {
+      const entered = waitNextCall();
+      const body = i === 9
+        ? 'Word\napple\nbanana'
+        : ['Word', ...Array.from({ length: 120 }, (_, j) => `${String.fromCharCode(97 + (j % 26))}-rapid-${i}-${j}`)].join('\n');
+      fireEvent.change(screen.getByLabelText('选择导入文件'), {
+        target: { files: [makeCsvFile(body, `rapid10-${i}.csv`)] },
+      });
+      await entered;
+    }
+    expect(await screen.findByText('可新增 1 个单词，目标已有 1 个')).toBeTruthy();
+    const rapidRecs = records.slice(startIdx);
+    expect(rapidRecs).toHaveLength(10);
+    const rapidOutcomes = await Promise.all(rapidRecs.map((r) => r.settled));
+    for (let i = 0; i < 9; i++) {
+      expect(rapidRecs[i].signal?.aborted).toBe(true);
+    }
+    expect(rapidOutcomes[9]).toBe('ok');
+
+    // F-5 encoding change invalidates active preview cleanly
+    const encEntered = waitNextCall();
+    fireEvent.change(screen.getByLabelText('文件编码'), { target: { value: 'gb18030' } });
+    await encEntered;
+    expect(await screen.findByText('可新增 1 个单词，目标已有 1 个')).toBeTruthy();
+
+    // C-25: A -> B -> A while real historical preview is running
+    const c25Entered = waitNextCall();
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeCsvFile(['Word', ...Array.from({ length: 400 }, (_, j) => `${String.fromCharCode(97 + (j % 26))}-c25-${j}`)].join('\n'), 'c25.csv')] },
+    });
+    await c25Entered;
+    const c25Rec = records[records.length - 1];
+    await go(pathB);
+    await targetBtn('乙本');
+    expect(c25Rec.signal?.aborted).toBe(true);
+    await go(pathA);
+    await targetBtn('甲本');
+    expect(await screen.findByText('可新增 400 个单词，目标已有 0 个')).toBeTruthy();
+
+    // C-26: leave page while real preview is running, then re-enter same URL -> no stale count or leak
+    const c26Entered = waitNextCall();
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeCsvFile(['Word', ...Array.from({ length: 300 }, (_, j) => `${String.fromCharCode(97 + (j % 26))}-c26-${j}`)].join('\n'), 'c26.csv')] },
+    });
+    await c26Entered;
+    const c26Rec = records[records.length - 1];
+    await go('/search');
+    expect(c26Rec.signal?.aborted).toBe(true);
+    await Promise.all(records.map((r) => r.settled));
+    await go(pathA);
+    await targetBtn('甲本');
+    expect(screen.queryByText(/可新增/)).toBeNull();
+
+    spyPreview.mockRestore();
+    expect(await snapshot()).toEqual(baseline);
+  });
+
+  it('C-29: 旧任务取消后迟到的 resolve、reject 与 finally 不覆盖新任务结果也不提前释放新任务加载态', async () => {
+    const { baseline } = await recoverCsvDraft('列甲;列乙\napple;banana');
+    fireEvent.click(screen.getByRole('button', { name: '返回原目标并保留草稿' }));
+    expect(await screen.findByText('可新增 1 个单词，目标已有 0 个')).toBeTruthy();
+
+    const oldResolveGate = deferred<Awaited<ReturnType<typeof draftPreview.previewImportDraft>>>();
+    const oldRejectGate = deferred<Awaited<ReturnType<typeof draftPreview.previewImportDraft>>>();
+    const newGate = deferred<Awaited<ReturnType<typeof draftPreview.previewImportDraft>>>();
+
+    const spyPreview = vi.spyOn(draftPreview, 'previewImportDraft')
+      .mockReturnValueOnce(oldResolveGate.promise)
+      .mockReturnValueOnce(oldRejectGate.promise)
+      .mockReturnValueOnce(newGate.promise);
+
+    // 1st task (will resolve late after superseded)
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeCsvFile('Word\nold1', 'c29-1.csv')] },
+    });
+    expect(await screen.findByText('正在核对目标词本…')).toBeTruthy();
+
+    // 2nd task (will reject late after superseded)
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeCsvFile('Word\nold2', 'c29-2.csv')] },
+    });
+    expect(await screen.findByText('正在核对目标词本…')).toBeTruthy();
+
+    // 3rd (current) task stays pending
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeCsvFile('Word\napple', 'c29-3.csv')] },
+    });
+    expect(await screen.findByText('正在核对目标词本…')).toBeTruthy();
+
+    // Settle 1st (late resolve) and 2nd (late reject + finally) while 3rd is still loading
+    await act(async () => {
+      oldResolveGate.resolve({
+        wordbookId: 'stale',
+        generation: 0,
+        activeDictionaryVersion: 'v1',
+        rawInputCount: 1,
+        validInputCount: 1,
+        ignoredInputCount: 0,
+        uniqueTargetCount: 1,
+        addableCount: 99,
+        matchedAddableCount: 0,
+        unmatchedAddableCount: 99,
+        existingCount: 0,
+        duplicateInputCount: 0,
+        ambiguousInputCount: 0,
+        ambiguousUniqueCount: 0,
+      });
+      oldRejectGate.reject(new Error('late stale failure'));
+    });
+
+    // 3rd task must STILL be in loading state, with neither stale 99 count nor stale error!
+    expect(screen.getByText('正在核对目标词本…')).toBeTruthy();
+    expect(screen.queryByText(/可新增 99/)).toBeNull();
+    expect(screen.queryByText(/暂时无法核对/)).toBeNull();
+
+    // Now resolve 3rd task -> accurate result displayed
+    await act(async () => {
+      newGate.resolve({
+        wordbookId: 'cur',
+        generation: 0,
+        activeDictionaryVersion: 'v1',
+        rawInputCount: 1,
+        validInputCount: 1,
+        ignoredInputCount: 0,
+        uniqueTargetCount: 1,
+        addableCount: 0,
+        matchedAddableCount: 0,
+        unmatchedAddableCount: 0,
+        existingCount: 1,
+        duplicateInputCount: 1,
+        ambiguousInputCount: 0,
+        ambiguousUniqueCount: 0,
+      });
+    });
+    expect(await screen.findByText('可新增 0 个单词，目标已有 1 个')).toBeTruthy();
+
+    spyPreview.mockRestore();
+    expect(await snapshot()).toEqual(baseline);
+  });
 });
