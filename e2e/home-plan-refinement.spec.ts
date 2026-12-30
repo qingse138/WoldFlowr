@@ -373,3 +373,120 @@ test('8D-1 CE-4/7 两次提交后代次读失败，另一页只改拼写，重�
   await assertUnchanged(page, latest);
   await peer.close();
 });
+
+test('8D-3a-Fix-1 每日默认计划专项：默认保存保留今天、03:59→04:01 跨日自动延续、同时应用今天、恢复系统默认、双页冲突与冷启动持久化', async ({ page, context, pages }) => {
+  pages.dictionary = buildRealDictFixture();
+  await page.setViewportSize(PHONE);
+  const preRollover = new Date('2028-02-29T03:59:00').getTime(); // studyDate: 2028-02-28
+  await page.clock.setFixedTime(preRollover);
+  await go(page, pages, '/settings?panel=about');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await go(page, pages);
+  await createBook(page);
+
+  // 1. Open Settings -> verify clear distinction between 今日计划 and 每日默认计划
+  await go(page, pages, '/settings');
+  await expect(button(page, /每日计划（仅今天）/)).toBeVisible();
+  const defaultTrigger = button(page, /每日默认计划/);
+  await expect(defaultTrigger).toContainText('系统默认（20 / 100 / 0）');
+
+  const beforeDefault = await readLearningData(page);
+  await defaultTrigger.click();
+  const defDialog = page.getByRole('dialog', { name: '每日默认计划' });
+  await expect(defDialog).toBeVisible();
+  await expect(defDialog.getByLabel('每日新词目标')).toHaveValue('20');
+  await expect(defDialog.getByLabel('每日复习上限')).toHaveValue('100');
+  await expect(defDialog.getByLabel('每日拼写目标')).toHaveValue('0');
+  await expect(defDialog.getByLabel('同时应用到今天')).not.toBeChecked();
+
+  // Save custom default 50 / 200 / 30 WITHOUT applyToToday -> today stays 20 / 100 / 0
+  await defDialog.getByLabel('每日新词目标').fill('50');
+  await defDialog.getByLabel('每日复习上限').fill('200');
+  await defDialog.getByLabel('每日拼写目标').fill('30');
+  await button(defDialog, '保存默认计划').click();
+  await expect(defDialog.getByText(/已保存每日默认计划，今日计划保持不变/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(defDialog).toHaveCount(0);
+
+  const afterDefaultNoApply = await readLearningData(page);
+  expect(changedTables(beforeDefault, afterDefaultNoApply)).toEqual(['dailyPlans', 'settings']);
+  expect(rows(afterDefaultNoApply, 'settings')[0]?.defaultDailyTargets).toEqual({
+    newWordTarget: 50,
+    reviewTarget: 200,
+    spellingTarget: 30,
+  });
+  expect(rows(afterDefaultNoApply, 'dailyPlans')).toEqual([
+    { studyDate: '2028-02-28', newWordTarget: 20, reviewTarget: 100, spellingTarget: 0 },
+  ]);
+
+  // Verify Home and Spelling still show today's 20/100/0
+  await go(page, pages);
+  await expect(page.getByText(/今日新词 0 \/ 20（剩余 20）/)).toBeVisible();
+  await go(page, pages, '/spelling');
+  await expect(page.getByText('未设每日目标')).toBeVisible();
+
+  // 2. Roll over 03:59 -> 04:01 (enters leap day 2028-02-29) -> Home & Spelling automatically use 50 / 200 / 30!
+  await page.clock.setFixedTime(new Date('2028-02-29T04:01:00').getTime());
+  await page.reload();
+  await expect(page.getByText(/今日已完成 0 \/ 30 词/)).toBeVisible();
+  await go(page, pages);
+  await expect(page.getByText(/今日新词 0 \/ 50（剩余 50）/)).toBeVisible();
+  await expect(page.getByText(/复习上限 0 \/ 200（剩余 200）/)).toBeVisible();
+
+  // 3. Peer tab concurrent default conflict + applyToToday + reset to system defaults (null)
+  const peer = await context.newPage();
+  await peer.setViewportSize(PHONE);
+  await peer.clock.setFixedTime(new Date('2028-02-29T04:01:00').getTime());
+  await go(peer, pages, '/settings');
+  await button(peer, /每日默认计划/).click();
+  const peerDialog = peer.getByRole('dialog', { name: '每日默认计划' });
+  await expect(peerDialog.getByLabel('每日新词目标')).toHaveValue('50');
+
+  // Main page opens editor, modifies and saves 40 / 160 / 20 WITH applyToToday
+  await go(page, pages, '/settings');
+  await button(page, /每日默认计划/).click();
+  await expect(defDialog.getByLabel('同时应用到今天')).not.toBeChecked();
+  await defDialog.getByLabel('每日新词目标').fill('40');
+  await defDialog.getByLabel('每日复习上限').fill('160');
+  await defDialog.getByLabel('每日拼写目标').fill('20');
+  await defDialog.getByLabel('同时应用到今天').check();
+  await button(defDialog, '保存默认计划').click();
+  await expect(defDialog.getByText(/已保存每日默认计划，并同步应用到今天/)).toBeVisible();
+  // Checkbox resets to unchecked right after save
+  await expect(defDialog.getByLabel('同时应用到今天')).not.toBeChecked();
+
+  // Peer tries to save stale default -> must NOT silently overwrite!
+  await peerDialog.getByLabel('每日新词目标').fill('88');
+  await button(peerDialog, '保存默认计划').click();
+  await expect(peerDialog.getByText(/其他页面已修改每日默认计划/)).toBeVisible();
+  expect(rows(await readLearningData(page), 'settings')[0]?.defaultDailyTargets?.newWordTarget).toBe(40);
+  await peer.close();
+
+  // Reset to system defaults WITHOUT applyToToday -> defaultDailyTargets=null, today stays 40/160/20
+  await button(defDialog, '恢复系统默认值').click();
+  await expect(defDialog.getByText(/已恢复系统默认值（20 \/ 100 \/ 0），今日计划保持不变/)).toBeVisible();
+  const afterResetKeep = await readLearningData(page);
+  expect(rows(afterResetKeep, 'settings')[0]?.defaultDailyTargets).toBeNull();
+  expect(rows(afterResetKeep, 'dailyPlans').find((p) => p.studyDate === '2028-02-29')).toEqual({
+    studyDate: '2028-02-29',
+    newWordTarget: 40,
+    reviewTarget: 160,
+    spellingTarget: 20,
+  });
+
+  // Reset WITH applyToToday -> today becomes 20/100/0
+  await defDialog.getByLabel('同时应用到今天').check();
+  await button(defDialog, '恢复系统默认值').click();
+  await expect(defDialog.getByText(/已恢复系统默认值（20 \/ 100 \/ 0），并同步应用到今天/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(defDialog).toHaveCount(0);
+
+  const afterResetApply = await readLearningData(page);
+  expect(rows(afterResetApply, 'settings')[0]?.defaultDailyTargets).toBeNull();
+  expect(rows(afterResetApply, 'dailyPlans').find((p) => p.studyDate === '2028-02-29')).toEqual({
+    studyDate: '2028-02-29',
+    newWordTarget: 20,
+    reviewTarget: 100,
+    spellingTarget: 0,
+  });
+});
