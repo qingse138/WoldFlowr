@@ -42,6 +42,19 @@ type FeedbackState = {
   message: string;
 };
 
+type CommittedDefaultPlan = {
+  mode: 'save' | 'reset';
+  studyDate: StudyDate;
+  generation: DataGeneration;
+  defaultTargets: DailyTargets | null;
+  effectiveDefaultTargets: DailyTargets;
+  applyToToday: boolean;
+  appliedTodayTargets: DailyTargets;
+  changedDefault: boolean;
+  changedToday: boolean;
+  preservedTodayOverride: boolean;
+};
+
 type RefreshOutcome =
   | { status: 'ok'; snapshot: DefaultDailyPlanSnapshot }
   | { status: 'generation-changed' }
@@ -74,6 +87,129 @@ function sameTargets(a: DailyTargets, b: DailyTargets): boolean {
     a.reviewTarget === b.reviewTarget &&
     a.spellingTarget === b.spellingTarget
   );
+}
+
+function sameNullableTargets(a: DailyTargets | null, b: DailyTargets | null): boolean {
+  if (a === null || b === null) return a === b;
+  return sameTargets(a, b);
+}
+
+function evaluatePostCommitFeedback(
+  commit: CommittedDefaultPlan,
+  latest: DefaultDailyPlanSnapshot,
+  context: 'initial' | 'recheck' | 'foreground',
+): FeedbackState {
+  const defaultMatches = sameNullableTargets(latest.defaultTargets, commit.defaultTargets);
+  const sameDay = latest.studyDate === commit.studyDate;
+  const todayMatches = sameDay && sameTargets(latest.todayTargets, commit.appliedTodayTargets);
+
+  // Case 8: No persisted business write actually occurred.
+  if (!commit.changedDefault && !commit.changedToday) {
+    if (!defaultMatches) {
+      return {
+        kind: 'error',
+        message: '此前未产生新的写入，但每日默认计划随后发生变化，当前显示最新设置。',
+      };
+    }
+    if (!sameDay) {
+      return {
+        kind: 'info',
+        message: `当前默认计划在 ${commit.studyDate} 没有变化，核对时已进入新的学习日（${latest.studyDate}），当前显示最新设置。`,
+      };
+    }
+    return {
+      kind: 'info',
+      message:
+        commit.mode === 'reset'
+          ? '当前已是系统默认值（20 / 100 / 0），未产生新的写入。'
+          : '当前默认计划没有变化，未产生新的写入。',
+    };
+  }
+
+  // Case 5: Study day rolled over during post-commit verification.
+  if (!sameDay) {
+    if (!defaultMatches) {
+      return {
+        kind: 'error',
+        message: `此前在 ${commit.studyDate} 的修改已提交，核对时已进入新的学习日（${latest.studyDate}）且每日默认计划随后发生变化，当前显示最新设置。`,
+      };
+    }
+    const actionLabel =
+      commit.mode === 'reset'
+        ? commit.applyToToday
+          ? '恢复系统默认值（20 / 100 / 0）并应用到当日'
+          : '恢复系统默认值（20 / 100 / 0）'
+        : commit.applyToToday
+          ? '保存每日默认计划并应用到当日'
+          : '保存每日默认计划';
+    return {
+      kind: 'info',
+      message: `已在 ${commit.studyDate} ${actionLabel}；核对时已进入新的学习日（${latest.studyDate}），当前显示新学习日的最新计划。`,
+    };
+  }
+
+  // Case 2: Another page modified defaultDailyTargets after our commit (including null vs explicit 20/100/0).
+  if (!defaultMatches) {
+    return {
+      kind: 'error',
+      message: '此前修改已提交，但每日默认计划随后发生变化，当前显示最新设置。',
+    };
+  }
+
+  // Case 3: Committed with applyToToday=true, default still matches, but today's plan changed externally.
+  if (commit.applyToToday && !todayMatches) {
+    return {
+      kind: 'error',
+      message:
+        commit.mode === 'reset'
+          ? '系统默认值（20 / 100 / 0）已恢复，今日计划随后发生变化，当前显示最新设置。'
+          : '默认计划已保存，今日计划随后发生变化，当前显示最新设置。',
+    };
+  }
+
+  // Case 4: Committed without applyToToday, default still matches, and another page modified today's plan.
+  if (!commit.applyToToday && !todayMatches) {
+    return {
+      kind: 'info',
+      message:
+        commit.mode === 'reset'
+          ? '已恢复系统默认值（20 / 100 / 0）；今日计划另有更新，当前显示最新设置。'
+          : '已保存每日默认计划；今日计划另有更新，当前显示最新设置。',
+    };
+  }
+
+  // Case 1: Committed default (and today's plan) still match latest snapshot.
+  if (context === 'recheck') {
+    if (commit.mode === 'reset') {
+      return {
+        kind: 'info',
+        message: commit.applyToToday
+          ? '已重新核对最新状态，系统默认值（20 / 100 / 0）已生效并同步应用到今天（未重复写入）。'
+          : '已重新核对最新状态，系统默认值（20 / 100 / 0）已生效，今日计划保持不变（未重复写入）。',
+      };
+    }
+    return {
+      kind: 'info',
+      message: commit.applyToToday
+        ? '已重新核对最新状态，每日默认计划已生效并同步应用到今天（未重复写入）。'
+        : '已重新核对最新状态，每日默认计划已生效，今日计划保持不变（未重复写入）。',
+    };
+  }
+
+  if (commit.mode === 'reset') {
+    return {
+      kind: 'info',
+      message: commit.applyToToday
+        ? '已恢复系统默认值（20 / 100 / 0），并同步应用到今天。'
+        : '已恢复系统默认值（20 / 100 / 0），今日计划保持不变。',
+    };
+  }
+  return {
+    kind: 'info',
+    message: commit.applyToToday
+      ? '已保存每日默认计划，并同步应用到今天。'
+      : '已保存每日默认计划，今日计划保持不变。',
+  };
 }
 
 function formatTargetsTriplet(targets: DailyTargets): string {
@@ -113,6 +249,7 @@ export function DefaultDailyPlanEditor({
   const sequenceRef = useRef(0);
   const generationBlockedRef = useRef(false);
   const hasCommittedRef = useRef(false);
+  const lastCommittedRef = useRef<CommittedDefaultPlan | null>(null);
   const pendingPostCommitVerifyRef = useRef(false);
   const openedStudyDateRef = useRef<StudyDate | null>(null);
   const focusedInitialRef = useRef(false);
@@ -139,6 +276,7 @@ export function DefaultDailyPlanEditor({
   const enterGenerationBlocked = useCallback((hadPriorCommit: boolean) => {
     generationBlockedRef.current = true;
     pendingPostCommitVerifyRef.current = false;
+    lastCommittedRef.current = null;
     if (!aliveRef.current) return;
     setGenerationBlocked(true);
     setPendingPostCommitVerify(false);
@@ -158,7 +296,7 @@ export function DefaultDailyPlanEditor({
   }, [generation, enterGenerationBlocked]);
 
   const refresh = useCallback(
-    async (options?: { allowDuringSave?: boolean }): Promise<RefreshOutcome> => {
+    async (options?: { allowDuringSave?: boolean; skipCommittedFeedback?: boolean }): Promise<RefreshOutcome> => {
       if (savingRef.current && !options?.allowDuringSave) return { status: 'stale' };
       const expectedGeneration = capturedGenerationRef.current;
       if (generation !== expectedGeneration || generationBlockedRef.current) {
@@ -176,9 +314,10 @@ export function DefaultDailyPlanEditor({
         }
 
         const prevOpenedDay = openedStudyDateRef.current;
+        const isPostCommitPhase = Boolean(options?.skipCommittedFeedback || pendingPostCommitVerifyRef.current);
         if (prevOpenedDay === null) {
           openedStudyDateRef.current = nextSnap.studyDate;
-        } else if (prevOpenedDay !== nextSnap.studyDate && !pendingPostCommitVerifyRef.current) {
+        } else if (prevOpenedDay !== nextSnap.studyDate && !isPostCommitPhase) {
           setRolloverNotice({
             targetDay: nextSnap.studyDate,
             message: `已进入新的学习日（${nextSnap.studyDate}），已刷新当前默认与今日计划。请核对影响范围后再确认保存。`,
@@ -188,15 +327,32 @@ export function DefaultDailyPlanEditor({
         setSnapshot(nextSnap);
         setReadError('');
 
-        if (pendingPostCommitVerifyRef.current) {
-          pendingPostCommitVerifyRef.current = false;
-          setPendingPostCommitVerify(false);
-          openedStudyDateRef.current = nextSnap.studyDate;
-          onSavedRef.current();
-          setFeedback({
-            kind: 'info',
-            message: '已重新核对最新状态，刚才提交的默认计划已生效（未重复写入）。',
-          });
+        if (!options?.skipCommittedFeedback) {
+          const lastCommit = lastCommittedRef.current;
+          if (pendingPostCommitVerifyRef.current) {
+            pendingPostCommitVerifyRef.current = false;
+            setPendingPostCommitVerify(false);
+            setApplyToToday(false);
+            setRolloverNotice(null);
+            openedStudyDateRef.current = nextSnap.studyDate;
+            onSavedRef.current();
+            if (lastCommit) {
+              setFeedback(evaluatePostCommitFeedback(lastCommit, nextSnap, 'recheck'));
+            } else {
+              setFeedback({
+                kind: 'info',
+                message: '已重新核对最新状态（未重复写入）。',
+              });
+            }
+          } else if (lastCommit) {
+            const diverged =
+              nextSnap.studyDate !== lastCommit.studyDate ||
+              !sameNullableTargets(nextSnap.defaultTargets, lastCommit.defaultTargets) ||
+              !sameTargets(nextSnap.todayTargets, lastCommit.appliedTodayTargets);
+            if (diverged) {
+              setFeedback(evaluatePostCommitFeedback(lastCommit, nextSnap, 'foreground'));
+            }
+          }
         }
         return { status: 'ok', snapshot: nextSnap };
       } catch (error) {
@@ -252,6 +408,7 @@ export function DefaultDailyPlanEditor({
 
   const handleFieldChange = (key: TargetField, nextText: string) => {
     if (!snapshot || generationBlocked || busy || pendingPostCommitVerify) return;
+    lastCommittedRef.current = null;
     setDrafts((previous) => {
       const existing = previous[key];
       const draftDay = existing?.day ?? snapshot.studyDate;
@@ -273,6 +430,7 @@ export function DefaultDailyPlanEditor({
 
   const handleDiscardDrafts = () => {
     if (busy) return;
+    lastCommittedRef.current = null;
     setDrafts({});
     setFieldErrors({});
     setRolloverNotice(null);
@@ -397,10 +555,23 @@ export function DefaultDailyPlanEditor({
       );
 
       if (!aliveRef.current) return;
+      const committed: CommittedDefaultPlan = {
+        mode,
+        studyDate: savedResult.studyDate,
+        generation: savedResult.generation,
+        defaultTargets: savedResult.defaultTargets ? { ...savedResult.defaultTargets } : null,
+        effectiveDefaultTargets: { ...savedResult.effectiveDefaultTargets },
+        applyToToday,
+        appliedTodayTargets: { ...savedResult.todayTargets },
+        changedDefault: savedResult.changedDefault,
+        changedToday: savedResult.changedToday,
+        preservedTodayOverride: savedResult.preservedTodayOverride,
+      };
+      lastCommittedRef.current = committed;
       hasCommittedRef.current = true;
 
-      // Post-commit read-only verification (detects silent restore or post-commit read errors).
-      const verified = await refresh({ allowDuringSave: true });
+      // Post-commit read-only verification (detects silent restore, peer overwrites, rollover, or read errors).
+      const verified = await refresh({ allowDuringSave: true, skipCommittedFeedback: true });
       if (!aliveRef.current) return;
 
       if (verified.status === 'generation-changed') {
@@ -426,18 +597,7 @@ export function DefaultDailyPlanEditor({
       openedStudyDateRef.current = verified.snapshot.studyDate;
       onSavedRef.current();
 
-      const successMessage =
-        mode === 'reset'
-          ? applyToToday
-            ? '已恢复系统默认值（20 / 100 / 0），并同步应用到今天。'
-            : '已恢复系统默认值（20 / 100 / 0），今日计划保持不变。'
-          : !savedResult.changedDefault && !savedResult.changedToday
-            ? '当前默认计划没有变化，无需保存。'
-            : applyToToday
-              ? '已保存每日默认计划，并同步应用到今天。'
-              : '已保存每日默认计划，今日计划保持不变。';
-
-      setFeedback({ kind: 'info', message: successMessage });
+      setFeedback(evaluatePostCommitFeedback(committed, verified.snapshot, 'initial'));
     } catch (error) {
       if (!aliveRef.current) return;
       if (error instanceof DataGenerationError) {
