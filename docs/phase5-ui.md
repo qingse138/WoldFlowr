@@ -1213,3 +1213,185 @@ SR-6/7/8 五轮各 1 项通过，耗时依次 6.6、6.6、11.3、6.6、6.6 秒�
 [用例清理](../src/pages/__tests__/session-abandon-review-fixes.test.tsx#L233)记录真实 initializeDictionary 返回的 Promise，卸载后等待本例实际启动的初始化，再恢复 mock、时钟与可见性。[永久反例](../src/pages/__tests__/session-abandon-review-fixes.test.tsx#L745)验证卸载后仍有保护，真实 404 处理完毕才释放。T-1 启动前和两任务结算后都立即核对 false，没有等待全局归零、主动改计数或更改正式写保护。
 
 首轮修复后单文件 20/20，五个历史文件双时区五轮均 58/58、无跳过，分别用时 11.87、11.85、11.91、11.86、11.92 秒。账本第 19 至 28 轮为修复后默认并行完整十轮，每轮 77 文件 700/700，较原始 688 项净增 12 项。构建再次通过。仅修改上述 Vitest 文件与交接文档，未改动浏览器用例，先前浏览器验证仍单独保留。
+
+<a id="phase5-8d2b"></a>
+
+## 阶段五第八批 8D-2b 导入目标恢复安全、CSV 预览一致性与大批量草稿核对性能
+
+[PR #31](https://github.com/qingse138/WoldFlowr/pull/31) 已正式合并，8D-2a 验收结束。任务分支 `ag/import-draft-recovery-performance` 从已核实 `main`（`0eb409e23182bcbabd14950961c2c98cf1238531`，[CI 52425355619](https://github.com/qingse138/WoldFlowr/actions/runs/52425355619) 与 [Pages 52425355416](https://github.com/qingse138/WoldFlowr/actions/runs/52425355416) 均成功）切出。严格限定在导入页与只读草稿核对服务边界内交付，未改动 Dexie v4/原生 40、13 张用户逻辑表、`runtimeState4.generation`、`runDataWrite`、`trackAppWrite`、Backup v5、FSRS-6、评分/导入写事务语义、第三方依赖、CI workflow、全局主题/导航或 Service Worker 正式逻辑。
+
+### 修复前独立复现
+
+1. **FINAL-P3-1**：无草稿（无 CSV/粘贴/手动词）在甲本导入页新建乙本，捕获 `verifyCreated` 第 2 次 `getDataGeneration()` 返回的 `G0` 并延迟交付；期间另页改名乙本为「恢复后乙本」并执行真实无广播完整恢复推进至 `G1`；放行 `G0` 后，原代码因 `created && !hasDraft ? generation : getDataGeneration()` 跳过实时核对，页面错误跳转 `/books/<B.id>/import` 并显示 `G1` 新名「恢复后乙本」，`hasRestoredMsg: false`。
+2. **FINAL-P3-2**：甲本已有 `apple`，恢复 2 列 CSV（`apple;banana`）且选中 `banana` 列；挂起原成员核对后切换至 `apple` 列并挂起新 CSV 解析，放行旧 `banana` 核对；原代码在 `fileLoading: true` 期间未清空旧 `fileWords`，画面同时呈现「正在解析文件…」与过期「可新增 1 个单词，目标已有 0 个」。
+3. **PERF-1**：基于 10,507 条测试词典数据（含 10,500 条规范化去重的真实 ECDICT 词条 + 7 条人工补造的大小写测试词条以覆盖 `US/us`、`ABC/abc`、`RAM/ram`、`LED/led` 对）、200 个自定义词与 3 个词本（目标本 2,550 成员 + 两共享本各 2,500 成员，共 7,550 成员）构建混合数据集（60% 词典精确词 + 20% 重复 + 8% 自定义 + 8% 未匹配 + 4% 歧义词；原始输入 100 / 1,000 / 5,000 / 10,000 对应去重非歧义目标 76 / 760 / 3,600 / 6,500）及纯词典精确集：
+   - Node + fake-indexeddb：`mixed` 100 / 1,000 / 5,000 / 10,000 词分别耗时 `101.5 / 687.9 / 3,209.4 / 6,449.8 ms`（168 / 1,608 / 7,608 / 13,808 次只读事务）。
+   - Chromium 生产 PWA：`mixed` 100 / 1,000 / 5,000 / 10,000 词分别耗时 `243.6 / 849.4 / 3,373.8 / 6,480.0 ms`（170 / 1,611 / 7,611 / 13,811 次事务，796 / 7,157 / 33,837 / 61,137 次原生 IDB 请求）。
+   - Windows WebKit 生产 PWA：`mixed` 100 词耗时 `21,078.5 ms`（170 tx / 796 req / 最大帧间隔 `5,007 ms`）；1,000 词在 `35,064.9 ms` 超时未完成（仅完成 419/764 次查词，尚未开始成员核对；不作无证据的完成耗时外推）。根因为旧实现逐词开启独立只读事务并反查全部词本归属 `listWordbooksForWord`。
+
+### 正式修复与批量只读架构（含 PR #32 首轮审查后 P2-1 定向修复）
+
+- **FINAL-P3-1（`src/pages/ImportPage.tsx`，首轮审查已关闭）**：`enterTarget` 移除 `created && !hasDraft` 特判，有草稿与无草稿一律并发执行 `getWordbook(id)` 与 `getDataGeneration()` 并比对 `expectedGeneration`（创建路径传入 `target.generation`）；同步更新两处原断言 4 次代次读取的用例（`known-issue-fixes.test.tsx:378`、`pwa-audit.spec.ts:408`）为 5 次以反映无草稿最终核对。
+- **FINAL-P3-2（`src/pages/ImportPage.tsx`、`src/pages/ImportPage.module.css`，首轮审查已关闭）**：新增 `invalidateFilePreview` 与单调 `filePreviewSeqRef`/`fileWordsSeq`/`fileParseToken`，在替换文件、修改编码/表头/分隔符/列及新增只读「清除文件」按钮时同步清空旧 `fileWords`/`csvPreview` 并挂载基于 `requestKey` 的 `RecoveredDraftPreview`；`RecoveredDraftPreview` 按 `draft.requestKey` 稳定触发单次核对并在卸载/变更时调用 `AbortController.abort()`，隔离迟到 `resolve`/`reject`/`finally`，失败态提供只读「重新核对」，恢复终态展示重新打开链接。
+- **PERF-1 与 P2-1 定向修复（`src/services/import-draft-preview.ts`、`src/services/word-import.ts`、`INTERFACES.md`）**：导出 `cleanImportSpellings` 供正式导入与预览共用；新增只读 `previewImportDraft(wordbookId, spellings, { expectedGeneration?, selections?, signal? })`。首轮 `d9ade21` 在 `recallReviews`/`spellingReviews` 未决候选阶段使用单字符 `between` 范围 + `eachUniqueKey` 线性游标且回调内无取消检查，导致 10,500+10,500 条历史评分下 1,000 个跨 `a..z` 未匹配输入扫描 21,000 个历史键，阻塞同库并发写事务（独立审查 WebKit 中位数 `7,120 ms`，首键取消后仍推进至 `310` 键）。定向修复（`c9eb573`）改进为：
+  1. 事务外清洗输入，并对非 ASCII 键分类（以 >=2 个非组合标记前导 ASCII 开头的词如 `café`/`naïve` 收缩为精确短 ASCII 大小写前缀；其余一般非 ASCII 键预热 `prepareCaseKeySearch`），确保事务内不触发定时器。
+  2. 单个 `'r'` 事务内挂接 `signal` 的 `abort` 监听直接调用 `tx.abort()` 并在 `finally` 清理；并行读取 `readDataGeneration`、`requireWordbook`、`dictionaryImports.get('builtin')` 且严格保留 `generation-unavailable > generation-changed > wordbook-not-found` 错误优先级。
+  3. 精确词典（`[version+id]`）与精确自定义词（`:id`）继续采用 `<= 32` 直查 / `4,096` 分页仅键读取，零正文反序列化。
+  4. 未决候选阶段移除 8 次判空探针，对每张索引表打开单个 B-tree 跳扫仅键游标（以 `Dexie.Promise` 封装并在每次 `onsuccess` 立即校验 `signal?.aborted`）：
+     - `dictionary.[version+normalizedWord]` 与 `customWords.normalizedWord` 使用有序 `scanSortedNormalizedKeys`，直接 `cursor.continue(nextKey)` 跳过无关词条。
+     - 6 张引用表（`wordbookMembers.wordId`、`wordNotes`、`recallCards`、`spellingCards`、`recallReviews.[wordId+reviewedAt]`、`spellingReviews.[wordId+reviewedAt]`）对 ASCII 键使用 `scanCaseInsensitiveAsciiWordIds`（保留 `word:v1:` 小写前缀并用 `nextAsciiCasing` 精确跳至下一个合法大小写目标，同时一次性跳过同一 `WordId` 的全部重复 `reviewedAt` 历史行与多词本共享行）；对非 ASCII 键使用 `scanNonAsciiPrefixWordIds` 合并区间跳扫并以 `[wordId, maxKey]` 跳过重复时间戳。所有引用表均为仅键游标，不加载任何评分正文、错误拼写输入或笔记正文。
+     - 注：未决候选解析依既有 `WordId` 契约跨表核对其他词本与历史流水中的有效 `WordId`；最终目标成员归属仍严格限定目标词本 `[wordbookId+wordId]`（`<= 32` `bulkGet`，`> 32` `4,096` 分页 `primaryKeys()`），不将其他词本计为目标已有。
+
+### 三环境性能对比
+
+#### 1. 原混合数据集 PERF-1（10,507 条测试词典 = 10,500 条规范化去重真实 ECDICT 词条 + 7 条人工补造大小写测试词条，200 自定义词，7,550 成员；原始输入 / 去重非歧义目标）
+
+| 环境 / 批次 | 原始输入（去重目标） | 基线（`main`） | 首轮 `d9ade21` 中位 [区间] | 本轮 `c9eb573` 中位 [区间] | 本轮事务 / 原生请求 | 零写入 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Node + fake-indexeddb (`mixed`) | 100 (76) | 101.5 ms / 168 tx | 34.8 ms [31.0–48.9] | 106.5 ms [103.8–118.8] | 1 tx | 零写入 |
+| Node + fake-indexeddb (`mixed`) | 1,000 (760) | 687.9 ms / 1,608 tx | 30.9 ms [30.1–36.9] | 118.2 ms [107.2–121.9] | 1 tx | 零写入 |
+| Node + fake-indexeddb (`mixed`) | 5,000 (3,600) | 3,209.4 ms / 7,608 tx | 36.9 ms [35.1–39.3] | 98.5 ms [77.4–128.6] | 1 tx | 零写入 |
+| Node + fake-indexeddb (`mixed`) | 10,000 (6,500) | 6,449.8 ms / 13,808 tx | 42.1 ms [41.2–43.4] | 102.7 ms [102.2–112.7] | 1 tx | 零写入 |
+| Chromium PWA (`mixed`) | 100 (76) | 243.6 ms / 170 tx / 796 req | 128.7 ms [116.0–133.3] (38 req) | 134.1 ms [127.6–141.3] | 3 tx (1 预览) / 19 req | 零写入 |
+| Chromium PWA (`mixed`) | 1,000 (760) | 849.4 ms / 1,611 tx / 7,157 req | 131.0 ms [115.0–133.6] (38 req) | 126.3 ms [125.0–128.5] | 3 tx (1 预览) / 19 req | 零写入 |
+| Chromium PWA (`mixed`) | 5,000 (3,600) | 3,373.8 ms / 7,611 tx / 33,837 req | 114.5 ms [114.3–115.8] (38 req) | 129.5 ms [125.2–137.7] | 3 tx (1 预览) / 19 req | 零写入 |
+| Chromium PWA (`mixed`) | 10,000 (6,500) | 6,480.0 ms / 13,811 tx / 61,137 req | 116.7 ms [116.3–118.1] (38 req) | 125.5 ms [124.5–127.8] | 3 tx (1 预览) / 19 req | 零写入 |
+| Windows WebKit PWA (`mixed`，开发者批次) | 100 (76) | 21,078.5 ms / 170 tx / 796 req | 1,378.7 ms [861.0–5,698.3] (38 req) | 1,377.0 ms [1,376.7–6,247.6] | 3 tx (1 预览) / 19 req | 零写入 |
+| Windows WebKit PWA (`mixed`，开发者批次) | 1,000 (760) | >35,064.9 ms 超时（421 tx 截断） | 857.8 ms [857.1–862.7] (> ~40.8×) | 1,381.3 ms [887.2–1,390.8] (> ~25.4×) | 3 tx (1 预览) / 19 req | 零写入 |
+| Windows WebKit PWA (`mixed`，开发者批次) | 5,000 (3,600) | 基线超时未测 | 859.8 ms [859.2–875.5] | 1,379.2 ms [1,379.1–1,395.6] | 3 tx (1 预览) / 19 req | 零写入 |
+| Windows WebKit PWA (`mixed`，开发者批次) | 10,000 (6,500) | 基线超时未测 | 873.4 ms [872.3–875.2] | 1,392.8 ms [1,385.8–1,406.6] | 3 tx (1 预览) / 19 req | 零写入 |
+| Windows WebKit PWA (`mixed`，独立审查批次单列) | 1,000 (760) | >35,069.0 ms 超时（462 tx / 1,840 req） | 710.7 ms [710.3–711.2] (> ~49.3×) | —（待独立定向复验） | — | — |
+
+> 口径说明：开发者批次与独立审查批次分别列出、不混合计算。对 `main` 1,000 词超时场景仅报告实测超时下界（开发者首轮 `> ~40.8×`、本轮 `> ~25.4×`；独立审查首轮 `> ~49.3×`），不进行无实测依据的推算。首轮与本轮 WebKit 部分冷启动/写后轮次观察到的多秒停顿统一归类为「前序写入相关延迟，具体根因未确认」（不作无证据的 SQLite WAL 底层归因）。浏览器总事务 `3 tx` 包含 `enterTarget` 两次单表读取与 `previewImportDraft` 自身 **1 个只读事务**。基准脚本见 [e2e/import-draft-benchmark.mjs](../e2e/import-draft-benchmark.mjs)。
+
+#### 2. P2-1 历史评分规模扩展与并发写/取消对照（1,000 未匹配 `a..z` 输入 + 他页并发 `renameWordbook`，每档 3 次中位数）
+
+| 环境 / 历史规模（总条数 / 不同 WordId） | 修复前并发改名中位（请求 / 历史键） | 修复后空闲改名中位 | 修复后并发改名中位 [区间] | 修复后预览事务 / 请求 / 历史游标键 | 首键取消并发改名中位（取消后剩余键 / `oldTxAborted`） |
+| --- | --- | --- | --- | --- | --- |
+| Windows WebKit · 0（0 / 0） | 1,411 ms（92 req / 0 键；独立审查 1,443 ms） | 61 ms | **338 ms** [293–341] | 307 ms / 15 req / 0 键 | — |
+| Windows WebKit · 1,000（500×2 / 500） | — | 31 ms | **214 ms** [211–215] | 399 ms / 15 req / 6 键 | **29 ms** [27–29]（1 键 / `true`） |
+| Windows WebKit · 10,000（5,000×2 / 5,000） | — | 31 ms | **330 ms** [328–333] | 523 ms / 15 req / 14 键 | **25 ms** [23–27]（0–1 键 / `true`） |
+| Windows WebKit · 21,000（10,500×2 / 10,500） | 独立审查 **7,120 ms** [7,037–7,189]（196 req / **21,000 键**；取消 3,209–3,236 ms / 310 键）；本地持久化库 >15,000 ms 超时（15s 仅走 1,034 键） | 62 ms | **462 ms** [452–492] | 647 ms / 15 req / **22 键** | **27 ms** [22–28]（**0–1 键** / `true`，新 1 词结果 `220.9 ms`） |
+| Chromium · 0（0 / 0） | 6.0 ms（92 req / 0 键） | 0.4 ms | **2.8 ms** [2.2–4.0] | 5.1 ms / 15 req / 0 键 | — |
+| Chromium · 1,000（500×2 / 500） | — | 0.6 ms | **2.6 ms** [2.2–4.8] | 8.6 ms / 15 req / 6 键 | **2.6 ms** [0.5–5.0]（0 键） |
+| Chromium · 10,000（5,000×2 / 5,000） | — | 0.5 ms | **5.7 ms** [5.1–7.0] | 10.8 ms / 15 req / 14 键 | **4.5 ms** [3.4–4.7]（0 键） |
+| Chromium · 21,000（10,500×2 / 10,500） | **2,465.1 ms** [2,414.5–2,465.2]（196 req / **21,000 键**；取消 25.4 ms / 310 键、取消后 290–300 键） | 0.9 ms | **15.2 ms** [9.1–16.3] | 20.7 ms / 15 req / **22 键** | **4.7 ms** [4.2–5.3]（**0 键** / `true`） |
+| Chromium · 50,000 不同词（25,000×2 / 25,000） | — | 0.6 ms | **64.7 ms** [48.0–64.9] | 69.4 ms / 15 req / 66 键 | **5.1 ms** [3.8–5.9]（**0 键** / `true`） |
+| Chromium · 50,000 集中（25,000×2 / 500 词） | — | 0.5 ms | **6.2 ms** [5.2–15.5] | 12.2 ms / 15 req / **6 键** | **3.0 ms** [3.0–5.4]（**0 键** / `true`） |
+| Chromium · 100,000 不同词（50,000×2，38,243 真实 ECDICT + 11,757 合成词） | — | 0.4 ms | **99.3 ms** [95.3–100.6] | 104.8 ms / 15 req / 102 键 | **3.7 ms** [3.7–4.2]（**0 键** / `true`） |
+| Node + fake-indexeddb · 0 / 1k / 10k / 21k / 50k / 50k集中500词 / 100k / 100k集中1000词 | — | — | 6.5 / 5.7 / 32.2 / 68.8 / 463.6 / 56.4 / 1,452.7 / 130.2 ms | 均 1 tx / 2 游标 / 0, 6, 14, 22, 66, 6, 102, 6 键 | 全部零额外写入 |
+
+> 并发脚本见 [e2e/import-draft-history-benchmark.mjs](../e2e/import-draft-history-benchmark.mjs)。注：性能脚本中的 `takeSnapshot()` 对 14 张中小表逐值序列化比较，对 2 张大型历史评分表采用行数 `count()` 核对；完整的 16 表逐值比对由服务单测（`import-draft-history-concurrency.test.ts`、`import-draft-round2-fixes.test.ts`）与 E2E（`readLearningData`）覆盖。WebKit 全部轮次 `snapshotDiffs = []`、`unhandled = []`，取消后 `oldTxAborted = true` 且并发改名耗时回落至接近空闲水平（`22–29 ms`）。受 Windows WebKit 单次 `put` 约 15ms 限制，50,000 / 100,000 行历史扩展在 Node 与 Chromium 全量实测，WebKit 完整实测 0 / 1,000 / 10,000 / 21,000 四档。
+
+### PR #32 第二轮独立审查定向修复（P2-NEW-1 / P2-NEW-2 / P2-NEW-3）
+
+> 基线与范围：沿用分支 `ag/import-draft-recovery-performance` 与原 Draft PR #32，修复前 HEAD `c4e97e06be21750b0bb7f856eff40761b449588e`（远端 CI `52494805616`），`main` 基线 `0eb409e23182bcbabd14950961c2c98cf1238531`。仅修改 `src/services/import-draft-preview.ts` 并拆分纯算法无 IDB 辅助模块 `src/services/import-draft-preview-helpers.ts`，未修改数据库 v4/原生 40、索引、13 表、`runtimeState4.generation`、Backup v5、`runDataWrite`/`trackAppWrite`、正式导入写事务、WordId 契约、FSRS-6、8A/8B/8C 服务、SW、依赖、CI 或全局测试配置。
+
+#### 1. 三项 P2 根因、修复前独立复现与正式修复
+
+1. **P2-NEW-1（大量命中历史身份并发阻塞严重回归）**：
+   - **修复前复现（`c4e97e0`）**：在 Windows WebKit 21,000 条真实 ECDICT 历史库（10,500×2）上导入 1,000 个大写命中词（`ecdict[100..1100).map(toUpper)`），独立复现测得 2 轮并发改名 `30,846 ms` / `30,904 ms`（`2,018` 历史游标键，与独立审查中位数 `30,803 ms` 完全吻合）；微基准证实 Windows WebKit 每次单独 `openKeyCursor`/`continue`/`getKey` IPC 往返耗时约 `15.3 ms`（单次系统调度周期），而单次批量 `getAll(range, 2000)` 仅 `15–18 ms`；同时原 `scanCaseInsensitiveAsciiWordIds` 在所有输入共享首字母 `'a'` 时逐键线性遍历全部 `K` 个目标，造成 `O(R·K·L)` 二次方放大（Node 1,164,830 次调用、耗时 `2,275 ms`）。
+   - **正式修复**：
+     - 抽取纯算法模块 [src/services/import-draft-preview-helpers.ts](../src/services/import-draft-preview-helpers.ts) 实现 `buildAsciiCaseTrie` + `nextAsciiCasingInTrie`，将单步大小写后继计算由 `O(K·L)` 降至 `O(L · log(branching))`（与未决目标数 `K` 无关），彻底消除同首字母 JS 计算退化。
+     - 对规范化索引（`dictionary.[version+normalizedWord]`、`customWords.normalizedWord`）与 6 张引用表实现**自适应跳扫 + 字典树引导有界批读**：未命中/稀疏场景（如 `P-1` 21k 未匹配 22 键、`H-4` 52 键、首键/中段取消）全程保持 100% 仅键 `openKeyCursor`；触发命中/步数阈值（连续命中 `>= 6`、累计命中 `>= 10`、ASCII 游标 `>= 30` 步或非 ASCII `>= 24` 步）后切换为有界批读（每批 `1,024`–`2,048` 行，批末由 `nextAsciiCasingInTrie` 跳过剩余重复时间戳与无关间隙，命中稀疏或重复行密集时自动回退至游标跳扫）。其中词典、自定义词、成员、笔记与双卡均采用 100% 仅键 `getAllKeys`（零正文反序列化）；`recallReviews`/`spellingReviews` 受限于 IndexedDB 复合索引 `getAllKeys` 仅返回 UUID 主键，仅在触发高命中批读后按紧界范围读取并只提取 `wordId` 字段。
+2. **P2-NEW-2（Unicode 前缀闭区间上界遗漏合法候选）**：
+   - **修复前复现（`c4e97e0`）**：词本已有成员 `word:v1:AB\uFFFFZ`（通过 Backup v5 导出校验），输入 `ab\uFFFFz` 时旧版 `previewImportDraft` 返回 `{ addable: 1, existing: 0 }`，而正式 `importWords` 返回 `{ added: 0, duplicate: 1, wordId: 'word:v1:AB\uFFFFZ' }`。根因为 `buildMergedWordIdPrefixRanges` 使用闭区间上界 `prefix + '\uffff'`，小于 `prefix + '\uffffZ'`。
+   - **正式修复**：实现 `computeStrictPrefixUpperBound` 计算严格排他 UTF-16 后继上界（从右向左递增首个 `< 0xFFFF` 码元，全 `0xFFFF` 时返回 `null` 退化为 `IDBKeyRange.lowerBound`），`buildMergedWordIdPrefixRanges` 正确合并相邻/包含/重叠半开区间 `[lower, upper)`，`buildHalfOpenWordIdKeyRange` 在普通索引与 `[wordId+reviewedAt]` 复合索引（`[upper, minKey], upperOpen: true`）上实现完全一致的 `wordId` 语义。
+3. **P2-NEW-3（嵌套预览取消误伤外层合法写事务）**：
+   - **修复前复现（`c4e97e0`）**：在兼容 `runDataWrite` 写事务内写入词本后调用带 `signal` 的 `previewImportDraft`，首键取消时内部 `onTxAbort` 对复用自外层的原生 `IDBTransaction` 调用 `tx.abort()`，触发 `PrematureCommitError` 并导致外层已授权写入丢失（`outerPersisted: false`）。
+   - **正式修复**：进入事务前检测 `Dexie.currentTransaction` 与 `tx.parent` 严格区分独立自有只读事务与嵌套复用事务；独立事务保持 `tx.abort()` 快速释锁（`cancelToTxEnd 3–7 ms`）；嵌套事务绝不注册 `tx.abort()`，并在子事务回调内捕获错误返回 `{ ok: false, error }` 使 Dexie 正常 resolve 子事务而非触发 `parent._reject(e)`，随后在子事务外重抛给调用方——外层捕获 `AbortError` 后可继续合法写入并成功提交，未捕获或外层主动抛出仍照常完整回滚，不兼容外层事务保留既有 Dexie 安全报错。
+
+#### 2. 复杂度与数据分布口径修正（撤回未经证明的 `O(min(2K, D))` 通用宣称）
+
+- 设未决 ASCII 规范化键数为 `K`、最大词长为 `L`、单表不同 `WordId` 数为 `D`、总历史行数为 `N`、游标实际返回键数为 `R`：
+  - ASCII 大小写字典树构造 `O(sum(len))`（空间 `O(sum(len))`），单步后继查询 `O(L · log(branching))`（`branching <= 128`），消除原 `O(R · K · L)` 二次方计算退化。
+  - **数据分布差异**：未命中/稀疏场景（如 `P-1` 21k 仅 22 键）无需批读；高命中/密集分布经自适应切换将 WebKit 往返次数从 `O(R)`（如 `2,018` 次 × `15.3 ms` = `30.8 s`）压缩至 `O(R_probe + ceil(span / 2048))`（如 `12` 游标键 + `4` 批读 = `306 ms`）。
+  - **最坏情况**：在极端多大小写变体（如单词 `1,023` 种合法变体全部命中）或同前缀非 ASCII 密集桶（如 `1,024` 个同前缀无关键）下，所有命中或前缀区间内记录仍须按既有 `WordId` 契约完整核对，空间与总扫描工作量与该区间实际条目数成正比；混合 ASCII 与非 ASCII 输入时单张引用表分别运行 ASCII 与非 ASCII 两条扫描路径（最多 2 条/表，不再泛称「每表单游标」）。
+
+#### 3. 三环境性能与并发对照（第二轮修复后，每组 3 轮原值与中位数）
+
+##### A. Windows WebKit 生产 PWA（`e2e/import-draft-history-benchmark.mjs`，1,000 输入，全部 `snapshotDiffs = []`、`unhandled = []`）
+
+| 场景编号与工作负载 | 历史规模（背诵+拼写 / 不同词） | 空闲改名中位 | 并发改名中位 [三轮原值] | 预览 UI 中位 | 历史游标键 / 批读次数 (行数) / 总请求 | 最大帧间隔 | 取消并发改名 [原值] / 取消后键 / 释锁耗时 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 历史 · `unmatched` / `astra-hits` | 0 (0+0 / 0) | 18 / 17 ms | **301 ms** `[301,304,301]` / **243 ms** `[243,247,241]` | 882 / 369.5 ms | 0 / 0 / 15 req | 32 / 31 ms | — |
+| **P-12** 真实 CSV 1k 高命中（原 `12,609 ms`） | 1,000 (1,000+0 / 1,000) | 31 ms | **148 ms** `[135,149,148]` | 447.8 ms | 6 / 1 (994) / 16 req | 33 ms | — |
+| **P-6** 审查原高命中（原 **`30,803 ms`**） | 21,000 (10,500×2 / 10,500) | 63 ms | **306 ms** `[306,308,263]` | 554.0 ms | 12 / 4 (4,432) / 19 req | 31 ms | **P-13 首键**：**28 ms** `[28,30,26]` / 1 键 / `3–6 ms`（`aborted: true`） |
+| **P-1** 0% 命中 (`unmatched`) | 21,000 (10,500×2 / 10,500) | 22 ms | **457 ms** `[457,458,457]` | 1,054.0 ms | 22 / **0** (0) / 15 req | 32 ms | **P-14 第 10 键**：**28 ms** `[28,30,28]` / 1 键 / `4–7 ms`（`aborted: true`） |
+| **P-2** 10% 分散命中 (`hit10`) | 21,000 (10,500×2 / 10,500) | 21 ms | **1,285 ms** `[1290,1279,1285]` | 1,573.1 ms | 60 / 18 (20,374) / 33 req | 33 ms | — |
+| **P-3** 50% 分散命中 (`hit50`) | 21,000 (10,500×2 / 10,500) | 23 ms | **1,187 ms** `[1189,1187,1186]` | 1,569.1 ms | 60 / 12 (20,598) / 27 req | 33 ms | — |
+| **P-4** 90% 分散命中 (`hit90`) | 21,000 (10,500×2 / 10,500) | 23 ms | **1,188 ms** `[1188,1188,1183]` | 1,558.6 ms | 60 / 12 (20,598) / 27 req | 31 ms | — |
+| **P-5** 100% 分散命中 (`hit100`) | 21,000 (10,500×2 / 10,500) | 22 ms | **1,157 ms** `[1162,1157,1152]` | 1,568.0 ms | 60 / 10 (20,020) / 25 req | 33 ms | — |
+| **P-9** 同 ASCII 前缀 (`same-prefix`) | 21,000 (10,500×2 / 10,500) | 22 ms | **244 ms** `[245,242,244]` | 550.3 ms | 12 / 2 (3,420) / 17 req | 35 ms | — |
+| **P-10** 密集大小写变体 (`case-variants`) | 21,000 (10,500×2 / 10,500) | 21 ms | **273 ms** `[274,273,272]` | 548.9 ms | 12 / 4 (4,280) / 19 req | 32 ms | — |
+| **P-11** Unicode 与非 ASCII 前缀 (`unicode`) | 21,000 (10,500×2 / 10,500) | 22 ms | **1,872 ms** `[1873,1872,1870]` | 2,664.7 ms | 108 / 10 (13,274) / 31 req | 47 ms | — |
+| **P-7** 重复评分集中 500 词 (`astra-hits` / `unmatched` / `hit50`) | 21,000 (10,500×2 / **500**) | 19–31 ms | **395** `[395,395,397]` / **238** `[238,241,238]` / **457 ms** `[457,456,460]` | 1,063 / 554 / 1,072 ms | 12/6/12 键，12/0/12 批 | 31–33 ms | — |
+
+##### B. Chromium 生产 PWA（0 / 1k / 21k / 50k / 100k，1,000 输入，全部 `maxFrameGap <= 16.8 ms`、`snapshotDiffs = []`）
+
+| 历史规模（总行数 / 不同词） | `astra-hits` 改名中位 | `unmatched` 改名中位 | `hit10` / `hit50` / `hit90` / `hit100` 改名中位 | `same-prefix` / `case-variants` / `unicode` | 首键取消改名（取消后键 / `aborted`） |
+| --- | --- | --- | --- | --- | --- |
+| 0 (0 / 0) | 1.3 ms `[0.8,1.3,1.3]` | 3.0 ms `[4,3,2.4]` | — | — | — |
+| 1,000 (1k+0 / 1k, P-12) | **3.5 ms** `[3.5,3.5,4.0]` | — | — | — | — |
+| 21,000 不同词 (10.5k×2 / 10.5k) | **48.5 ms** `[48.2,48.5,49.1]`（原 `289.3 ms`） | **5.9 ms** `[5.8,6.3,5.9]` | `391.9 / 400.2 / 397.9 / 387.3 ms` | `36.2 / 44.9 / 256.8 ms` | 41.0 ms (`0` 键 / `true`) |
+| 21,000 集中 (10.5k×2 / 500) | 365.1 ms `[369.5,356.1,365.1]` | 1.5 ms `[1.4,1.6,1.5]` | `hit50`: 363.4 ms | — | — |
+| 50,000 不同词 (25k×2 / 25k) | **79.0 ms** `[79,78.2,79.7]` | 105.8 ms `[104.7,108.4,105.8]` | `hit50`: 942.6 ms | — | 39.1 ms (`0` 键 / `true`) |
+| 50,000 集中 (25k×2 / 500) | 903.6 ms `[903.6,910.7,900.7]` | 3.1 ms `[3.6,3.1,3.1]` | — | — | — |
+| 100,000 不同词 (50k×2 / 50k) | **79.4 ms** `[79.4,82.9,76.1]` | 134.9 ms `[136,134.9,132.2]` | `hit50`: 1,848.9 ms | — | 39.5 ms (`0` 键 / `true`) |
+
+##### C. Node + `fake-indexeddb` 与原混合集 100–10,000 PERF-1 复核（3 轮中位数，零写入）
+
+- **Node 历史矩阵**（预览 / 并发改名中位）：0 历史 `unmatched` `4.11 / 3.58 ms`、`astra-hits` `3.88 / 4.02 ms`；1k P-12 `7.87 / 7.47 ms`；21k 不同词 `astra-hits` **`21.97 / 21.82 ms`**（较 `c4e97e0` `2,275.2 ms` 加速约 **103×**）、`unmatched` `61.75 / 60.74 ms`（`0` `getAll`）、`hit10/50/90/100` `79.33 / 86.00 / 83.16 / 79.59 ms`、`same-prefix` `15.99 ms`、`case-variants` `20.73 ms`、`unicode` `66.13 ms`；21k 集中 500 词 `astra-hits` `85.02 ms` / `unmatched` `16.02 ms` / `hit50` `84.40 ms`；50k 不同词 `astra-hits` `30.49 ms` / `unmatched` `269.01 ms` / `hit50` `230.60 ms`；50k 集中 `astra-hits` `255.73 ms` / `unmatched` `50.68 ms`；100k 不同词 `astra-hits` **`33.67 ms`** / `unmatched` `986.56 ms` / `hit50` `434.39 ms`。
+- **原混合集 100 / 1,000 / 5,000 / 10,000（PERF-1 零退化复核）**：
+  - Node + `fake-indexeddb`：**`33.34 / 30.74 / 40.24 / 45.02 ms`**（较 `c4e97e0` `106.5 / 118.2 / 98.5 / 102.7 ms` 提升约 2.3–3.8×，恢复至首轮 `d9ade21` 水平）。
+  - Chromium 生产 PWA：**`127.4 / 128.7 / 133.1 / 134.1 ms`**（3 tx / 20 req，最大帧间隔 `17.2–17.9 ms`，`zeroWrites: true`）。
+  - Windows WebKit 生产 PWA（稳态复用配置）：**`1,389.9` `[1375.9–5510.4]` / `871.9` `[871.1–873.2]` / `860.1` `[859.4–875.4]` / `1,383.4 ms` `[874.6–1891.9]`**（注：刚建数后冷态首跑 100–5,000 出现约 3s 前序写入相关延迟，10,000 档稳态单独实测 `872.9 ms` `[870.8–874.4]`，全部 `zeroWrites: true`）。
+
+### 永久回归与验证结果（第二轮定向修复后全量更新）
+
+- **新增与加固专项**：新增 [src/services/import-draft-round2-fixes.test.ts](../src/services/import-draft-round2-fixes.test.ts)（+8 项，覆盖 `nextAsciiCasingInTrie` 5,000+ 随机对照、半开 UTF-16 范围代数、**U-1..U-15** 双库与官方 `importWords` 逐项目标身份与计数一致、**TX-1..TX-20** 独立/嵌套事务所有权与真实提交/回滚验证、210 组种子 `20260412` 随机差异对照含跨本与单 ID 区分探针及双库 `invalid-selection`）；加固 `import-draft-history-concurrency.test.ts`（C-16/17/18/19/31 全部 16 表逐值比对、C-22 实证拼写游标在途取消与必抛 `AbortError`、双库 `invalid-selection`）与 `e2e/import-draft-recovery.spec.ts`（Phase B 绑定预览事务并断言 `abortedAtCount !== null && oldTxAborted === true`，新增 Phase C 生产 PWA 高命中自适应批读与 `AB\uFFFFZ` Unicode 端到端回归）。
+- **专项 3 轮与双时区**：4 套导入草稿专项连续 3 轮均 **40/40**（`4.76s` / `4.6s` / `4.6s`）；10 文件直接相关套件（含 `backup.test.ts`）在 `TZ=UTC`（`12.37s`）与 `TZ=Asia/Shanghai`（`12.20s`）均 **210/210** 通过。
+- **默认并行全量 `npm test` 连续五轮**：81 文件 **740/740** 全部一次通过（较 732 基线净增 8 项，0 失败、0 跳过），五轮耗时 `18.00s`、`17.35s`、`17.55s`、`17.46s`、`17.57s`。
+- **构建与普通 E2E**：`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项）通过；`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**（1.9m）。
+- **双端生产 PWA（Chromium + WebKit）**：直接相关 4 套（`import-draft-recovery.spec.ts`、`pwa-audit.spec.ts`、`wordbook-refinement.spec.ts`、`study-readonly-interfaces.spec.ts`）首次联合运行 **55/56**（WebKit **28/28** 全通过；Chromium 27/28，仅第 4 项 Phase B 新增的 `oldTxAborted` 强断言因新版 `O(L)` 字典树在 Chromium 上约 2ms 即完成 260 词扫描、早于 Playwright IPC 投递替换文件而收到 `false`，属测试夹具竞态，零业务缺陷）。为测试探针 Phase B 补充只读保活门控后，双端重跑 `import-draft-recovery.spec.ts` **8/8 全部通过**（Chromium 4/4 `2.0/1.8/1.6/2.1s`、WebKit 4/4 `16.9/15.7/14.7/35.7s`，Phase B `abortedAtCount !== null && oldTxAborted === true` 与 Phase C 高命中 + `AB\uFFFFZ` 均通过，0 失败、0 跳过）。
+- **尚存限制与透明说明**：① `recallReviews`/`spellingReviews` 在触发高命中批读后使用 `IDBIndex.getAll` 仅提取 `wordId`（未命中/稀疏场景仍为 100% 仅键 `openKeyCursor`），源于 IndexedDB 规范中复合索引 `getAllKeys` 仅返回 UUID 主键且 Windows WebKit 单步游标存在约 `15.3 ms` IPC 往返下限；`wordNotes`、词典、自定义词、成员与双卡全程保持 100% 仅键读取。② Windows WebKit 50k/100k 扩展历史受限于单次 `put` 约 15ms 的建数耗时，本轮在 Node 与 Chromium 全量实测至 100,000 行，WebKit 完整实测 0 / 1,000 / 21,000（不同词 + 集中 500 词）全部核心档位。③ 既有 WebKit SW 启动及离线导航偶发风险仍需后续独立跟踪（本批未修改正式 SW），iPhone / iPad 真机验收、8D-3 全应用综合验收与主题设计尚未开始。
+
+### PR #32 第三轮最小定向修复（P2-A / P2-B / 异常优先级）
+
+> 基线与范围：沿用分支 `ag/import-draft-recovery-performance` 与原 Draft PR #32，修复前 HEAD `4b7b6cbb4354df38ffba13990ac14308e5aa268a`（远端 CI `52517288137`），`main` 基线 `0eb409e23182bcbabd14950961c2c98cf1238531`。仅改动授权文件：`src/lib/prefix-ranges.ts`（新增纯 UTF-16 前缀区间辅助模块）、`src/services/dictionary-data.ts`（仅修正 `readWordCandidates` 非 ASCII 前缀读取范围）、`src/lib/word-case-prefixes.ts`、`src/services/import-draft-preview-helpers.ts`、`src/services/import-draft-preview.ts` 及直接相关测试与文档。未修改 `src/services/word-import.ts` 写事务语义、`src/lib/word-identity.ts` 身份规则、Dexie v4/原生 40、索引、13 表、`runtimeState4.generation`、Backup v5、`runDataWrite`/`trackAppWrite`、FSRS-6、8A/8B/8C 服务、SW、依赖、CI 或全局测试配置。
+
+#### 1. 两项 P2 与异常优先级根因、修复前复现与正式修复
+
+1. **P2-A（Unicode 预览与正式导入 `importWords` 身份不一致）**：
+   - **修复前复现（`4b7b6cb`）**：在隔离双库重放独立审查 `audit32-4b7b6cb/u.log` 全部 24 组用例，确认 **10/24 失败**（`A\uFFFFb`、`A\uFFFF`、`A\uFFFF\uFFFFZ`、`\uFFFF\uFFFFZ`、`😀\uFFFFZ` × `{member, history}`）：例如仅成员存在 `word:v1:A\uFFFFb` 时输入 `a\uFFFFb`，预览返回 `{ existing: 1, addable: 0 }`，而正式 `importWords` 遗漏 `A\uFFFFb` 并新建 `word:v1:a\uFFFFb` 及空白自定义占位词。
+   - **根因**：`src/services/dictionary-data.ts` 的 `readWordCandidates` 对非 ASCII 前缀调用 Dexie 4.4.7 `table.where('wordId').startsWithAnyOf(prefixes)`，其内部实现等价于 `inAnyRange(prefixes.map(s => [s, s + '\uffff']))` 且默认 `includeUppers: false`（排他上界 `prefix + '\uffff'`），从而漏掉 `prefix + '\uffff'` 及所有 `prefix + '\uffff' + suffix`。
+   - **正式修复**：抽取纯字符串区间模块 [src/lib/prefix-ranges.ts](../src/lib/prefix-ranges.ts)（`computeStrictPrefixUpperBound`、`buildMergedPrefixRanges`），供 `dictionary-data.ts` 与 `import-draft-preview-helpers.ts` 共同复用（避免业务查询反向依赖预览服务）。`readWordCandidates` 改用 `table.where('wordId').inAnyRange(finiteRanges, { includeLowers: true, includeUppers: false })`（全 `0xFFFF` 无有限上界时用 `aboveOrEqual`），不改变既有 `matchWordId` 业务契约，修复后 `u.log` **24/24 全部一致**，`lookupWord`、`previewImportDraft` 与 `importWords` 三方完全对齐。
+2. **P2-B（Unicode 冷启动导致嵌套外层写事务部分提交）**：
+   - **修复前复现（`4b7b6cb`）**：在独立冷进程中，未预热 `word-case-prefixes.ts` 缓存，外层兼容 `runDataWrite` 先写入 `pre` 再嵌套调用 `previewImportDraft('book-a', ['éclair'], { signal })`：微任务取消被捕获时第二笔 `post` 抛 `TransactionInactiveError` 且 `pre` 已落库；未捕获取消时同样保留 `pre`（发生部分提交）；即使无取消也触发 `TransactionInactiveError` 且 `pre` 提前提交。
+   - **根因**：`previewImportDraft` 在识别 `Dexie.currentTransaction` 之前 `await prepareCaseKeySearch`，而 `word-case-prefixes.ts` 冷启动每 65,536 码位执行 `setTimeout(0)` 宏任务让出，使外层无待决请求的原生 `IDBTransaction` 提前自动提交。
+   - **正式修复**：
+     - 在 [src/lib/word-case-prefixes.ts](../src/lib/word-case-prefixes.ts) 将首字符映射构建优化为精确的 BMP（`0x0000–0x33FF`、`0xA000–0xABFF`、`0xF900–0xFFFF`）+ SMP（`0x10000–0x1FFFF`）+ Unicode 3.12 解析法韩文音节（`0xAC00–0xD7A3`），经 Node/Chromium/WebKit 全码位（`0..0x10FFFF`）穷举对照证实与全量扫描 **0 差异**，耗时由 ~108–136 ms 降至 ~16–24 ms；提供零让出 `prepareCaseKeySearchSync` 与保留分段异步且支持按调用方独立取消（`options?.signal`）与异常自愈清理的 `prepareCaseKeySearch`。
+     - 在 [src/services/import-draft-preview.ts](../src/services/import-draft-preview.ts) 于任何异步等待前先行检测 `Dexie.currentTransaction`：处于活跃外层事务（含冷启动或共享异步初始化在途 `UB-13`）时直接走 `prepareCaseKeySearchSync` 保持零宏任务让出与完整外层事务原子性；独立调用继续使用异步可取消的 `prepareCaseKeySearch`。
+3. **异常优先级与 P3 修正**：
+   - 调整前置 `Promise.allSettled` 判定顺序及底层 `onerror`/外层 `catch` 规整逻辑，仅当 `signal?.aborted` 且底层错误属于取消派生（`AbortError` / `TransactionInactiveError` / `InvalidStateError`）时规整为 `AbortError`；已确定的 `DataGenerationError`（`generation-unavailable` / `generation-changed`）、`WordbookError`、`WordImportError` 与真实原生 `DataError` 即使随后发生 `signal.abort()` 亦完整保留。同步修正 `import-draft-preview.ts` 过时的 `>= 16` 步注释，并加固 `import-draft-round2-fixes.test.ts` 的 `TX-16`（改为原生非法键 `DataError`）、`TX-17`（补充嵌套校验）与 210 组差异单 ID 区分探针。
+
+#### 2. 真实浏览器冷启动（Chromium + WebKit 各 3 轮）与 WebKit 性能保护
+
+- **Chromium + WebKit 独立冷上下文实证（每组全新 `browser.newContext()`，零预热，共 30/30 全通过）**：
+  - Chromium（每项 3 轮）：`UB-1` 正常冷嵌套 `16.7 / 16.4 / 16.3 ms`（预热后 `1.1–1.4 ms`，`complete`，仅 `wordbooks` 含 `pre+post`）；`UB-6` 冷取消捕获 `15.0 / 15.0 / 15.2 ms`（`complete`，`pre+post`）；`UB-7` 冷取消未捕获 `14.6 / 15.1 / 14.6 ms`（`abort`，16 存储与事务前完全一致）；`UB-8` 捕获后外层自抛 `14.7 / 14.7 / 16.6 ms`（`abort`，16 存储完全一致）；`UB-13` 共享异步初始化在途嵌套 `15.3 / 15.3 / 15.6 ms`（`complete`，`pre+post` 且独立调用返回 `existing: 1`）。
+  - WebKit（每项 3 轮）：`UB-1` `280 / 275 / 280 ms`（预热后 `229–230 ms`，`complete`，`pre+post`）；`UB-6` `63 / 62 / 61 ms`（`complete`，`pre+post`）；`UB-7` `44 / 45 / 45 ms`（`abort`，16 存储零变更）；`UB-8` `45 / 45 / 44 ms`（`abort`，16 存储零变更）；`UB-13` `288 / 276 / 273 ms`（`complete`，`pre+post` 且独立调用返回 `existing: 1`）。
+- **Windows WebKit 生产 PWA 性能保护复核（`e2e/import-draft-history-benchmark.mjs`，全部 `snapshotDiffs = []`、`unhandled = []`）**：
+  - `P-1` 21,000 历史 1,000 未命中：并发改名 **`455 ms`** `[454,455,456]`（22 游标键 / 0 批读 / 15 req）。
+  - `P-6` 21,000 历史 1,000 高命中：并发改名 **`277 ms`** `[275,277,277]`（12 游标键 / 4 批读 4,432 行 / 19 req，最大帧间隔 `31–32 ms`）。
+  - `P-12` 1,000 背诵真实 CSV：并发改名 **`150 ms`** `[151,150,150]`（6 游标键 / 1 批读 994 行 / 16 req；注：首次在深路径新建冷 WebKit 配置时出现 1 次 `#/settings` 15s 初始化超时，换用短配置路径与端口 `4398` 后 3/3 完成）。
+  - `P-11` 21,000 历史 Unicode 混合：并发改名 **`1,878 ms`** `[1878,1881,1873]`（首轮冷 Unicode 缓存 UI `2,795.7 ms` / 最大帧间隔 `31 ms`，第 2/3 轮预热后 UI `2,644.7 / 2,633.4 ms` / 最大帧间隔 `32–33 ms`，与 `4b7b6cb` 中位 `1,872 ms` 一致无退化）。
+  - `P-7` 21,000 集中 500 词：并发改名 **`398 ms`** `[398,397,398]`（12 游标键 / 12 批读 / 27 req）。
+  - `P-13` 首键取消：`26 / 29 / 29 ms`（中位 **`29 ms`**，`cancelToTxEnd 4–7 ms`，`oldTxAborted: true`，取消后仅 `1` 键）；`P-14` 第 10 键取消：`63 ms`（空闲 `63 ms` / `writeWait 16 ms`，`cancelToTxEnd 5 ms`，`oldTxAborted: true`，取消后 `1` 键）。
+
+#### 3. 第三轮正式验证结果
+
+- **新增永久测试**：新增 [src/services/import-draft-round3-fixes.test.ts](../src/services/import-draft-round3-fixes.test.ts)（+8 项：纯区间与全码位 `0..0x10FFFF` 零差异等价校验、完整重放 `u.log` 24 组、`UA-1..UA-18` 覆盖全引用表与 Backup v5、`UB-1..UB-20` 真模块隔离冷启动、`actual.log` 全部 8 组代次与原生 `DataError` 异常优先级矩阵）；在 `e2e/import-draft-recovery.spec.ts` 新增真实生产 PWA `P2-A PM7` 端到端回归（覆盖 `a\uFFFFb`、`a\uFFFF`、`😀\uFFFFz` 恢复草稿预览与正式 `开始导入`）。
+- **定向与双时区**：4 套核心专项连续 3 轮均 **36/36**（`2.77s / 2.75s / 2.68s`）；10 文件直接相关套件在 `TZ=UTC`（`5.23s`）与 `TZ=Asia/Shanghai`（`4.79s`）均 **173/173** 通过。
+- **默认并行全量 `npm test` 连续五轮**：82 文件 **748/748** 全部一次通过（较 `4b7b6cb` 740 项净增 8 项，0 失败、0 跳过），五轮耗时 `17.27s`、`17.34s`、`17.75s`、`17.72s`、`17.78s`。
+- **构建与普通 E2E**：`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项）通过；`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**（`1.8m`）。
+- **双端生产 PWA（Chromium + WebKit）**：4 套联合（`import-draft-recovery.spec.ts`、`pwa-audit.spec.ts`、`wordbook-refinement.spec.ts`、`study-readonly-interfaces.spec.ts`）原有 56 项 **56/56 首次全部通过（0 失败、0 跳过）**；新增第 5 项 PM7 端到端用例在开发期经两处夹具修正（清理 `createBook` 默认示例词、切换至「文件」标签并进入恢复草稿态）后，双端重跑 `import-draft-recovery.spec.ts` **10/10 全部通过**（Chromium 5/5 `2.1/1.8/1.6/2.1/1.5s`，WebKit 5/5 `18.0/16.1/13.9/36.2/11.5s`）。既有 WebKit SW 启动/冷配置初始化偶发超时问题仍未宣称关闭，iPhone/iPad 真机验收仍待执行。

@@ -1,5 +1,6 @@
 import type { Table } from 'dexie';
 import type { WordFlowDatabase } from '../db/database';
+import { buildMergedPrefixRanges } from '../lib/prefix-ranges';
 import { prepareCaseKeySearch } from '../lib/word-case-prefixes';
 import { createWordId, getWordSpelling, normalizeWordForMatch } from '../lib/word-identity';
 import type { CustomWord, DictionaryEntry, LearningSession, WordId, WordNote } from '../types';
@@ -199,6 +200,14 @@ export async function readWordCandidates(
     matches.get(normalizeWordForMatch(getWordSpelling(id)))?.add(id);
   };
   const version = (await db.dictionaryImports.get('builtin'))?.activeVersion;
+  // Use strict half-open UTF-16 prefix ranges `[lower, upper)` instead of Dexie's `startsWithAnyOf`,
+  // whose exclusive `prefix + "\uffff"` upper bound omits keys with `U+FFFF` immediately after `prefix`.
+  const prefixRanges = prefixes.length ? buildMergedPrefixRanges(prefixes) : [];
+  const finitePrefixRanges = prefixRanges
+    .filter((range): range is { lower: string; upper: string } => range.upper !== null)
+    .map((range): [string, string] => [range.lower, range.upper]);
+  const unboundedPrefixRanges = prefixRanges.filter((range) => range.upper === null);
+
   await Promise.all([
     version ? db.dictionary.where('[version+normalizedWord]')
       .anyOf(keys.map((key) => [version, key]))
@@ -206,7 +215,13 @@ export async function readWordCandidates(
     db.customWords.where('normalizedWord').anyOf(keys).eachPrimaryKey((key) => addIdentity(key as WordId)),
     ...identityIndexes(db).flatMap((table) => [
       ascii.length ? table.where('wordId').anyOfIgnoreCase(ascii).eachUniqueKey((id) => addIdentity(id as WordId)) : undefined,
-      prefixes.length ? table.where('wordId').startsWithAnyOf(prefixes).eachUniqueKey((id) => addIdentity(id as WordId)) : undefined,
+      finitePrefixRanges.length
+        ? table.where('wordId').inAnyRange(finitePrefixRanges, { includeLowers: true, includeUppers: false })
+          .eachUniqueKey((id) => addIdentity(id as WordId))
+        : undefined,
+      ...unboundedPrefixRanges.map((range) =>
+        table.where('wordId').aboveOrEqual(range.lower).eachUniqueKey((id) => addIdentity(id as WordId)),
+      ),
     ]),
     activeSessions(db).each((session) => {
       for (const id of sessionWordIds(session)) addIdentity(id);

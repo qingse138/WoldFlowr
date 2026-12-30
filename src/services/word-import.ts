@@ -74,7 +74,7 @@ export class WordImportError extends Error {
   }
 }
 
-function cleanSpellings(values: readonly string[]): string[] {
+export function cleanImportSpellings(values: readonly string[]): string[] {
   const words: string[] = [];
   for (const value of values) {
     if (typeof value !== 'string') {
@@ -90,6 +90,8 @@ function cleanSpellings(values: readonly string[]): string[] {
   }
   return words;
 }
+
+const cleanSpellings = cleanImportSpellings;
 
 const wordHeaders = new Set([
   'word', 'words', 'english', 'english word', 'english words', 'vocabulary', 'vocabulary word',
