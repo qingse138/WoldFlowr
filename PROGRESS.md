@@ -2,6 +2,29 @@
 
 ## 当前进度
 
+### 阶段五第八批 8D-3a-Fix-1：每日默认计划、导入草稿离页保护、异常优先级修复、测试稳定性与文档治理
+
+- **基线与独立审查结论**：[PR #32](https://github.com/qingse138/WoldFlowr/pull/32) 已正式合并，最新已验收 `main` 为 `60e98eeb4af4d6766950668bf88fd14c75ba4623`（[CI 52651151559](https://github.com/qingse138/WoldFlowr/actions/runs/52651151559) 与 [Pages 52651151562](https://github.com/qingse138/WoldFlowr/actions/runs/52651151562) 均成功）。Neon 已完成 8D-3a 全项目独立综合审查（P0=0 / P1=0 / P2=1 `AUDIT-P2-1` / P3=4；79 条正式 SPEC 需求中 67 条 A、1 条 B、2 条 C、6 条 G 真机待验、3 条 H 文档冲突；Task D 18/18 原库数据一致）。产品负责人已批准 **DEC-01**（每日默认计划）、**DEC-02**（词条详情独立背诵重置，划归 **8D-3a-Fix-2**，本轮未提前实施）与 **DEC-03**（导入草稿离页确认）。本批任务分支 `ag/phase5-default-plan-import-guard`，提交 Draft PR 等待独立审查，未合并，未进入 8D-3a-Fix-2、8D-3b 或主题设计。
+- **任务 A（AUDIT-P2-1 / DEC-01 每日默认计划原子持久化与设置入口）**：
+  - 新增公共服务 [src/services/default-daily-plan.ts](src/services/default-daily-plan.ts)（`getDefaultDailyPlan`、`saveDefaultDailyPlan`、`createDefaultDailyPlanService`、`DefaultDailyPlanError`、`systemDefaultDailyTargets`，同步 [INTERFACES.md](INTERFACES.md)），采用单一只读事务采样一次时钟及单一 `runDataWrite`（锁定 `settings` 与 `dailyPlans`）+ `trackAppWrite` 原子提交，杜绝嵌套独立事务与部分提交；未勾选「同时应用到今天」时保留今日原有有效目标（若今日尚无独立记录且默认有效值变化，则同事务创建今日 `dailyPlans` 保留原值；无有效变化时零写入不创建多余记录）；勾选时同事务提交默认目标与今日计划并保留既有已完成量与学习历史；恢复系统默认持久化为 `defaultDailyTargets = null`（不新增数据库字段）；支持 `study-date-changed`、`default-targets-changed`、`today-plan-changed` 并发校验及最高优先级 `generation-changed` / `generation-unavailable` 隔离。
+  - 新增 [src/components/DefaultDailyPlanEditor.tsx](src/components/DefaultDailyPlanEditor.tsx)（配独立样式）并在 [src/pages/SettingsPage.tsx](src/pages/SettingsPage.tsx) 学习分组清晰区分「每日计划（仅今天）」与「每日默认计划」；「同时应用到今天」每次打开及保存后均默认不勾选；明确展示系统默认 `20 / 100 / 0`；完整覆盖 A4 10 类输入校验（含前后空格、0、负数、小数、空输入、超安全整数、非法粘贴、连续编辑与 IME Enter 防误提）、同事件循环双击/回车防重提、跨学习日重确认与写后读失败只读「重新核对」零重复写入；同步在 [src/components/DailyPlanEditor.tsx](src/components/DailyPlanEditor.tsx) 说明修改今日计划不会改变今后的默认目标。
+- **任务 B（AUDIT-P3-2 / DEC-03 导入草稿离页确认）**：
+  - 新增兼容现有 React Router 8.5.3 `HashRouter` / `MemoryRouter` 的最小路由防护 Hook [src/hooks/useNavigationGuard.ts](src/hooks/useNavigationGuard.ts)（未执行全应用路由重构），通过拦截 `navigator.push/replace/go`、在模块加载阶段早于 `<HashRouter>` 注册 `window` `popstate` 拦截（并确保未索引 hash 条目维护单调 `idx` 以精确区分前进/后退方向，零额外历史栈条目）以及仅在有效草稿存在时按需注册/解除 `beforeunload`，草稿仍仅驻留页面内存，绝不写入 `localStorage`、`sessionStorage` 或新增 IndexedDB 表。
+  - 在 [src/pages/ImportPage.tsx](src/pages/ImportPage.tsx) 统一覆盖五种导入方式、解析中文件、CSV 预览及参数、未处理/已选歧义、失败草稿与目标丢失原地恢复态；弹出危险 `ConfirmDialog`（「尚有未导入的内容」，默认聚焦「继续编辑」，Escape 等同继续编辑，「放弃并离开」仅执行一次原离页意图零额外写入）；空白页/纯空白/清空后/全部导入成功无歧义/数据恢复终态/同导入页目标切换均不误拦截，合法在途导入与建本写事务绝不被离页确认取消且保留 `trackAppWrite`。适配 4 处既有离页测试显式点击「放弃并离开」并保留全部原断言。
+- **任务 C（8D3-P3-1 异常优先级）**：修复 [src/services/import-draft-preview.ts](src/services/import-draft-preview.ts) 并行扫描阶段，引入与外部 `signal` 联动的内部 fail-fast `scanController` 与受控 `allSettled` 跟踪及外层非取消错误锁定，确保 `recallReviews`/`spellingReviews` 等后发并行扫描的原生 `DataError` 绝不被同轮次微任务 `signal.abort()` 或 `tx.abort()` 覆盖为 `AbortError`，同时继续即时中止其余扫描、保持既有性能与嵌套事务提交/回滚语义。
+- **任务 D（8D3-P3-2 测试稳定性）**：移除 [src/services/import-draft-round2-fixes.test.ts](src/services/import-draft-round2-fixes.test.ts) `TX-19` 固定 20ms 与 [src/services/import-draft-round3-fixes.test.ts](src/services/import-draft-round3-fixes.test.ts) `UB-20` 固定 10ms `setTimeout` 等待，改为确定性事务队列排空与 `setImmediate` 宏任务排空；补齐 `TX-16` 完整 8D3-P3-1 并行后发 `DataError` / 嵌套捕获与回滚 / 先取消后 `TransactionInactiveError` 回归及 `TX-17` 真实 `signal` 迟到取消覆盖。
+- **任务 E（DOC-01 至 DOC-04 文档治理）**：同步 [INTERFACES.md](INTERFACES.md)、[README.md](README.md)、[SPEC.md](SPEC.md)（同步已批准 DEC-01、DEC-03 及四底栏/任务优先首页演进说明，登记 DEC-02 为已批准待 8D-3a-Fix-2 实施）、[PROGRESS.md](PROGRESS.md) 与 [docs/phase5-ui.md](docs/phase5-ui.md)。
+- **PR #33 首次独立审查定向修复（AUDIT33-P1-1 / P1-2 / P2-1 / P2-2 / P3-1，修复前 HEAD `71e4e77aefd65658407757e9b62fa798bf9ac705`，原远端 CI `52677892128`）**：严格限定产品代码仅修改 `src/hooks/useNavigationGuard.ts`、`src/pages/ImportPage.tsx`、`src/components/DefaultDailyPlanEditor.tsx`；未修改公共服务接口（`INTERFACES.md` 无需变动）、Dexie v4/原生 40、Backup v5、`runDataWrite`/`trackAppWrite`、FSRS-6、SW、依赖、CI 或全局主题/导航，保留所有已通过默认计划原子写事务、8D3-P3-1 与 8D3-P3-2 成果。
+  1. **AUDIT33-P1-1 & AUDIT33-P1-2（`src/hooks/useNavigationGuard.ts`）**：移除盲目给无 `idx` 历史条目赋值 `lastObservedHistoryIdx + 1` 的 `ensureHistoryEntryIndexed()`；采用两层恢复策略：现代 Chromium/WebKit（具备 Navigation API）按真实 `navigation.currentEntry.key` 识别条目并以幂等 `navigation.traverseTo(guardKey)` 恢复及 `traverseTo(targetKey)` 离开（零篡改 `history.state`，连续双/三后退、无 `idx` 前/后条目、混合与重复 URL 均精确收敛）；无 Navigation API 环境降级至仅在受保护条目写入私有 `__wfGuardToken` 的有界探测状态机（`±1 / ±2` + 超界退化与安全 `pushState` 退出），彻底消除 `reverting` 永久卡死与 URL/React 错位；同时在 `when` 转 `false` 时清理残留 `blocked`/`pending`。
+  2. **AUDIT33-P2-1（`src/components/DefaultDailyPlanEditor.tsx`）**：基于真实 `saveDefaultDailyPlan` 返回值记录 `CommittedDefaultPlan`（含 `studyDate`、`generation`、`mode`、区分 `null` 与显式 `20/100/0` 的 `defaultTargets`、`applyToToday`、`appliedTodayTargets`、`changedDefault`/`changedToday`），在首次写后核对、手动「重新核对」与核对后前台刷新统一执行真实比对，准确区分一致生效、他页改默认（`role="alert"` 不再误报绿字已保存）、应用今天后他页改今日、未应用今天他页改今日、核对期跨学习日、`generation-changed` 终态、`generation-unavailable` 只读重核及无写入 8 类结果；并在 `default-daily-plan.test.ts` 补齐 `DF-15`（`settings.put` 故障注入整笔回滚）。
+  3. **AUDIT33-P2-2 & AUDIT33-P3-1（`src/pages/ImportPage.tsx`）**：`hasProtectableDraft` 改为 `!inRestoreTerminal && (hasInputDraft || hasPendingAmbiguous)` 不再依赖 `targetBook && targetBook.id === bookId`，全部早退视图（加载中、目标不存在、读取失败、原目标丢失）均挂载 `leaveGuardDialog` 并记录 `lastValidBook`，有草稿遇无效/失败目标时提供「重新读取」「返回原目标并保留草稿」「重新选择目标词本」与受保护的「返回单词本列表」，同时识别静默完整恢复终态；多导入页签提交成功后仅清空本次已提交且未再编辑的单个页签（绝不清空其他页签），「继续导入」保留剩余未提交页签并自动切至该页签，避免已提交内容重复导入。
+  4. **定向修复正式验证**：新增 6 项 Vitest（`DF-1..DF-15`、`DG-1..DG-15`、`MT-1..MT-12`、`NG-24/25/27/28`）与 3 项双端 PWA 专项（含 Chromium/WebKit 各 5 轮双后退与无 `idx` 回归）；3 文件专项连续 3 轮 **24/24 × 3**；10 文件 `TZ=UTC` 与 `TZ=Asia/Shanghai` 均 **114/114**；默认并行完整 `npm test` 连续 3 轮均 **85 文件 772/772**（较 766 基线净增 6 项，0 失败、0 跳过）；`npm run build` 与 `npm run test:e2e`（6/6）通过；Chromium 与 WebKit 生产 PWA 全部 6 套核心全量（`home-plan-refinement`、`import-draft-recovery`、`phase5-ui`、`pwa-audit`、`settings-data-management-refinement`、`wordbook-refinement`）+ 3 套定向（`statistics`、`spelling-ui`、`backup`）及原审查全套 20 项 NAV 探针均验证通过（开发期 2 处新增测试定位修正及 1 处既有 `statistics.spec.ts:642` WebKit 窄屏首跑超时复跑通过均已登记）。详见 [docs/phase5-ui.md](docs/phase5-ui.md#pr-33-first-review-fixes)。
+- **PR #33 第二轮最小定向修复（REVERIFY-P2-1 / REVERIFY-P3-1，修复前 HEAD `8691b438f07df55173a056d17b60ac560a254bc9`，原远端 CI `52710043888`）**：正式生产代码严格限定仅修改 [src/hooks/useNavigationGuard.ts](src/hooks/useNavigationGuard.ts)（未修改 `ImportPage.tsx`、`DefaultDailyPlanEditor.tsx`、任何业务服务、`INTERFACES.md`、Dexie/Backup v5/SW/依赖/CI/全局测试配置）。
+  1. **REVERIFY-P2-1（无 Navigation API 降级消除盲目跨步探测）**：彻底删除 `history-probe`、`advanceHistoryProbe`、`probeOrder=[1,-1,2,-2]` 及基于不可信 `idx` 的 `history-delta` 探测逻辑；无 Navigation API 环境仅对当前同文档连续会话带（`__wfNav: { sid, slot }`，不编造 `idx`、不写任何草稿正文、重载/BFCache 恢复自动轮换 `sid`）已证实条目执行精确 `history.go(guardSlot - entrySlot)`（100% 保留同会话前进与后退历史）；遇到未证实条目（如重载前无 `idx` 条目或邻近 `about:blank`/外部站条目）严格零 `history.go` 盲步，改用保守 `pushState` 原地恢复受保护 URL（杜绝跨文档卸载丢草稿、重复取消 `history.length` 有界、`history.go(-1)` 确认离开保留原条目业务 `state`；如实登记无 Navigation API 下对未证实条目的前进栈不可避免截断边界）；超时看门狗不再视作越界探测。
+  2. **REVERIFY-P3-1（确认离开失败后完整恢复导航与 `beforeunload` 保护）**：为 `proceed()`/`executePending` 引入 `locationEpochRef` 与 `leaveAttemptRef` 令牌与幂等 `syncBeforeUnload()`；同时处理 `navigation.traverseTo(targetKey)` 的 `committed` 与 `finished`（消除未捕获 `AbortError` 拒绝），在异步 reject、同步 throw 或停留在原页时同步复位 `confirmedLeaveRef`/`bypassingPopRef` 并幂等恢复 `beforeunload`；目标 key 消失时在目标不同时平滑回退导航、否则恢复保护；旧失败迟到于新导航成功、`A→B→A` 重入、清空草稿、完整恢复终态或卸载后均严格隔离不污染。
+  3. **第二轮正式验证**：新增 Vitest 2 项（`B-1..B-12` 与 `A-14`）及双端生产 PWA 2 项（强制禁用 Navigation API `A-1..A-18` 含真实独立外部源与 `about:blank` 防卸载及 16 存储逐值核对 + `B-1..B-7`）；`import-leave-guard.test.tsx` 连续 3 轮 **9/9 × 3**；3 文件双时区 `TZ=UTC` 与 `TZ=Asia/Shanghai` 均 **26/26**；默认并行全量 `npm test` 连续 3 轮均 **85 文件 774/774**（较 772 净增 2 项，0 失败、0 跳过）；`npm run build` 与 `npm run test:e2e`（6/6）通过；Chromium 与 WebKit 生产 PWA 6 套核心全量 + `statistics` 导航定向合计 **114/114 全部一次通过（Chromium 57/57 + WebKit 57/57，0 失败、0 跳过）**；独立 scratch 复跑 Neon 4 模式 22 项双路径探针 **22/22 全部通过**（`all16Equal=true`、`stuckBypassed=false`、`errors=[]`）。详见 [docs/phase5-ui.md](docs/phase5-ui.md#pr-33-second-review-fixes)。
+- **正式验证与截图**：新增 3 套确定性 Vitest 回归（+18 项，全量由 748 增至 **766** 项）：新增 5 文件专项连续 3 轮均 **34/34**；10 文件 `TZ=UTC` 与 `TZ=Asia/Shanghai` 均 **72/72**；默认并行完整 `npm test` 连续 3 轮均 **85 文件 766/766**（`18.15s / 18.41s / 18.38s`，0 失败、0 跳过）；`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项）通过；`npm run test:e2e` **6/6** 通过；生产 PWA 回归 **Chromium 9 套 105 通过 / 0 失败 / 6 项既有历史构建跳过**、**WebKit 6 套核心 + 3 套定向 56/56 全部首次通过（0 失败、0 跳过）**；PR #32 21k 历史性能并发抽查 `import-draft-history-concurrency.test.ts` **10/10** 通过；新增 21 张 5 视口与深色模式生产截图（`docs/screenshots/default-plan-import-guard/`，0 报错、0 横向溢出）。详见 [docs/phase5-ui.md](docs/phase5-ui.md#phase5-8d3a-fix1)。
+
 ### 阶段五 8D-2b 导入目标恢复安全、CSV 预览一致性与大批量草稿核对性能
 
 - **[PR #31](https://github.com/qingse138/WoldFlowr/pull/31) 已正式合并，8D-2a 验收结束**。已核实 `main` 基线 `0eb409e23182bcbabd14950961c2c98cf1238531`（[CI 52425355619](https://github.com/qingse138/WoldFlowr/actions/runs/52425355619) 与 [Pages 52425355416](https://github.com/qingse138/WoldFlowr/actions/runs/52425355416) 均成功）。本批任务分支 `ag/import-draft-recovery-performance`，提交 Draft PR 等待独立审查，未合并，未进入 8D-3 或主题设计。
@@ -566,41 +589,20 @@
 
 ## 待完成
 
-- 跨标签页界面刷新依赖兼容构建、同一存储分区与 BroadcastChannel。缺少界面通知的新版页面保留原代次，旧操作失败后须重新打开。
-- 后续安排单独词本导出和学习记录导出。
-- PR #18 已登记问题（8D-1 已修复，待独立审查）：
-  - **STAT-P3-NEW-1**。父层已解析有效日期，旧的空日期分支无法定位。改为根据选中柱和图表可视区域定位，并在同一窗口和宽度的刷新中保留手动位置。
-  - **STAT-P3-NEW-2**。`waitForReady` 过去只检查加载结束和按钮可用。现在按 URL 对应视图检查内容，失败时直接断言统计错误提示和旧内容消失。
-- 阶段五第二批（单词本）只读统计边界登记（未修改公共接口）：`WordbookStats` 当前提供 `total / learned / unlearned / practiced / unpracticed`，不包含「待复习（`due`）」「已熟练（`mastered`）」「拼写错误（`spellingIncorrect`）」全本计数；界面按约定不伪造计数，若后续需要为这三项补充全本计数，须先经批准扩展只读接口。
-- 阶段五第二批（单词本）批量写服务跨事务边界登记（未修改公共接口）：`copyWordbookWords`、`moveWordbookWords` 与 `removeWordbookWords` 按 `(sourceId, destinationId, wordIds, generation)` 执行，不携带筛选条件或学习状态前置令牌（区别于 `resetWordRecall` 的 `confirmation`）。前端在提交前对所有未提交意图执行同步集合/查询/代次/列表稳定校验并阻断过期意图；若已合法提交后另一标签页在事务执行前移除来源词本成员，服务端以 `missing > 0` 返回，前端已如实展示缺失数量与实际成功数量。若未来要求在复制/移动事务内强校验学习筛选条件，须另行批准扩展服务接口。
-- PR #19 明确延期的非阻塞体验技术债（仅登记，本轮未做额外视觉重构）：
-  - 320×568 极窄屏下批量工具栏纵向占高偏大。
-  - 大量词本在选择器分批刷新进度时存在短暂缓存闪烁。
-  - 浏览选择器直接转入新建词本弹窗后关闭时的焦点恢复瑕疵。
-- 既有保留技术债台账（仅登记，阶段五第六批不修改前序已验收模块与核心接口）：
-  - **SPELLING-P3-1**（**已正式关闭** — PR #26 独立复验通过并已合并至 `7822f7f7e23a4dc031e65d4823be3c25fdf66a17`，main CI `51315641588` 成功）：已完成拼写轮次在 `SpellingRoundPage.tsx` 中补齐 `wordbookId` 对账，首次 `SettingsProvider` 水合期间若发生他页切本或原词本删除，立即清除最后一题旧反馈并更新总结资格，同本正常完成保留反馈且切回原词本不复活已清除反馈，无意外写入。
-  - **NOTE-P1-1**（**已正式关闭** — PR #25 独立审查通过并已合并至 `01d579d3b8a08ff867b954300189b14292ec7559`）：`saveWordNote` 已升级为同一 `runDataWrite` 写事务内基于完整快照的条件写入，`QuickNoteSheet` 与 `WordDetailPage` 已全面接入显式快照与冲突只读核对。
-  - **PLAN-P3-1**（8D-1 已修复，待审查）。布尔状态无法判断目标是否仍有效。按提交字段核对，区分同日一致、部分变化、全部变化、跨日、代次变化和暂不可读，重读零重复提交。
-  - **IMPORT-P3-1**（8D-1 已修复，待审查）。原选择回调没有校验页面会话。导入页在打开选择器时绑定页面序号，选择时复核存活状态、序号、操作锁和持久代次，保留已确认的在途写保护。
-  - **8C-2 衔接已完成**。8C-2a 交付数据库 v4（`user4_*`/`runtimeState4`）、备份格式 v5、拼写与巩固轮次不可逆 `abandoned` 终态、未完成轮次只读查询与原子放弃公共服务、8C-1 阻断联动解除及 `7906c4a` 跨版本 PWA 隔离验证。8C-2b 正式管理入口、非当前本及残留断点管理、危险确认弹层及 8C-1 受阻引导已随 PR #29 合并。
-  - **8C-2a 后续工程观察事项（P3-2C 登记，本轮暂不重构实现或调整 CI workflow）**：
-    - 数据库迁移 `copyTableInBatches` 使用全表 `primaryKeys()` 产生的临时主键数组内存峰值；
-    - 面向十万级以上大规模记录的未来迁移游标分页优化；
-    - 真实 iPhone / iPad 低剩余存储空间下的 `v3 → v4` 升级性能与临界配额表现（待真机验收）；
-    - 历史构建（含 `7906c4a` 及更早基线）跨版本迁移专项在 CI 中的常态化执行方案。
-  - **NB-14 大规模历史评分索引查询待验事项（真机验收）**：针对 8C-1 `> 64` 批量目标在快照校验时扫描 `spellingReviews` `[wordId+reviewedAt]` 复合索引键（`.keys()`）的路径，项目经理裁定本轮不重构核心查询架构；Windows / Node + fake-indexeddb 补充实测 `50,000` 条历史评分下 100 词预览 `358.3 ms` / 重置 `333.3 ms`、`100,000` 条历史评分下 100 词预览 `688.0 ms` / 重置 `674.7 ms`（单目标 `<= 64` 走索引区间 `.count()` 仅 `2.5–3.7 ms`），零超时、零截断，真实移动端（iPhone / iPad Safari）在该历史规模下的内存占用与延迟表现登记至后续真机验收。
-  - **8D-2 历史测试稳定性与后续覆盖缺口清单**（本轮不修复）：
-    - `independent-data-export-review-fixes.test.tsx:153`（PR #26 独立审查期间发现）：默认并行全量运行时偶发等待「改用下载」超时，留待 8D 专项排查。
-    - `search-word-detail-review-fixes.test.tsx:696` 偶发异步等待问题。
-    - `wordbook-review-fixes.test.tsx:389` 的 `banana` 选择等待偶发超时，以及 `study-experience-refinement.test.tsx:627` 偶发等待问题。
-    - WebKit 既有离线初始化、备份及巩固导航偶发超时。
-    - 8B 部分测试标题与实际覆盖范围不完全一致，登记留至 8D 补齐永久回归。
-- 阶段五后续待办：
-  - **8C / 8D 及真机验收（保留）**：后续 8C、8D 事项及真实 iPhone / iPad Safari 与主屏幕 Web App 下的系统分享保存到「文件 App」、主屏幕 PWA 离线冷启动、卸载重装后的完整恢复、iOS 存储持久化实际表现及系统本地英美音语音包均留待后续批次与真机验收，桌面 WebKit 自动化不替代真机验证。
+- **8D-3a-Fix-2（已批准待实施，本轮未开始）**：`DEC-02`（`AUDIT-P3-1`）在词条详情页补充独立「重置背诵状态」能力（与拼写状态重置对齐，支持已移出全部词本的词条）。
+- **8D-3b 性能深入验证（待授权）**：剖析 `8D3-PERF-1`（CSV 首次预览偶发延迟与 Vite 主包体积告警 `> 500 kB`）、大词本与海量历史记录场景性能。
+- **8D-3c 离线、更新与跨版本迁移专项（待授权）**：深入验证 `8D3-STABILITY-2`（Windows WebKit 离线初始化/重开偶发超时）、13 项历史构建产物跨版本升级回退矩阵与弱网/配额临界恢复。
+- **真机验收（桌面 WebKit 不替代真实 iPhone / iPad）**：iOS Safari 与主屏幕 Web App 安装、安全区与横竖屏/分屏、虚拟软键盘、系统本地英美音语音包、`navigator.share` 文件落盘与重装恢复、`navigator.storage.persist()` 实际策略、真机 300ms 模糊搜索及高历史规模下 `v3 → v4` 升级与批量重置性能。
+- **跨标签页与既有边界登记（仅登记，非代码缺陷）**：
+  - 跨标签页界面刷新依赖兼容构建、同一存储分区与 BroadcastChannel；无广播场景下旧页保留原代次，旧写入被持久代次拒绝后须重新打开核对。
+  - `WordbookStats` 当前提供 `total / learned / unlearned / practiced / unpracticed`，暂不包含 `due / mastered / spellingIncorrect` 全本计数；`copyWordbookWords` / `moveWordbookWords` / `removeWordbookWords` 按 `(sourceId, destinationId, wordIds, generation)` 执行并在竞态移出时如实返回 `missing > 0`。
+  - 既有已合并清理项历史台账：单独词本/学习记录导出（PR #24 已合并）、笔记事务乐观锁 `NOTE-P1-1`（PR #25 已合并）、`SPELLING-P3-1`（PR #26 已合并）、`8C-2a` Dexie v4 / Backup v5（PR #28 已合并）、`8C-2b` 未完成轮次管理（PR #29 已合并）、`8D-1` 四项缺陷（`STAT-P3-NEW-1/2`、`PLAN-P3-1`、`IMPORT-P3-1`，PR #30 已合并）、`8D-2a` 测试稳定性（PR #31 已合并，保留 `8D3-STABILITY-1` 长期观察不贸然关闭）、`8D-2b` 导入目标恢复与大批量草稿核对性能（PR #32 已合并）。
+  - PR #19 延期的非阻塞视觉微调（320×568 批量工具栏占高、大量词本选择器刷新闪烁、新建词本后关闭焦点恢复）、8C-2a 迁移 `primaryKeys()` 十万级峰值优化及 NB-14 批量拼写重置高历史真机实测继续保留观察。
+  - 未来扩展功能（真题例句与频次、考试资源包与常见词过滤、考试倒计时、多音源、最终主题与品牌视觉）全部暂缓，待 8D-3 综合审核完成后另行决策。
 
 ## 待确认
 
-- 首轮界面按用户本轮明确要求使用学习、拼写、单词本、统计四入口。SPEC 仍记录原五入口及旧首页布局，留待后续文档统一，未修改 SPEC。首轮交付结论见本文件当前进度。尚未验收 iPhone 真机键盘、语音、分享落盘和重装恢复。未进入最终主题、图标、全局性能重构或正式发布。
+- `SPEC.md` 已在 8D-3a-Fix-1 获授权同步 `DEC-01`（每日默认计划）、`DEC-03`（导入离页保护）、`DEC-02`（已批准待 8D-3a-Fix-2 实施）以及依据 `DESIGN_HANDOVER.md` 演进的四入口导航与任务优先首页口径；尚未验收 iPhone/iPad 真机，未进入最终主题、图标、全局性能重构或正式发布。
 
 1. 首页应遵循用户此前确认的双列卡片设计。本次 Word 文件没有嵌入首页参考图，进入阶段二完整首页学习卡片实现时核对已确认的设计稿。
 2. 大小写歧义界面已实现候选单选与详情跳转（查词页与导入页均交由用户选择，绝不自动替用户决定）；是否额外引入将仅大小写不同的既有词条建立关联的功能仍待确认。

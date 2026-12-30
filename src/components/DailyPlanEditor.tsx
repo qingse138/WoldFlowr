@@ -849,7 +849,7 @@ export function DailyPlanEditor({
         </div>
 
         <p className={styles.footnote}>
-          仅提交实际修改的项目；背诵计划与拼写目标分别保存，互不影响既有学习记录。
+          仅修改当前学习日目标，不会改变今后的每日默认计划；背诵计划与拼写目标分别保存，互不影响既有学习记录。
         </p>
 
         <div className={styles.actions}>

@@ -1395,3 +1395,102 @@ SR-6/7/8 五轮各 1 项通过，耗时依次 6.6、6.6、11.3、6.6、6.6 秒�
 - **默认并行全量 `npm test` 连续五轮**：82 文件 **748/748** 全部一次通过（较 `4b7b6cb` 740 项净增 8 项，0 失败、0 跳过），五轮耗时 `17.27s`、`17.34s`、`17.75s`、`17.72s`、`17.78s`。
 - **构建与普通 E2E**：`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项）通过；`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**（`1.8m`）。
 - **双端生产 PWA（Chromium + WebKit）**：4 套联合（`import-draft-recovery.spec.ts`、`pwa-audit.spec.ts`、`wordbook-refinement.spec.ts`、`study-readonly-interfaces.spec.ts`）原有 56 项 **56/56 首次全部通过（0 失败、0 跳过）**；新增第 5 项 PM7 端到端用例在开发期经两处夹具修正（清理 `createBook` 默认示例词、切换至「文件」标签并进入恢复草稿态）后，双端重跑 `import-draft-recovery.spec.ts` **10/10 全部通过**（Chromium 5/5 `2.1/1.8/1.6/2.1/1.5s`，WebKit 5/5 `18.0/16.1/13.9/36.2/11.5s`）。既有 WebKit SW 启动/冷配置初始化偶发超时问题仍未宣称关闭，iPhone/iPad 真机验收仍待执行。
+
+---
+
+## <a id="phase5-8d3a-fix1"></a>阶段五第八批 8D-3a-Fix-1：每日默认计划、导入离页保护、异常优先级修复与测试稳定性
+
+> 基线与分支：基于已合并 PR #32 后的 `main` `60e98eeb4af4d6766950668bf88fd14c75ba4623`（CI `52651151559` / Pages `52651151562` 均成功）新建独立任务分支 `ag/phase5-default-plan-import-guard`。严格遵守工程边界：未修改 Dexie v4/原生 40、索引、Backup v5 格式与恢复事务、FSRS-6、`runDataWrite`/持久代次、SW 更新与切换逻辑、第三方依赖、全局 CI/测试配置及全局导航/主题，未提前实施 DEC-02（8D-3a-Fix-2），界面层零 Dexie 直接导入。
+
+### 1. 实现摘要
+
+- **A. 每日默认计划（`AUDIT-P2-1` / `DEC-01`）**：
+  - 新增原子公共服务 [src/services/default-daily-plan.ts](../src/services/default-daily-plan.ts)（`getDefaultDailyPlan`、`saveDefaultDailyPlan`、`createDefaultDailyPlanService`、`DefaultDailyPlanError`、`systemDefaultDailyTargets`），复用 `readAppSettings`、`runDataWrite`、`studyDateAt` 与 `trackAppWrite`，在同一 `runDataWrite([settings, dailyPlans])` 写事务内完成默认目标与今日计划的原子提交或整笔回滚。
+  - **已有当日计划 vs 无当日计划语义**：未勾选「同时应用到今天」时，若当日已有 `dailyPlans` 记录则仅修改 `settings.defaultDailyTargets`（完整保留他页最新今日计划）；若当日尚无 `dailyPlans` 记录且默认有效值变化，则同事务内落库保留今日原有有效目标；无有效变化时零写入不创建多余记录。勾选「同时应用到今天」时同事务同步提交新默认值与今日三项计划并保留既有已完成量与学习历史。恢复系统默认持久化为 `defaultDailyTargets = null`（展示 `20 / 100 / 0`）。
+  - 新增 [src/components/DefaultDailyPlanEditor.tsx](../src/components/DefaultDailyPlanEditor.tsx) 接入 [src/pages/SettingsPage.tsx](../src/pages/SettingsPage.tsx) 学习分组，明确区分「每日计划（仅今天）」与「每日默认计划」；「同时应用到今天」每次打开及保存后均默认不勾选；覆盖 A4 10 类输入校验、同事件循环双击/回车防重提、双页冲突提示、跨学习日重确认、`generation-changed` / `generation-unavailable` 明确区分及提交后读失败只读「重新核对」零重复写入。
+- **B. 导入草稿离页保护（`AUDIT-P3-2` / `DEC-03`）**：
+  - 新增兼容 `HashRouter` / `MemoryRouter` 的 [src/hooks/useNavigationGuard.ts](../src/hooks/useNavigationGuard.ts)（未重构全应用路由），拦截 `navigator.push/replace/go`、在模块加载阶段早于 `<HashRouter>` 注册 `window` `popstate` 拦截并维护单调 `history.state.idx` 以精确区分前进/后退且取消时不新增任何历史记录，并仅在有效草稿存在时按需注册/清理 `beforeunload`；草稿始终仅留内存零落库。
+  - 在 [src/pages/ImportPage.tsx](../src/pages/ImportPage.tsx) 统一覆盖五种导入方式、解析中文件、CSV 参数预览、未处理/已选歧义、失败草稿与删目标原地恢复态；通过共享危险 `ConfirmDialog`（「尚有未导入的内容」，默认聚焦「继续编辑」，Escape 等同继续编辑，「放弃并离开」仅执行一次原离页意图且零额外写入），合法在途导入/建本写事务绝不被取消，目标词本切换保留草稿且不误拦截，数据恢复终态不被弹层阻断或绕过。
+- **C. 异常优先级（`8D3-P3-1`）**：修复 [src/services/import-draft-preview.ts](../src/services/import-draft-preview.ts) 并行扫描阶段，以联动内部 `scanController` 与受控 `allSettled` 跟踪及外层非取消错误锁定取代 `Dexie.Promise.all(scanTasks)`，确保 `recallReviews`/`spellingReviews` 后发原生 `DataError` 绝不被晚到微任务 `signal.abort()` 或 `tx.abort()` 覆盖为 `AbortError`，同时立即停止其余扫描。
+- **D. 测试稳定性（`8D3-P3-2`）**：移除 `import-draft-round2-fixes.test.ts` `TX-19` 固定 20ms 与 `import-draft-round3-fixes.test.ts` `UB-20` 固定 10ms `setTimeout`，改用确定性事务队列排空与 `setImmediate` 宏任务排空；补齐 `TX-16` 完整并行后发 `DataError` / 先取消后事务失活 / 嵌套捕获与回滚回归及 `TX-17` 真实 `signal` 迟到取消覆盖。
+
+### 2. 生产构建截图（21 张，`docs/screenshots/default-plan-import-guard/`）
+
+执行 `npm run build` 后运行 `node e2e/default-plan-import-guard-screenshots.mjs`（0 页面报错、全视口 0px 横向溢出）：
+
+| 场景 | 320 × 568 | 390 × 844 | 820 × 1180 | 1180 × 820 | 1440 × 900 |
+| --- | --- | --- | --- | --- | --- |
+| 设置页双入口区分 | — | [390x844](screenshots/default-plan-import-guard/390x844-settings-entries.png) | — | — | [1440x900](screenshots/default-plan-import-guard/1440x900-settings-entries.png) |
+| 每日默认计划编辑器 | [320x568](screenshots/default-plan-import-guard/320x568-default-plan-editor.png) | [390x844](screenshots/default-plan-import-guard/390x844-default-plan-editor.png) | [820x1180](screenshots/default-plan-import-guard/820x1180-default-plan-editor.png) | [1180x820](screenshots/default-plan-import-guard/1180x820-default-plan-editor.png) | [1440x900](screenshots/default-plan-import-guard/1440x900-default-plan-editor.png) |
+| 默认计划状态（错误 / 应用今天 / 保存 / 恢复默认） | — | [错误](screenshots/default-plan-import-guard/390x844-default-plan-error.png) / [应用今天](screenshots/default-plan-import-guard/390x844-default-plan-apply-today.png) / [已保存](screenshots/default-plan-import-guard/390x844-default-plan-saved.png) / [恢复默认](screenshots/default-plan-import-guard/390x844-default-plan-reset.png) | — | — | — |
+| 导入草稿离页确认 | [320x568](screenshots/default-plan-import-guard/320x568-import-leave-guard.png) | [390x844](screenshots/default-plan-import-guard/390x844-import-leave-guard.png) | [820x1180](screenshots/default-plan-import-guard/820x1180-import-leave-guard.png) | [1180x820](screenshots/default-plan-import-guard/1180x820-import-leave-guard.png) | [1440x900](screenshots/default-plan-import-guard/1440x900-import-leave-guard.png) |
+| 继续编辑保留 CSV | — | [390x844](screenshots/default-plan-import-guard/390x844-import-continue-editing.png) | — | — | — |
+| 深色模式（默认计划 / 导入离页） | — | [默认计划](screenshots/default-plan-import-guard/390x844-dark-default-plan-editor.png) / [导入离页](screenshots/default-plan-import-guard/390x844-dark-import-leave-guard.png) | — | — | [默认计划](screenshots/default-plan-import-guard/1440x900-dark-default-plan-editor.png) / [导入离页](screenshots/default-plan-import-guard/1440x900-dark-import-leave-guard.png) |
+
+### 3. 正式自动化验证记录
+
+- **新增专项 3 轮**（5 文件：`default-daily-plan.test.ts`、`default-daily-plan.test.tsx`、`import-leave-guard.test.tsx`、`import-draft-round2-fixes.test.ts`、`import-draft-round3-fixes.test.ts`）：连续 3 轮均 **34/34**（`4.01s / 3.97s / 4.06s`）。
+- **双时区联合**（10 文件）：`TZ=UTC` **72/72**（`6.47s`）、`TZ=Asia/Shanghai` **72/72**（`6.34s`）。
+- **默认并行全量 `npm test` 连续 3 轮**：85 文件 **766/766 × 3**（较 748 基线净增 18 项，耗时 `18.15s / 18.41s / 18.38s`，0 失败、0 跳过）。
+- **PR #32 定向抽查**：`import-draft-history-concurrency.test.ts` **10/10**（含 21,000 历史高低命中与取消隔离），`round2/round3` Unicode 与嵌套事务全通过。
+- **构建与标准 E2E**：`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项 `1318.66 KiB`）通过；`npm run test:e2e`（适配 `phase1-ui.spec.ts` 未提交 CSV 离页确认后）**6/6** 通过（`1.8m`）。
+- **生产 PWA 回归**：
+  - **Chromium 9 套**：`backup`（11 通过 / 6 历史跳过）、`home-plan-refinement`（7/7）、`import-draft-recovery`（6/6）、`phase5-ui`（10/10）、`pwa-audit`（13/13）、`settings-data-management-refinement`（5/5）、`spelling-ui`（20/20）、`statistics`（25/25）、`wordbook-refinement`（8/8），合计 **105 通过 / 0 失败 / 6 项历史构建跳过**（`3.6m`）。
+  - **WebKit 6 套核心 + 3 套定向**：`home-plan-refinement`（7/7）、`import-draft-recovery`（6/6）、`phase5-ui`（10/10）、`pwa-audit`（13/13）、`settings-data-management-refinement`（5/5）、`wordbook-refinement`（8/8）联合首次 **49/49**（`15.6m`），加定向 `spelling-ui`（2/2）、`statistics`（2/2）、`backup`（3/3）首次 **7/7**（`2m25s`），合计 **56/56 首次全部通过（0 失败、0 跳过）**。
+- **开发期首次失败与修正记录（全部如实披露）**：① `default-daily-plan.test.tsx` DP-24 mock 曾因异步门控在 `await realSave` 后才赋值导致首次失败 1 次，已改为前置门控 Promise 后连续 3 轮全通；② `import-draft-recovery.spec.ts` 新增浏览器历史专项开发期首次在 Chromium/WebKit 暴露了 `window` 目标阶段 `popstate` 监听器注册顺序与未索引 hash 条目 `idx` 缺失导致 `HashRouter` 算出 `NaN` 的两处真实浏览器缺陷，改为模块级预注册 `popstate` 分发器并统一维护 `history.state.idx` 后双端首次通过；③ `phase1-ui.spec.ts:400` 因加载未提交 CSV 后直接 `page.goto('#/settings?panel=all')` 触发获批的新离页确认，已按授权适配为显式点击「放弃并离开」后继续原断言，6/6 通过。
+
+### <a id="pr-33-first-review-fixes"></a>4. PR #33 首次独立审查最小定向修复（AUDIT33-P1-1 / P1-2 / P2-1 / P2-2 / P3-1）
+
+> 基线与范围：沿用分支 `ag/phase5-default-plan-import-guard` 与原 Draft PR #33，修复前 HEAD `71e4e77aefd65658407757e9b62fa798bf9ac705`（远端 CI `52677892128`），`main` 基线 `60e98eeb4af4d6766950668bf88fd14c75ba4623`。产品代码严格限定于 `src/hooks/useNavigationGuard.ts`、`src/pages/ImportPage.tsx` 与 `src/components/DefaultDailyPlanEditor.tsx`；未修改公共服务接口（`INTERFACES.md` 无需变动）、Dexie v4/原生 40、索引、Backup v5、`runDataWrite`/`trackAppWrite`、FSRS-6、SW、依赖、CI 或全局导航/主题，未实施 8D-3a-Fix-2（DEC-02）或 8D-3b。
+
+#### 4.1 五项实证缺陷根因与修复策略
+
+1. **AUDIT33-P1-1（连续双后退导致 URL 与 React 页面永久错位）与 AUDIT33-P1-2（无 `idx` 历史条目错误识别方向）**：
+   - **修复前复现（`71e4e77`）**：在独立 scratch 副本复现双端原探针——Chromium 连续两次 `window.history.back()` 后地址落至 `#/`（`idx=2`）而界面仍为导入页、再次后退 `dialogCount=0`（`revertingRef` 永久未归零，根因为 Chromium 队列中的第 2 次 `back()` 取消了第 1 次 `popstate` 中发出的 `history.go(+1)`，原代码遇到 `!matched` 仅吞掉事件不做再次恢复）；双端无 `idx` 前置条目 `{ customKey: 'keep-me' }` 后退时被旧 `ensureHistoryEntryIndexed()` 误赋 `idx=6`，算出 `delta=+1` 反向执行 `history.go(-1)` 跳回 `#/books`（`idx=0`）并永久锁死。
+   - **方向识别与恢复状态机（`src/hooks/useNavigationGuard.ts`）**：
+     - 彻底移除给未索引条目编造 `lastObservedHistoryIdx + 1` 的逻辑。
+     - **Tier 1（具备 Navigation API 的现代 Chromium / WebKit）**：直接以 `window.navigation.currentEntry.key` 精确标识受保护条目和目标条目，恢复统一调用幂等 `navigation.traverseTo(guardKey)`、确认离开调用 `navigation.traverseTo(targetKey)`；零篡改 `history.state`（完整保留原业务字段），连续多后退/交错前进后退/无 `idx` 前后条目/混合与重复 URL 均精确收敛且不产生额外历史记录。
+     - **Tier 2（无 Navigation API 降级，如 jsdom / Firefox / 旧版 Safari）**：仅在受保护条目写入私有 `__wfGuardToken`（保留原字段、不编造 `idx`）；双方均有合理有限 `idx` 时走步数恢复，否则采用有界双向探测（`+1/-1/+2/-2`，`history.length` 增长优先 `-1`）并配安全退出兜底（目标条目不可达或达到上限时通过 `history.pushState` 对齐 URL 并转为显式 hash 导航，绝不永久停留在恢复态）。
+     - **生命周期与浏览器边界**：`when` 变为 `false`（清空草稿或进入恢复终态）同步清除 `blocked`/`pendingRef`/`queuedProceedRef`；组件卸载与 React StrictMode 清理注销 `activePopStateGuards`、定时器与 navigator 包装，屏蔽过期异步回调。受限于浏览器同源文档安全模型，跨站离开或无站内上一页的深链接离开仅依赖 `beforeunload`，不宣称对跨站与 iOS 全场景具有完全可控性。
+2. **AUDIT33-P2-1（默认计划写后核对挂起期他页修改仍报绿字已保存）**：
+   - 在 `src/components/DefaultDailyPlanEditor.tsx` 新增 `CommittedDefaultPlan` 记录真实事务返回（`mode`、`studyDate`、`generation`、区分 `null` 与显式 `20/100/0` 的 `defaultTargets`、`applyToToday`、`appliedTodayTargets`、`changedDefault`/`changedToday`）与纯函数 `evaluatePostCommitFeedback`，统一覆盖首次写后核对、手动「重新核对」与核对后前台刷新 8 类结果；在 `src/services/default-daily-plan.test.ts` 补齐 `DF-15`（`settings.put` 故障注入整笔回滚）。
+3. **AUDIT33-P2-2（目标加载中/失败/不存在期间的离页保护空窗）与 AUDIT33-P3-1（多导入页签草稿丢失）**：
+   - `ImportPage.tsx` 的 `hasProtectableDraft` 不再依赖 `targetBook && targetBook.id === bookId`，加载中/读取失败/目标不存在/原目标丢失全部挂载 `leaveGuardDialog` 并记录 `lastValidBook`，有草稿遇失效或读失败时提供「重新读取」（只读校验代次）、「返回原目标并保留草稿」、「重新选择目标词本」（原地 `WordbookPicker`）及受保护的「返回单词本列表」，避免死路且在无广播完整恢复时转入恢复终态不阻断退出。
+   - 一次成功导入仅清空本次提交且内容未在途变化的单个页签，保留其余页签未提交草稿与 CSV 解析参数；「继续导入」不再清空剩余页签并自动切至剩余草稿页签，结果页明确提示仍有未提交内容，防止已提交内容重复导入。
+
+#### 4.2 定向修复验证记录（全部首跑与复跑如实披露）
+
+- **新增永久回归**：Vitest 新增 6 项（`DF-1..DF-15`、`DG-1..DG-15`、`MT-1..MT-12`、`NG-24/25/27/28`）；PWA E2E 新增 3 项（`home-plan-refinement.spec.ts` `DF-1` 双页实测、`import-draft-recovery.spec.ts` `NG-1..NG-19/22/23/25/30` 含双端各 5 轮双后退与无 `idx` 前置条目回归、以及 `AUDIT33-P2-2 & P3-1` 真实浏览器回归）。
+- **专项 3 轮与双时区**：3 文件专项连续 3 轮均 **24/24 × 3**（`7.70s / 7.70s / 7.77s`；首跑 2 处新增测试定位调整：`describeError` 文案与激活词本选项名 `/丙本/`，零产品缺陷）；10 文件 `TZ=UTC` 与 `TZ=Asia/Shanghai` 均 **114/114**（`13.53s`）。
+- **默认并行全量 `npm test` 连续 3 轮**：85 文件 **772/772 × 3**（较 766 基线净增 6 项，0 失败、0 跳过，末轮 `19.97s`）；`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项 `1329.44 KiB`）与 `npm run test:e2e`（**6/6**，`1.9m`）全部首次通过。
+- **双端生产 PWA 与原审查探针复核**：
+  - `home-plan-refinement`（8+8）与 `import-draft-recovery`（8+8）：首跑 **29/32**（`home-plan-refinement` 双端 **16/16** 首次全过；`import-draft-recovery` 2 处新增测试定位问题——`继续导入` 非精确匹配撞到目标按钮 `aria-label`、以及窄屏 WebKit 导入页隐藏底栏导致 `getByRole('link', { name: '统计' })` 不可见），修正 2 处测试定位后重跑 2 项新增 PR #33 专项双端 **4/4** 全部通过（Chromium `4.9s / 1.4s`，WebKit `16.9s / 7.3s`）。
+  - 其余 4 套核心全量（`phase5-ui`、`pwa-audit`、`settings-data-management-refinement`、`wordbook-refinement`）：Chromium **36/36**（`1.8m`）、WebKit **36/36**（分两批 `18/18` `8.0m` + `18/18` `4.2m`），均 **100% 首次通过（0 失败、0 跳过）**。
+  - 3 套定向回归（`statistics` 历史导航 3 项、`spelling-ui` 日计划/跨日 2 项、`backup` 恢复保护 2 项）：Chromium **7/7** 首次全通过；WebKit 首跑 **6/7**（既有未改动用例 `statistics.spec.ts:642` 在窄屏 `390×844` 媒体查询切换前点击 `详细记录` 偶发超时，单独复跑 **1/1** `21.6s` 通过）。
+  - 独立 scratch 复跑 Neon 全部 10 组浏览器 NAV 探针（双端合计 20 组）：**20/20 全部通过**，`NAV-2` 与 `NAV-9_NAV-10` 均 `suspectedBug: false`、全 13 表 `dbEqual: true`、`preservedCustomField: true`、`errors: []`。
+
+### <a id="pr-33-second-review-fixes"></a>5. PR #33 第二轮最小定向修复（REVERIFY-P2-1 / REVERIFY-P3-1）
+
+> 基线与范围：沿用分支 `ag/phase5-default-plan-import-guard` 与原 Draft PR #33，修复前 HEAD `8691b438f07df55173a056d17b60ac560a254bc9`（原远端 CI `52710043888`），`main` 基线 `60e98eeb4af4d6766950668bf88fd14c75ba4623`。正式生产代码仅修改 `src/hooks/useNavigationGuard.ts`；未修改 `ImportPage.tsx`、`DefaultDailyPlanEditor.tsx`、任何业务服务、`INTERFACES.md`、Dexie v4/原生 40、Backup v5、FSRS-6、`runDataWrite`/`trackAppWrite`、SW、依赖、CI 或全局测试配置。
+
+#### 5.1 两项缺陷根因、已删除不安全逻辑与最终状态机
+
+1. **REVERIFY-P2-1（无 Navigation API 降级盲目探测导致跨文档回退 `about:blank` / 外部站丢草稿）**：
+   - **修复前复现（`8691b43`）**：在独立 scratch 副本复现 `nav-dual-path-audit.mjs`——`chromium_noNavApi` 的 `P1-1_5rounds`（`SecurityError: localStorage`，已退回 `about:blank`）、`NB-1` 与 `NB-2_NB-3` 及 `webkit_noNavApi` 的 `NB-2_NB-3` 均失败，根因为 `history-probe` 的 `probeOrder=[1,-1,2,-2]` 在缺乏方向证明时向后盲步（如 `history.go(-2)` / `history.go(-4)`），从邻近文档边界的无 `idx` 条目直接退离当前 SPA 文档。
+   - **已删除的不安全探测逻辑**：彻底删除 `history-probe` 模式、`advanceHistoryProbe`、`remainingOffsets`/`offsetFromUserEntry`/`inFlightOffset`、`probeOrder` 以及依赖不可信 `history.state.idx` 的 `history-delta` 恢复分支。
+   - **最终双路径可信判定与状态机（仅保留 `nav-api` 与 `history-slot` 两种有界恢复态）**：
+     - **Tier 1（Navigation API 可用，默认 Chromium / WebKit）**：直接按 `window.navigation.currentEntry.key` 识别条目并以幂等 `navigation.traverseTo(guardKey/targetKey)` 恢复与离开，零改写 `history.state`，完整保留前进/后退历史与业务字段（含重载前无 `idx` 条目与 `NB-2_NB-3` 前进目标 `#/settings`）。
+     - **Tier 2a（无 Navigation API + 已证实同文档会话带 `__wfNav: { sid, slot }`）**：仅当 `hasNavigationApiSupport() === false` 时安装轻量会话带，随同文档 `pushState`/`replaceState` 与已证实 `history.length` 增长的新 hash 推送维护严格连续槽位（不编造 `idx`、绝不写入草稿或 CSV 内容、在页面重载/BFCache `pageshow.persisted` 或无守卫落入未证实条目时自动轮换 `sid`）。同一 `sid` 下 `guardSlot - entrySlot` 数学上必为站内精确有符号步数，执行 `history.go(guardSlot - entrySlot)`，完整保留前进历史（实证 `A-13` `#/settings` 仍可达）与自定义 `state`。
+     - **Tier 2b（无 Navigation API + 未证实条目，如重载前无 `idx` 条目或邻近 `about:blank`/外部源条目）**：**零 `history.go` 调用**，杜绝应用恢复逻辑触发跨文档卸载；改用 `restoreViaConservativePushState` 在当前被拦截条目 `U` 之上压回受保护 URL（不修改 `U` 的 `history.state`），连续取消替换同一前方条目保持 `history.length` 有界，确认离开执行 `history.go(-1)` 准确回到 `U` 并保留其自定义业务 `state`。
+     - **平台边界透明声明**：在缺乏 Navigation API 且用户从重载前/未追踪历史条目触发 `popstate` 时，浏览器标准 History API 无法在不跨步的情况下同时判定任意历史方向与跨文档边界；本方案优先保障零跨文档卸载与零草稿丢失，在此特定边界下 `pushState` 会不可避免截断 `U` 之后的前进历史（正常同会话路径与 Navigation API 路径均不受影响，不将普通取消退化为历史截断）。`RECOVERY_DEADMAN_MS = 500ms` 看门狗仅作兜底退出，绝不将慢事件视作越界继续探测。
+2. **REVERIFY-P3-1（确认离开 `traverseTo` 失败后 `confirmedLeaveRef` 卡死与 `beforeunload` 丢失）**：
+   - **修复前复现（`8691b43`）**：双端默认 `NB-5_navApiReject` 均复现 `stuckBypassed: true` 且因未捕获 `transition.committed` 产生 `pageerror: Superseded`。
+   - **正式修复**：引入单调 `locationEpochRef` 与 `leaveAttemptRef` 令牌及幂等 `syncBeforeUnload()`；`executePending` 对 `transition.committed` 挂 `.catch(() => {})` 消除未捕获拒绝，并在 `transition.finished` 异步 reject、同步 throw、`traverseTo` 结算后仍停留在原页或 `push/replace/go` 同步异常时调用 `restoreGuardAfterFailedLeave(attemptId, epoch)`——严格校验仍处于同一挂载实例、同一 `locationEpoch` 与同一 `leaveAttempt` 后复位 `confirmedLeaveRef`/`bypassingPopRef`/`bypassingRef` 并幂等重挂 `beforeunload`；目标 key 消失时若目标 hash 与当前不同则平滑回退导航，否则恢复保护；迟到失败在新导航成功、`A→B→A` 重入、清空草稿、完整恢复终态或卸载后全部静默忽略零泄漏。
+
+#### 5.2 第二轮验证记录（首跑与复跑全量披露）
+
+- **独立 scratch 4 模式复核（Neon 原 `nav-dual-path-audit.mjs` 副本）**：`chromium_default`（6/6）、`chromium_noNavApi`（5/5）、`webkit_default`（6/6）、`webkit_noNavApi`（5/5）合计 **22/22 全部通过**，全部 `all16Equal: true`、`NB-5 stuckBypassed: false`、`errors: []`（默认双端 `NB-2_NB-3 forwardSurvived: true`，无 Nav API 降级 `NB-2_NB-3` 零卸载保草稿且如实记录 `forwardSurvived: false`）。
+- **Vitest 回归**：新增 2 项（`B-1..B-12` 与 `A-14`）：`import-leave-guard.test.tsx` 首跑 8/9（新增 `A-14` 测试中误调用被包装的 `window.history.replaceState` 覆盖了模拟回退槽位，改用 `History.prototype.replaceState` 后连续 3 轮 **9/9 × 3** `7.64s / 7.50s / 7.64s`）；3 文件双时区 `TZ=UTC`（**26/26**）与 `TZ=Asia/Shanghai`（**26/26**）均首次通过；默认并行全量 `npm test` 连续 3 轮均 **85 文件 774/774**（较 772 净增 2 项，0 失败、0 跳过，末轮 `18.09s`）；`npm run build`（precache 13 项 `1330.70 KiB`）与 `npm run test:e2e`（**6/6** `1.8m`）首次通过。
+- **双端生产 PWA（Chromium + WebKit）**：
+  - 新增 2 项第二轮专项首跑 2/4（`B-1..B-7` 双端首次通过；`A-1..A-18` 测试脚本在完成 `A-1/A-2` 5 轮双后退后未离开当前草稿即 `page.goto('#/')`，被正常生效的离页保护拦下导致超时），在测试中补齐显式「放弃并离开」后双端重跑 **4/4** 全部通过（Chromium `3.4s / 1.0s`，WebKit `23.4s / 5.7s`）。
+  - 最终完整双端生产 PWA 回归（6 套核心全量 `import-draft-recovery` / `home-plan-refinement` / `phase5-ui` / `pwa-audit` / `settings-data-management-refinement` / `wordbook-refinement` + `statistics` 导航与窄屏切换定向 3 项）：**Chromium 57/57**（`54 + 3`，`2m19s`）、**WebKit 57/57**（分 3 批 `18/18` `4.2m` + `18/18` `8.2m` + `18/18 + 3/3` `5.0m`），合计 **114/114 全部一次通过（0 失败、0 跳过）**。

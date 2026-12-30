@@ -1,5 +1,6 @@
 import { DailyRecallPlanError } from '../services/daily-recall-plan';
 import { DataGenerationError } from '../services/data-generation';
+import { DefaultDailyPlanError } from '../services/default-daily-plan';
 import { DictionaryError, type WordDetails } from '../services/dictionary';
 import type { DictionaryImportError } from '../services/dictionary-init';
 import { ExportError } from '../services/export';
@@ -282,6 +283,19 @@ export function describeError(error: unknown): string {
         return '请输入大于或等于 0 的整数目标';
       case 'study-date-changed':
         return '已进入新的学习日，今日计划已刷新，请重新确认修改';
+    }
+  }
+
+  if (error instanceof DefaultDailyPlanError) {
+    switch (error.code) {
+      case 'invalid-input':
+        return '请输入大于或等于 0 的安全整数目标';
+      case 'study-date-changed':
+        return '已进入新的学习日，请核对当前默认与今日计划后再确认';
+      case 'default-targets-changed':
+        return '其他页面已修改每日默认计划，请核对最新设置后再确认';
+      case 'today-plan-changed':
+        return '其他页面已修改今日计划，请核对后再决定是否应用到今天';
     }
   }
 

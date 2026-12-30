@@ -396,8 +396,11 @@ test('阶段 1B 完整交互流程、离线恢复、多格式导入与多宽度�
       await cleanShot(page, '1440-import-csv-light.png');
     }
 
-    // Settings
+    // Settings (confirm leaving uncommitted CSV draft via approved leave-page guard)
     await page.goto('#/settings?panel=all');
+    const leaveGuard = page.getByRole('dialog', { name: '尚有未导入的内容' });
+    await expect(leaveGuard).toBeVisible();
+    await leaveGuard.getByRole('button', { name: '放弃并离开' }).click();
     await expect(page.getByRole('heading', { name: '设置' })).toBeVisible();
     await assertLayoutInvariants(page, { isSecondary: false, width: vp.width });
   }

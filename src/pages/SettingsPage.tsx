@@ -4,6 +4,7 @@ import { AppUpdateCard } from '../components/AppUpdateCard';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { DailyPlanEditor } from '../components/DailyPlanEditor';
+import { DefaultDailyPlanEditor } from '../components/DefaultDailyPlanEditor';
 import { DictionaryStatusCard } from '../components/DictionaryStatusCard';
 import { buildDiagnosticsText, readSafeEnvironmentInfo } from '../components/diagnostics';
 import {
@@ -200,6 +201,7 @@ export function SettingsPage() {
   const systemDark = useMediaMatches(DARK_SCHEME_QUERY);
 
   const [editing, setEditing] = useState(false);
+  const [editingDefaultPlan, setEditingDefaultPlan] = useState(false);
   const [planSummary, setPlanSummary] = useState('读取中…');
   const [planFailed, setPlanFailed] = useState(false);
   const revision = useRef(0);
@@ -457,6 +459,14 @@ export function SettingsPage() {
       ? '读取中…'
       : `保持率 ${Math.round(settings.desiredRetention * 100)}% · ${formatBoundaryTime(settings.dayBoundaryMinutes)}${settings.reviewAcrossWordbooks ? ' · 跨词本' : ''}`;
 
+  const defaultPlanSummaryText = settingsError
+    ? '读取失败'
+    : !settings
+      ? '读取中…'
+      : settings.defaultDailyTargets === null
+        ? '系统默认（20 / 100 / 0）'
+        : `新词 ${settings.defaultDailyTargets.newWordTarget} · 复习上限 ${settings.defaultDailyTargets.reviewTarget} · 拼写 ${settings.defaultDailyTargets.spellingTarget}`;
+
   const soundSummaryText = settingsError
     ? '读取失败'
     : !settings
@@ -485,7 +495,7 @@ export function SettingsPage() {
       : 'normal';
 
   type GroupItem = {
-    id: 'plan' | Exclude<PanelId, 'all'>;
+    id: 'plan' | 'defaultPlan' | Exclude<PanelId, 'all'>;
     label: string;
     value: string;
     tone?: 'normal' | 'warning' | 'danger';
@@ -495,7 +505,8 @@ export function SettingsPage() {
     {
       name: '学习',
       items: [
-        { id: 'plan', label: '每日计划', value: planSummary, tone: planFailed ? 'danger' : 'normal' },
+        { id: 'plan', label: '每日计划（仅今天）', value: planSummary, tone: planFailed ? 'danger' : 'normal' },
+        { id: 'defaultPlan', label: '每日默认计划', value: defaultPlanSummaryText, tone: settingsError ? 'danger' : 'normal' },
         { id: 'rules', label: '学习规则', value: rulesSummaryText, tone: settingsError ? 'danger' : 'normal' },
         { id: 'sound', label: '发音', value: soundSummaryText, tone: settingsError ? 'danger' : 'normal' },
         { id: 'appearance', label: '外观', value: appearanceSummaryText, tone: settingsError ? 'danger' : 'normal' },
@@ -522,10 +533,14 @@ export function SettingsPage() {
   const show = (id: Exclude<PanelId, 'all'>) => effectivePanel === id || effectivePanel === 'all';
   const navState = (location.state as SettingsNavState | null) ?? null;
 
-  const select = (id: 'plan' | PanelId) => {
+  const select = (id: 'plan' | 'defaultPlan' | PanelId) => {
     if (id === 'plan') {
       setEditing(true);
       if (planFailed) refreshPlan();
+      return;
+    }
+    if (id === 'defaultPlan') {
+      setEditingDefaultPlan(true);
       return;
     }
     if (isWide && panel === null && id === DEFAULT_WIDE_PANEL) {
@@ -642,7 +657,7 @@ export function SettingsPage() {
             <section key={group.name} className={styles.group}>
               <h2>{group.name}</h2>
               {group.items.map((item) => {
-                const isActive = item.id !== 'plan' && effectivePanel === item.id;
+                const isActive = item.id !== 'plan' && item.id !== 'defaultPlan' && effectivePanel === item.id;
                 return (
                   <button
                     key={item.id}
@@ -696,6 +711,15 @@ export function SettingsPage() {
             }}
             onSaved={() => {
               setEditing(false);
+              refreshPlan();
+            }}
+          />
+        )}
+
+        {editingDefaultPlan && (
+          <DefaultDailyPlanEditor
+            onClose={() => setEditingDefaultPlan(false)}
+            onSaved={() => {
               refreshPlan();
             }}
           />

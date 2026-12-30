@@ -1,0 +1,154 @@
+.editor {
+  display: grid;
+  gap: 14px;
+}
+
+.intro {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.summaryCard {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-2, var(--bg-2));
+  border: 1px solid var(--separator);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.summaryRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.summaryLabel {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.summaryValue {
+  color: var(--text);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.fieldList {
+  display: grid;
+  gap: 12px;
+}
+
+.fieldCard {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--surface-2, var(--bg-2));
+  border: 1px solid var(--separator);
+}
+
+.checkboxCard {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--surface-2, var(--bg-2));
+  border: 1px solid var(--separator);
+}
+
+.checkboxLabel {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--touch);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.checkboxInput {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+}
+
+.checkboxHint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.resetBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--separator);
+  background: transparent;
+}
+
+.resetCopy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.resetTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.resetMeta {
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.alertBox,
+.infoBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.alertBox {
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--warning);
+}
+
+.infoBox {
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+
+.actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.actions > button:last-child {
+  flex: 1 1 160px;
+}

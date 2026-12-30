@@ -1,5 +1,6 @@
 import { expect, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
+import http from 'node:http';
 import { buildRealDictFixture } from './dict-fixture';
 import { test, type PagesFixture } from './pwa-server';
 import { createBook, readLearningData, software } from './pwa-ui';
@@ -1116,6 +1117,772 @@ test('8D-2b P2-A PM7: 单字符前缀 U+FFFF 与非 BMP+U+FFFF 成员在生产 P
   await expect(page.getByRole('heading', { name: '导入结果' })).toBeVisible();
   await expect(boxes.nth(0)).toContainText('0');
   await expect(boxes.nth(1)).toContainText('2');
+  expect(await readLearningData(page)).toEqual(baseline);
+  expect(pageErrors).toEqual([]);
+});
+
+test('8D-3a-Fix-1 导入草稿离页保护专项：浏览器前进/后退历史栈稳定、CSV 解析参数与输入完整保留、目标切换不误拦截、歧义保护与 13 表零写入', async ({ page, pages }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+
+  // Create a second wordbook B so we can verify target switch preserves draft without leave prompt
+  await page.goto(pages.url + '#/books');
+  await page.getByRole('button', { name: '新建单词本' }).click();
+  const createDlg = page.getByRole('dialog', { name: '新建单词本' });
+  await createDlg.getByLabel('单词本名称').fill('目标本乙');
+  await createDlg.getByRole('button', { name: '创建单词本' }).click();
+  await expect(createDlg).toHaveCount(0);
+
+  const baseline = await readLearningData(page);
+  const allBooks = baseline.stores.wordbooks as Array<{ id: string; name: string }>;
+  const bookA = allBooks.find((b) => b.name === '手机测试词本')!;
+  const bookB = allBooks.find((b) => b.name === '目标本乙')!;
+  const importPathA = pages.url + '#/books/' + bookA.id + '/import';
+  const importPathB = pages.url + '#/books/' + bookB.id + '/import';
+
+  // Build real browser history: #/books -> #/books/A/import -> #/search -> Back to #/books/A/import
+  await page.goto(pages.url + '#/books');
+  await expect(page.getByRole('button', { name: '导入单词' })).toBeVisible();
+  await page.getByRole('button', { name: '导入单词' }).click();
+  await expect(page).toHaveURL(importPathA);
+  await expect(page.getByRole('button', { name: /选择目标单词本，当前为 手机测试词本/ })).toBeVisible();
+
+  // IG-1: Empty import page leaves immediately via Back without any confirm dialog
+  await page.goBack();
+  await expect(page).toHaveURL(pages.url + '#/books');
+  await expect(page.getByRole('dialog', { name: '尚有未导入的内容' })).toHaveCount(0);
+
+  // Navigate forward to import, then push /search so forward stack also exists, then goBack to import
+  await page.goForward();
+  await expect(page).toHaveURL(importPathA);
+  await page.goto(pages.url + '#/search');
+  await expect(page).toHaveURL(pages.url + '#/search');
+  await page.goBack();
+  await expect(page).toHaveURL(importPathA);
+
+  const historyLenBefore = await page.evaluate(() => window.history.length);
+
+  // IG-5 & IG-6: Select CSV file + configure encoding, delimiter, header, column
+  await page.getByRole('radio', { name: '文件' }).click();
+  await page.getByLabel('选择导入文件').setInputFiles({
+    name: 'guard.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('ColA;ColB\nabandon;apple\nability;banana\n', 'utf8'),
+  });
+  await expect(page.getByText('guard.csv')).toBeVisible();
+  await page.getByLabel('文件编码').selectOption('gb18030');
+  await page.getByRole('radio', { name: '分号' }).click();
+  await page.getByRole('radio', { name: '首行是表头' }).click();
+  await page.getByRole('radio', { name: 'ColB' }).click();
+  await expect(page.getByText(/共 2 行数据 · 识别到 2 个单词/)).toBeVisible();
+
+  // IG-13: Browser Back -> triggers confirm dialog with default focus on "继续编辑"; cancel keeps history.length stable!
+  await page.goBack();
+  const guardDialog = page.getByRole('dialog', { name: '尚有未导入的内容' });
+  await expect(guardDialog).toBeVisible();
+  await expect(guardDialog.getByRole('button', { name: '继续编辑' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(guardDialog).toHaveCount(0);
+
+  await expect(page).toHaveURL(importPathA);
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLenBefore);
+  // All CSV parsing parameters & file preserved intact!
+  await expect(page.getByText('guard.csv')).toBeVisible();
+  await expect(page.getByLabel('文件编码')).toHaveValue('gb18030');
+  await expect(page.getByRole('radio', { name: '分号' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('radio', { name: '首行是表头' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('radio', { name: 'ColB' })).toHaveAttribute('aria-checked', 'true');
+
+  // IG-14: Browser Forward -> triggers confirm dialog; cancel keeps history.length AND forward entry intact!
+  await page.goForward();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+  await expect(page).toHaveURL(importPathA);
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLenBefore);
+
+  // IG-19: Switching target wordbook A -> B preserves draft WITHOUT leave confirm!
+  await page.getByRole('button', { name: /选择目标单词本，当前为 手机测试词本/ }).click();
+  const picker = page.getByRole('dialog', { name: '选择导入目标单词本' });
+  await picker.getByRole('option', { name: '目标本乙' }).click();
+  await expect(page).toHaveURL(importPathB);
+  await expect(page.getByText('guard.csv')).toBeVisible();
+  await expect(page.getByRole('dialog', { name: '尚有未导入的内容' })).toHaveCount(0);
+
+  // Confirming leave on Browser Forward navigates ONCE to #/search with ZERO DB writes!
+  await page.goForward();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+  await expect(page).toHaveURL(pages.url + '#/search');
+  expect(await readLearningData(page)).toEqual(baseline);
+
+  // Back from #/search to import (fresh empty page) then Back again to #/books -> zero prompt!
+  await page.goBack();
+  await expect(page).toHaveURL(importPathB);
+  await page.goBack();
+  await expect(page).toHaveURL(pages.url + '#/books');
+  await expect(page.getByRole('dialog', { name: '尚有未导入的内容' })).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(baseline);
+  expect(pageErrors).toEqual([]);
+});
+
+test('PR #33 导航保护专项 (NG-1..NG-19, NG-22, NG-23, NG-25, NG-30): 连续双后退与无 idx 条目双端 5 轮稳定、多步前进后退与非导入页回归', async ({ page, pages }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+
+  const baseline = await readLearningData(page);
+  const bookA = (baseline.stores.wordbooks as Array<{ id: string; name: string }>)[0]!;
+  const importHash = `#/books/${bookA.id}/import`;
+  const importUrl = pages.url + importHash;
+  const guardDialog = page.getByRole('dialog', { name: '尚有未导入的内容' });
+
+  // NG-1 (AUDIT33-P1-1): 5 independent consecutive rounds of rapid double-back on Chromium & WebKit!
+  for (let round = 1; round <= 5; round++) {
+    await page.goto(pages.url + '#/');
+    await page.goto(pages.url + '#/books');
+    await page.getByRole('button', { name: '导入单词' }).click();
+    await expect(page).toHaveURL(importUrl);
+    await page.getByLabel('单词', { exact: true }).fill(`doubleback-r${round}`);
+
+    await page.evaluate(() => {
+      window.history.back();
+      window.history.back();
+    });
+    await expect(guardDialog).toBeVisible();
+    await expect(guardDialog).toHaveCount(1);
+    await expect(page).toHaveURL(importUrl);
+    await expect(page.getByLabel('单词', { exact: true })).toHaveValue(`doubleback-r${round}`);
+
+    await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(guardDialog).toHaveCount(0);
+    await expect(page).toHaveURL(importUrl);
+
+    // Subsequent normal Back MUST still be guarded (reverting never stuck!)
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await expect(page).toHaveURL(importUrl);
+    await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+    await expect(page).toHaveURL(pages.url + '#/books');
+    await expect(guardDialog).toHaveCount(0);
+  }
+
+  // NG-6 (AUDIT33-P1-2): 5 independent consecutive rounds of unindexed history entry BEFORE import page!
+  for (let round = 1; round <= 5; round++) {
+    await page.goto(importUrl);
+    await expect(page.getByLabel('单词', { exact: true })).toBeVisible();
+    await page.evaluate((impHash) => {
+      window.history.replaceState({ customKey: 'keep-me' }, '', '#/books');
+      window.history.pushState({ idx: 5 }, '', impHash);
+    }, importHash);
+    await page.reload();
+    await expect(page.getByLabel('单词', { exact: true })).toBeVisible();
+    await page.getByLabel('单词', { exact: true }).fill(`unindexed-prev-r${round}`);
+    const lenBefore = await page.evaluate(() => window.history.length);
+
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await expect(page).toHaveURL(importUrl);
+    await expect(page.getByLabel('单词', { exact: true })).toHaveValue(`unindexed-prev-r${round}`);
+    expect(await page.evaluate(() => (window.history.state as { idx?: number } | null)?.idx)).toBe(5);
+
+    await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(guardDialog).toHaveCount(0);
+    await expect(page).toHaveURL(importUrl);
+    expect(await page.evaluate(() => window.history.length)).toBe(lenBefore);
+
+    // Proceed navigates cleanly to unindexed #/books preserving customKey!
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+    await expect(page).toHaveURL(pages.url + '#/books');
+    expect(await page.evaluate(() => (window.history.state as { customKey?: string } | null)?.customKey)).toBe('keep-me');
+  }
+
+  // NG-7: Unindexed history entry AFTER import page (Forward!)
+  await page.goto(importUrl);
+  await expect(page.getByLabel('单词', { exact: true })).toBeVisible();
+  await page.evaluate((impHash) => {
+    window.history.replaceState({ idx: 5 }, '', impHash);
+    window.history.pushState({ customAfter: 'keep-after' }, '', '#/search');
+  }, importHash);
+  await page.goBack();
+  await page.reload();
+  await expect(page.getByLabel('单词', { exact: true })).toBeVisible();
+  await page.getByLabel('单词', { exact: true }).fill('unindexed-next');
+  await page.goForward();
+  await expect(guardDialog).toBeVisible();
+  await expect(page).toHaveURL(importUrl);
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+  await page.goForward();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+  await expect(page).toHaveURL(pages.url + '#/search');
+  expect(await page.evaluate(() => (window.history.state as { customAfter?: string } | null)?.customAfter)).toBe('keep-after');
+
+  // NG-2 (triple back), NG-3 (back/forward/back), NG-8/9 (consecutive & mixed unindexed), NG-10/11 (go(-2)/go(2)),
+  // NG-12 (duplicate URL), NG-13 (native hash), NG-17 (back while dialog open), NG-18 (browser+tabbar), NG-22 (10x cancel)
+  await page.goto(pages.url + '#/');
+  await page.evaluate((impHash) => {
+    window.history.pushState({ unidx: 1 }, '', '#/books');
+    window.history.pushState({ unidx: 2 }, '', '#/settings');
+    window.history.pushState({ idx: 9 }, '', impHash);
+    window.history.pushState({ idx: 10 }, '', '#/search');
+    window.history.pushState({ idx: 11 }, '', '#/statistics');
+  }, importHash);
+  await page.evaluate(() => window.history.go(-2)); // land on importHash (idx: 9)
+  await expect(page).toHaveURL(importUrl);
+  await expect(page.getByLabel('单词', { exact: true })).toBeVisible();
+  await page.getByLabel('单词', { exact: true }).fill('complex-nav');
+  const stableLen = await page.evaluate(() => window.history.length);
+
+  // NG-2: Triple back
+  await page.evaluate(() => {
+    window.history.back();
+    window.history.back();
+    window.history.back();
+  });
+  await expect(guardDialog).toBeVisible();
+  await expect(page).toHaveURL(importUrl);
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+
+  // NG-3: Rapid back -> forward -> back
+  await page.evaluate(() => {
+    window.history.back();
+    window.history.forward();
+    window.history.back();
+  });
+  await expect(guardDialog).toBeVisible();
+  await expect(page).toHaveURL(importUrl);
+  // NG-17: Press Back again while dialog is open -> still single dialog!
+  await page.goBack();
+  await expect(guardDialog).toHaveCount(1);
+  await expect(page).toHaveURL(importUrl);
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+
+  // NG-10 & NG-11: history.go(-2) onto consecutive unindexed entries & history.go(2) forward
+  await page.evaluate(() => window.history.go(-2));
+  await expect(guardDialog).toBeVisible();
+  await expect(page).toHaveURL(importUrl);
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+
+  await page.evaluate(() => window.history.go(2));
+  await expect(guardDialog).toBeVisible();
+  await expect(page).toHaveURL(importUrl);
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+
+  // NG-22: 10 consecutive cancel rounds keep history.length & draft identical!
+  for (let i = 0; i < 10; i++) {
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(guardDialog).toHaveCount(0);
+  }
+  await expect(page).toHaveURL(importUrl);
+  expect(await page.evaluate(() => window.history.length)).toBe(stableLen);
+  await expect(page.getByLabel('单词', { exact: true })).toHaveValue('complex-nav');
+
+  // NG-13: Native hash mutation
+  await page.evaluate(() => { window.location.hash = '#/search'; });
+  await expect(guardDialog).toBeVisible();
+  await expect(page).toHaveURL(importUrl);
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+
+  // NG-18: Interleave browser back then global nav link (wide viewport exposes sidebar nav on import page)
+  await page.setViewportSize({ width: 1180, height: 820 });
+  await page.getByRole('link', { name: '统计' }).click();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+  await expect(page).toHaveURL(pages.url + '#/statistics');
+
+  // NG-23 & NG-30: Normal Back/Forward across non-import pages after leaving & reloading
+  await page.goto(pages.url + '#/settings');
+  await page.goto(pages.url + '#/statistics');
+  await page.goBack();
+  await expect(page).toHaveURL(pages.url + '#/settings');
+  await page.goForward();
+  await expect(page).toHaveURL(pages.url + '#/statistics');
+  await page.reload();
+  await page.goBack();
+  await expect(page).toHaveURL(pages.url + '#/settings');
+
+  expect(await readLearningData(page)).toEqual(baseline);
+  expect(pageErrors).toEqual([]);
+});
+
+test('PR #33 目标失效保护与多页签草稿独立保护专项 (AUDIT33-P2-2 & AUDIT33-P3-1): 无效目标原地恢复与跨页签未提交草稿不丢失', async ({ page, pages }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+
+  const baseline = await readLearningData(page);
+  const bookA = (baseline.stores.wordbooks as Array<{ id: string; name: string }>)[0]!;
+  const importUrlA = pages.url + `#/books/${bookA.id}/import`;
+  const guardDialog = page.getByRole('dialog', { name: '尚有未导入的内容' });
+
+  // AUDIT33-P2-2 (DG-1): Draft on A -> nonexistent B -> attempting to leave via NavBar back or global nav MUST prompt, and recovery returns to A!
+  await page.setViewportSize({ width: 1180, height: 820 });
+  await page.goto(pages.url + '#/books');
+  await page.goto(importUrlA);
+  await expect(page.getByRole('button', { name: /选择目标单词本，当前为 手机测试词本/ })).toBeVisible();
+  await page.getByLabel('单词', { exact: true }).fill('apple');
+
+  await page.goto(pages.url + '#/books/nonexistent-audit33/import');
+  await expect(page.getByText('找不到目标单词本')).toBeVisible();
+  await expect(page.getByRole('button', { name: '返回原目标并保留草稿' })).toBeVisible();
+
+  await page.getByRole('link', { name: '统计' }).click();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+
+  await page.getByRole('button', { name: '返回原目标并保留草稿' }).click();
+  await expect(page).toHaveURL(importUrlA);
+  await expect(page.getByLabel('单词', { exact: true })).toHaveValue('apple');
+  expect(await readLearningData(page)).toEqual(baseline);
+
+  // AUDIT33-P3-1 (MT-1 & MT-7 & MT-12): Manual 'apple' + Paste 'banana' -> Paste succeeds ->
+  // leaving MUST still be guarded -> "继续编辑" + "继续导入" returns to 'apple' -> import 'apple' -> leaves freely!
+  await page.getByRole('radio', { name: '批量粘贴' }).click();
+  await page.getByLabel('粘贴单词列表').fill('banana');
+  await page.getByRole('button', { name: '开始导入', exact: true }).click();
+  await expect(page.getByRole('button', { name: '继续导入', exact: true })).toBeVisible();
+  await expect(page.getByText(/其他导入方式中仍有未提交的内容/)).toBeVisible();
+
+  await page.getByRole('link', { name: '统计' }).click();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+
+  await page.getByRole('button', { name: '继续导入', exact: true }).click();
+  await expect(page.getByLabel('单词', { exact: true })).toHaveValue('apple');
+  await page.getByRole('button', { name: '开始导入', exact: true }).click();
+  await expect(page.getByRole('button', { name: '继续导入', exact: true })).toBeVisible();
+
+  // All tabs finished -> leaves freely with ZERO prompt!
+  await page.getByRole('link', { name: '统计' }).click();
+  await expect(page).toHaveURL(pages.url + '#/statistics');
+  await expect(guardDialog).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+});
+
+test('PR #33 第二轮 History API 强制降级专项 (REVERIFY-P2-1, A-1..A-18): 禁用 Navigation API 下零跨文档回退 about:blank/外部站、双端 5 轮双后退、前进历史保留与 16 存储零写入', async ({ browser, pages }) => {
+  pages.dictionary ??= buildRealDictFixture();
+
+  // Start an independent local HTTP origin to test A-8 (real external document adjacent to SPA)
+  let externalHits = 0;
+  const externalServer = http.createServer((_req, res) => {
+    externalHits += 1;
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><body><h1>External Test Page</h1></body></html>');
+  });
+  await new Promise<void>((resolve) => externalServer.listen(0, '127.0.0.1', () => resolve()));
+  const extAddr = externalServer.address() as { port: number };
+  const externalUrl = `http://127.0.0.1:${extAddr.port}/external.html`;
+
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  // Disable Navigation API before app loads (forces Tier 2 History API fallback without any test backdoor)
+  await context.addInitScript(() => {
+    try {
+      Object.defineProperty(window, 'navigation', { value: undefined, configurable: true, writable: true });
+    } catch {
+      try {
+        delete (window as unknown as { navigation?: unknown }).navigation;
+      } catch {
+        // ignore
+      }
+    }
+    const origGo = window.history.go.bind(window.history);
+    const goCalls: number[] = [];
+    (window as unknown as { __e2eGoCalls: number[] }).__e2eGoCalls = goCalls;
+    window.history.go = function (delta?: number) {
+      goCalls.push(delta ?? 0);
+      return origGo(delta);
+    };
+  });
+
+  const page = await context.newPage();
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  async function readAll16Stores(targetPage: Page) {
+    return targetPage.evaluate(async () => {
+      return new Promise<Record<string, unknown[]>>((resolve, reject) => {
+        const req = indexedDB.open('WordFlow');
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const names = [...db.objectStoreNames]
+            .filter(
+              (s) =>
+                s.startsWith('user4_') ||
+                s === 'runtimeState4' ||
+                s === 'dictionary' ||
+                s === 'dictionaryImports',
+            )
+            .sort();
+          const tx = db.transaction(names, 'readonly');
+          const out: Record<string, unknown[]> = {};
+          for (const s of names) {
+            const r = tx.objectStore(s).getAll();
+            r.onsuccess = () => {
+              out[s] = r.result;
+            };
+          }
+          tx.oncomplete = () => {
+            db.close();
+            resolve(out);
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        };
+      });
+    });
+  }
+
+  try {
+    await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+    await openShell(page, pages);
+    // Assert runtime genuinely hit History API fallback path (Navigation API unavailable)
+    const hasNavApi = await page.evaluate(() => Boolean((window as unknown as { navigation?: unknown }).navigation));
+    expect(hasNavApi).toBe(false);
+
+    await page.goto(pages.url + '#/');
+    await createBook(page);
+    const baseline16 = await readAll16Stores(page);
+    expect(Object.keys(baseline16)).toHaveLength(16);
+    const bookA = (baseline16.user4_wordbooks as Array<{ id: string; name: string }>)[0]!;
+    const importHash = `#/books/${bookA.id}/import`;
+    const importUrl = pages.url + importHash;
+    const guardDialog = page.getByRole('dialog', { name: '尚有未导入的内容' });
+
+    // A-18: Empty draft navigates freely without confirmation
+    await page.goto(pages.url + '#/books');
+    await page.getByRole('button', { name: '导入单词' }).click();
+    await expect(page).toHaveURL(importUrl);
+    await page.goBack();
+    await expect(page).toHaveURL(pages.url + '#/books');
+    await expect(guardDialog).toHaveCount(0);
+
+    // A-1 & A-2: 5 consecutive rounds of rapid double-back on History API fallback (no unload to about:blank!)
+    await page.goto(pages.url + '#/');
+    await page.goto(pages.url + '#/books');
+    await page.getByRole('button', { name: '导入单词' }).click();
+    await expect(page).toHaveURL(importUrl);
+    await page.evaluate(() => {
+      (window as unknown as { __wfDocToken: string }).__wfDocToken = 'doc-alive-a1';
+    });
+    await page.getByLabel('单词', { exact: true }).fill('fallback-doubleback');
+    for (let r = 1; r <= 5; r++) {
+      await page.evaluate(() => {
+        window.history.back();
+        window.history.back();
+      });
+      await expect(guardDialog).toBeVisible();
+      await expect(page).toHaveURL(importUrl);
+      await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+      await expect(guardDialog).toHaveCount(0);
+      await expect(page).toHaveURL(importUrl);
+      await expect(page.getByLabel('单词', { exact: true })).toHaveValue('fallback-doubleback');
+      expect(await page.evaluate(() => (window as unknown as { __wfDocToken?: string }).__wfDocToken)).toBe('doc-alive-a1');
+    }
+    // Leave cleanly before building the A-3..A-6 stack
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+    await expect(page).toHaveURL(pages.url + '#/books');
+
+    // A-3 (triple back), A-4 (back->forward->back), A-5 (go(-2)/go(-3)), A-6 (go(2)/go(3)), A-13 (forward destination preserved!)
+    await page.goto(pages.url + '#/');
+    await page.goto(pages.url + '#/statistics');
+    await page.goto(pages.url + '#/books');
+    await page.getByRole('button', { name: '导入单词' }).click();
+    await expect(page).toHaveURL(importUrl);
+    // Push two forward destinations (#/settings, #/search) then goBack(2) so import is non-tail!
+    await page.goto(pages.url + '#/settings');
+    await page.goto(pages.url + '#/search');
+    await page.evaluate(() => window.history.go(-2));
+    await expect(page).toHaveURL(importUrl);
+    await page.getByLabel('单词', { exact: true }).fill('same-session-tape');
+    const tapeLenBefore = await page.evaluate(() => window.history.length);
+
+    // Triple back (A-3)
+    await page.evaluate(() => {
+      window.history.back();
+      window.history.back();
+      window.history.back();
+    });
+    await expect(guardDialog).toBeVisible();
+    await expect(page).toHaveURL(importUrl);
+    await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(guardDialog).toHaveCount(0);
+
+    // Back -> Forward -> Back (A-4)
+    await page.evaluate(() => {
+      window.history.back();
+      window.history.forward();
+      window.history.back();
+    });
+    await expect(guardDialog).toBeVisible();
+    await expect(page).toHaveURL(importUrl);
+    await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(guardDialog).toHaveCount(0);
+
+    // go(-2), go(-3), go(2) (A-5 & A-6)
+    for (const step of [-2, -3, 2]) {
+      await page.evaluate((d) => window.history.go(d), step);
+      await expect(guardDialog).toBeVisible();
+      await expect(page).toHaveURL(importUrl);
+      await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+      await expect(guardDialog).toHaveCount(0);
+    }
+
+    // A-15: 10 consecutive cancel rounds keep history.length & draft identical!
+    for (let i = 0; i < 10; i++) {
+      await page.goBack();
+      await expect(guardDialog).toBeVisible();
+      await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+      await expect(guardDialog).toHaveCount(0);
+    }
+    expect(await page.evaluate(() => window.history.length)).toBe(tapeLenBefore);
+
+    // A-13: Confirm Forward ACTUALLY reaches preserved forward destination #/settings!
+    await page.goForward();
+    await expect(guardDialog).toBeVisible();
+    await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+    await expect(page).toHaveURL(pages.url + '#/settings');
+
+    // A-7 & A-9 & A-10 & A-11 & A-12: Unproven pre-reload unindexed entries right next to about:blank ->
+    // go(-3) MUST NOT cross-document unload to about:blank, zero blind history.go calls, draft & custom state preserved!
+    await page.evaluate((impHash) => {
+      window.history.replaceState({ tag: 'u0-adjacent-blank' }, '', '#/');
+      window.history.pushState({ tag: 'u1' }, '', '#/statistics');
+      window.history.pushState({ tag: 'u2' }, '', '#/search');
+      window.history.pushState({ tag: 'u3', customKeep: 'stay-intact' }, '', impHash);
+      window.history.pushState({ tag: 'u4' }, '', '#/settings');
+    }, importHash);
+    await page.goBack();
+    await page.reload();
+    await expect(page).toHaveURL(importUrl);
+    await page.evaluate(() => {
+      (window as unknown as { __wfDocToken: string }).__wfDocToken = 'doc-alive-a7';
+      (window as unknown as { __e2eGoCalls: number[] }).__e2eGoCalls.length = 0;
+    });
+    await page.getByLabel('单词', { exact: true }).fill('never-unload-a7');
+
+    // Trigger go(-3) onto unproven u0 (directly adjacent to about:blank!)
+    await page.evaluate(() => window.history.go(-3));
+    await expect(guardDialog).toBeVisible();
+    await expect(page).toHaveURL(importUrl);
+    // Guard must NOT issue any blind history.go() calls on unproven entries (only our own -3 call recorded!)
+    const goCallsA7 = await page.evaluate(() => [...(window as unknown as { __e2eGoCalls: number[] }).__e2eGoCalls]);
+    expect(goCallsA7).toEqual([-3]);
+    expect(await page.evaluate(() => (window as unknown as { __wfDocToken?: string }).__wfDocToken)).toBe('doc-alive-a7');
+    await expect(page.getByLabel('单词', { exact: true })).toHaveValue('never-unload-a7');
+    // Verify no draft content leaked into history.state / localStorage / sessionStorage
+    const leakCheck = await page.evaluate(() => ({
+      stateJson: JSON.stringify(window.history.state),
+      localLen: window.localStorage.length,
+      sessionLen: window.sessionStorage.length,
+    }));
+    expect(leakCheck.stateJson).not.toContain('never-unload-a7');
+    expect(leakCheck.localLen).toBe(0);
+    expect(leakCheck.sessionLen).toBe(0);
+
+    // Cancel keeps draft & repeating Back keeps history.length bounded!
+    await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(guardDialog).toHaveCount(0);
+    const lenAfterConservative = await page.evaluate(() => window.history.length);
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(guardDialog).toHaveCount(0);
+    expect(await page.evaluate(() => window.history.length)).toBe(lenAfterConservative);
+
+    // Confirm leave reaches u0 (#/) with custom tag 'u0-adjacent-blank' intact!
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+    await expect(page).toHaveURL(pages.url + '#/');
+    expect(await page.evaluate(() => (window.history.state as { tag?: string } | null)?.tag)).toBe('u0-adjacent-blank');
+
+    // A-16: File draft + CSV parsing options preserved under History-only fallback
+    await page.goto(pages.url + '#/books');
+    await page.getByRole('button', { name: '导入单词' }).click();
+    await page.getByRole('radio', { name: '文件' }).click();
+    await page.getByLabel('选择导入文件').setInputFiles({
+      name: 'fallback.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from('ColA;ColB\nabandon;apple\n', 'utf8'),
+    });
+    await expect(page.getByText('fallback.csv')).toBeVisible();
+    await page.getByLabel('文件编码').selectOption('gb18030');
+    await page.getByRole('radio', { name: '分号' }).click();
+    await page.getByRole('radio', { name: '首行是表头' }).click();
+    await page.getByRole('radio', { name: 'ColB' }).click();
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(page.getByText('fallback.csv')).toBeVisible();
+    await expect(page.getByLabel('文件编码')).toHaveValue('gb18030');
+    await expect(page.getByRole('radio', { name: '分号' })).toHaveAttribute('aria-checked', 'true');
+    await page.goBack();
+    await expect(guardDialog).toBeVisible();
+    await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+    await expect(page).toHaveURL(pages.url + '#/books');
+
+    // A-8: Independent external HTTP origin directly behind SPA -> Back onto unproven pre-reload entry MUST NOT unload to external origin!
+    const extPage = await context.newPage();
+    extPage.on('pageerror', (err) => pageErrors.push(err.message));
+    await extPage.goto(externalUrl);
+    expect(externalHits).toBe(1);
+    await extPage.goto(pages.url + '#/books');
+    await expect(extPage.getByRole('button', { name: '导入单词' })).toBeVisible();
+    await extPage.getByRole('button', { name: '导入单词' }).click();
+    await expect(extPage).toHaveURL(importUrl);
+    await extPage.reload(); // makes #/books pre-reload & unproven right next to externalUrl!
+    await expect(extPage.getByLabel('单词', { exact: true })).toBeVisible();
+    await extPage.evaluate(() => {
+      (window as unknown as { __wfDocToken: string }).__wfDocToken = 'doc-alive-a8';
+    });
+    await extPage.getByLabel('单词', { exact: true }).fill('external-adjacent-draft');
+    await extPage.goBack();
+    const extDialog = extPage.getByRole('dialog', { name: '尚有未导入的内容' });
+    await expect(extDialog).toBeVisible();
+    await expect(extPage).toHaveURL(importUrl);
+    expect(externalHits).toBe(1); // External server was NEVER hit again!
+    expect(await extPage.evaluate(() => (window as unknown as { __wfDocToken?: string }).__wfDocToken)).toBe('doc-alive-a8');
+    await expect(extPage.getByLabel('单词', { exact: true })).toHaveValue('external-adjacent-draft');
+    await extDialog.getByRole('button', { name: '继续编辑' }).click();
+    await expect(extDialog).toHaveCount(0);
+    await extPage.close();
+
+    // A-17: Non-import pages normal Back/Forward after leaving
+    await page.goto(pages.url + '#/settings');
+    await page.goto(pages.url + '#/statistics');
+    await page.goBack();
+    await expect(page).toHaveURL(pages.url + '#/settings');
+    await page.goForward();
+    await expect(page).toHaveURL(pages.url + '#/statistics');
+
+    // Exact 16-store parity (zero extra writes!)
+    expect(await readAll16Stores(page)).toEqual(baseline16);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await context.close();
+    externalServer.close();
+  }
+});
+
+test('PR #33 第二轮确认离开失败后保护恢复专项 (REVERIFY-P3-1, B-1..B-7): 异步 reject / 同步 throw / 目标 key 消失均恢复保护且零未捕获拒绝', async ({ page, pages }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+  await openShell(page, pages);
+  const hasNavApi = await page.evaluate(() => {
+    const nav = (window as unknown as { navigation?: { traverseTo?: unknown; entries?: unknown; currentEntry?: unknown } }).navigation;
+    return Boolean(nav && typeof nav.traverseTo === 'function' && typeof nav.entries === 'function' && nav.currentEntry);
+  });
+  expect(hasNavApi).toBe(true);
+
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+  const baseline = await readLearningData(page);
+  const bookA = (baseline.stores.wordbooks as Array<{ id: string; name: string }>)[0]!;
+  const importUrl = pages.url + `#/books/${bookA.id}/import`;
+  const guardDialog = page.getByRole('dialog', { name: '尚有未导入的内容' });
+
+  await page.setViewportSize({ width: 1180, height: 820 });
+  await page.goto(pages.url + '#/books');
+  await page.getByRole('button', { name: '导入单词' }).click();
+  await expect(page).toHaveURL(importUrl);
+  await page.getByLabel('单词', { exact: true }).fill('leave-fail-recovery');
+
+  // B-1: Async reject on traverseTo -> stays on importUrl, zero pageerror, beforeunload & next Back/Link protected!
+  await page.goBack();
+  await expect(guardDialog).toBeVisible();
+  await expect(page).toHaveURL(importUrl);
+
+  await page.evaluate(() => {
+    const nav = (window as unknown as { navigation: { traverseTo: (k: string) => unknown } }).navigation;
+    const orig = nav.traverseTo.bind(nav);
+    let mode = 'reject';
+    (window as unknown as { __setNavMode: (m: string) => void }).__setNavMode = (m: string) => {
+      mode = m;
+    };
+    nav.traverseTo = function (key: string) {
+      if (mode === 'reject') {
+        mode = 'normal';
+        return {
+          committed: Promise.reject(new DOMException('Superseded', 'AbortError')),
+          finished: Promise.reject(new DOMException('Superseded', 'AbortError')),
+        };
+      }
+      if (mode === 'throw') {
+        mode = 'normal';
+        throw new DOMException('Sync failed', 'InvalidStateError');
+      }
+      return orig(key);
+    };
+  });
+
+  await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+  await expect(guardDialog).toHaveCount(0);
+  await expect(page).toHaveURL(importUrl);
+  await expect(page.getByLabel('单词', { exact: true })).toHaveValue('leave-fail-recovery');
+
+  // B-6: Verify beforeunload was re-attached after failed leave!
+  const beforeUnloadPrevented = await page.evaluate(() => {
+    const ev = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(beforeUnloadPrevented).toBe(true);
+
+  // B-5: Immediately clicking an in-app nav link MUST be guarded!
+  await page.getByRole('link', { name: '统计' }).click();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+
+  // B-4 & B-2 & B-7: Immediately pressing Back -> guarded; 2nd failure (sync throw) -> still guarded; 3rd succeeds!
+  await page.goBack();
+  await expect(guardDialog).toBeVisible();
+  await expect(page).toHaveURL(importUrl);
+  await page.evaluate(() => (window as unknown as { __setNavMode: (m: string) => void }).__setNavMode('throw'));
+  await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+  await expect(guardDialog).toHaveCount(0);
+  await expect(page).toHaveURL(importUrl);
+
+  // 3rd attempt succeeds cleanly to #/books!
+  await page.goBack();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+  await expect(page).toHaveURL(pages.url + '#/books');
+  await expect(guardDialog).toHaveCount(0);
+
   expect(await readLearningData(page)).toEqual(baseline);
   expect(pageErrors).toEqual([]);
 });
