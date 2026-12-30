@@ -779,4 +779,259 @@ describe('8D-3a-Fix-1 导入草稿离页确认回归 (IG-1..IG-30)', () => {
     expect(m.path()).toBe('/books');
     expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
   });
+
+  it('B-1..B-12 (REVERIFY-P3-1): traverseTo 异步 reject / 同步 throw / key 消失 / 连续两次失败后第三次离开 / 迟到失败隔离 / 清空与恢复终态及监听器零泄漏', async () => {
+    const user = userEvent.setup();
+    const book = await books.createWordbook('离页失败恢复本');
+    const pathA = bookImportPath(book.id);
+    const before = await snapshotAll16();
+
+    // Build a deterministic Navigation API double to exercise all B-1..B-12 edge cases precisely.
+    type FakeEntry = { key: string; index: number; url: string | null };
+    const entries: FakeEntry[] = [
+      { key: 'k-books', index: 0, url: 'http://localhost/#/books' },
+      { key: 'k-import', index: 1, url: `http://localhost/#${pathA}` },
+    ];
+    let currentEntry: FakeEntry = entries[1];
+    type TraverseHandler = (key: string) => { committed?: Promise<unknown>; finished?: Promise<unknown> };
+    let nextTraverse: TraverseHandler = (key) => {
+      const target = entries.find((e) => e.key === key);
+      if (target) {
+        currentEntry = target;
+        window.location.hash = target.url ? new URL(target.url).hash : '#/';
+        window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
+      }
+      return { committed: Promise.resolve(), finished: Promise.resolve() };
+    };
+    const traverseCalls: string[] = [];
+
+    const origNavDescriptor = Object.getOwnPropertyDescriptor(window, 'navigation');
+    Object.defineProperty(window, 'navigation', {
+      configurable: true,
+      writable: true,
+      value: {
+        get currentEntry() {
+          return currentEntry;
+        },
+        entries: () => [...entries],
+        traverseTo: (key: string) => {
+          traverseCalls.push(key);
+          return nextTraverse(key);
+        },
+      },
+    });
+
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+
+    const countActiveBeforeUnload = () => {
+      const adds = addSpy.mock.calls.filter(([t]) => t === 'beforeunload').length;
+      const removes = removeSpy.mock.calls.filter(([t]) => t === 'beforeunload').length;
+      return adds - removes;
+    };
+
+    try {
+      window.location.hash = `#${pathA}`;
+      const m = await mountImport(['/books', pathA], true); // StrictMode (B-12)
+      await screen.findByRole('button', { name: '选择目标单词本，当前为 离页失败恢复本' });
+      fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'apple' } });
+      expect(countActiveBeforeUnload()).toBe(1);
+
+      const triggerPopToBooks = () => {
+        currentEntry = entries[0];
+        window.location.hash = '#/books';
+        act(() => {
+          window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
+        });
+      };
+
+      // B-1: Async reject on traverseTo(targetKey) -> stays on import page -> guard & beforeunload restored!
+      triggerPopToBooks();
+      const dlg1 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+      expect(currentEntry.key).toBe('k-import');
+
+      const reject1 = deferred<void>();
+      const origHandler = nextTraverse;
+      nextTraverse = () => ({
+        committed: Promise.reject(new DOMException('Superseded', 'AbortError')),
+        finished: reject1.promise.then(() => {
+          throw new DOMException('Superseded', 'AbortError');
+        }),
+      });
+
+      // B-11: Double confirm in same event loop calls traverseTo only ONCE!
+      const leaveBtn1 = within(dlg1).getByRole('button', { name: '放弃并离开' });
+      const callsBeforeB1 = traverseCalls.length;
+      act(() => {
+        fireEvent.click(leaveBtn1);
+        fireEvent.click(leaveBtn1);
+      });
+      expect(traverseCalls.length - callsBeforeB1).toBe(1);
+      expect(countActiveBeforeUnload()).toBe(0);
+
+      await act(async () => {
+        reject1.resolve();
+        await Promise.resolve();
+      });
+      // B-6: beforeunload re-attached cleanly (exactly 1 active, zero duplicates!)
+      await waitFor(() => expect(countActiveBeforeUnload()).toBe(1));
+      expect(m.path()).toBe(pathA);
+
+      // B-5: Immediately clicking an in-app link MUST be guarded!
+      await user.click(screen.getByRole('link', { name: '统计' }));
+      const dlgLink = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+      await user.click(within(dlgLink).getByRole('button', { name: '继续编辑' }));
+      expect(m.path()).toBe(pathA);
+
+      // B-4 & B-2 & B-7: Immediately pressing Back -> guarded; 2nd failure via sync throw -> still guarded; 3rd succeeds!
+      nextTraverse = origHandler;
+      triggerPopToBooks();
+      const dlg2 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+      nextTraverse = () => {
+        throw new DOMException('Sync boom', 'InvalidStateError');
+      };
+      await user.click(within(dlg2).getByRole('button', { name: '放弃并离开' }));
+      await waitFor(() => expect(countActiveBeforeUnload()).toBe(1));
+      expect(m.path()).toBe(pathA);
+
+      // 3rd attempt: restore normal handler -> confirm leaves cleanly!
+      nextTraverse = origHandler;
+      triggerPopToBooks();
+      const dlg3 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+      await user.click(within(dlg3).getByRole('button', { name: '放弃并离开' }));
+      expect(currentEntry.key).toBe('k-books');
+      expect(countActiveBeforeUnload()).toBe(0);
+      cleanup();
+
+      // B-3: Target key vanished from navigation.entries() -> falls back to navigating to targetHash cleanly!
+      currentEntry = entries[1];
+      window.location.hash = `#${pathA}`;
+      const m3 = await mountImport(['/books', pathA]);
+      await screen.findByRole('button', { name: '选择目标单词本，当前为 离页失败恢复本' });
+      fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'banana' } });
+      triggerPopToBooks();
+      const dlgB3 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+      // Evict 'k-books' before user clicks confirm!
+      const savedBooksEntry = entries.shift()!;
+      await user.click(within(dlgB3).getByRole('button', { name: '放弃并离开' }));
+      await waitFor(() => expect(m3.path()).toBe('/books'));
+      expect(countActiveBeforeUnload()).toBe(0);
+      entries.unshift(savedBooksEntry);
+      cleanup();
+
+      // B-8 & B-9: Late reject from an old attempt settling AFTER a new navigation succeeded & A->B->A re-entry MUST NOT pollute!
+      currentEntry = entries[1];
+      window.location.hash = `#${pathA}`;
+      const m8 = await mountImport(['/books', pathA]);
+      await screen.findByRole('button', { name: '选择目标单词本，当前为 离页失败恢复本' });
+      fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'old-draft' } });
+      triggerPopToBooks();
+      const dlgB8 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+      const lateReject = deferred<void>();
+      nextTraverse = () => ({
+        committed: Promise.resolve(),
+        finished: lateReject.promise.then(() => {
+          throw new DOMException('Late superseded reject', 'AbortError');
+        }),
+      });
+      await user.click(within(dlgB8).getByRole('button', { name: '放弃并离开' }));
+      // Navigate away cleanly to /search, then re-enter import page (A->B->A) with a fresh draft
+      nextTraverse = origHandler;
+      await m8.go('/search');
+      expect(m8.path()).toBe('/search');
+      await m8.go(pathA);
+      await screen.findByRole('button', { name: '选择目标单词本，当前为 离页失败恢复本' });
+      fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'fresh-draft' } });
+      // Now settle the stale rejection from the earlier mount!
+      await act(async () => {
+        lateReject.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+      expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('fresh-draft');
+      expect(countActiveBeforeUnload()).toBe(1);
+
+      // B-10: Clearing draft while a reject is pending MUST NOT re-attach beforeunload!
+      triggerPopToBooks();
+      const dlgB10 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+      const rejectB10 = deferred<void>();
+      nextTraverse = () => ({
+        committed: Promise.resolve(),
+        finished: rejectB10.promise.then(() => {
+          throw new DOMException('Reject after clear', 'AbortError');
+        }),
+      });
+      await user.click(within(dlgB10).getByRole('button', { name: '放弃并离开' }));
+      fireEvent.change(screen.getByLabelText('单词'), { target: { value: '' } });
+      await act(async () => {
+        rejectB10.resolve();
+        await Promise.resolve();
+      });
+      expect(countActiveBeforeUnload()).toBe(0);
+      await m8.go('/search');
+      expect(m8.path()).toBe('/search');
+      expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+
+      // B-12: Unmount leaves zero leaked beforeunload listeners & zero DB writes across all 16 stores!
+      cleanup();
+      expect(countActiveBeforeUnload()).toBe(0);
+      expect(await snapshotAll16()).toEqual(before);
+    } finally {
+      if (origNavDescriptor) {
+        Object.defineProperty(window, 'navigation', origNavDescriptor);
+      } else {
+        Reflect.deleteProperty(window, 'navigation');
+      }
+    }
+  });
+
+  it('A-14: 无 Navigation API 时慢/丢弃的 history.go 与 deadman watchdog 交错绝不触发盲目探测且恢复一致性', async () => {
+    const book = await books.createWordbook('看门狗本');
+    const pathA = bookImportPath(book.id);
+    const before = await snapshotAll16();
+
+    window.location.hash = `#${pathA}`;
+    const m = await mountImport(['/books', pathA]);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 看门狗本' });
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'slow-watchdog' } });
+
+    const guardState = window.history.state as { __wfNav?: { sid: string; slot: number } } | null;
+    expect(guardState?.__wfNav).toBeDefined();
+    const { sid, slot } = guardState!.__wfNav!;
+
+    // Intercept history.go so it simulates a stalled/slow browser traversal without firing popstate
+    const goCalls: number[] = [];
+    const goSpy = vi.spyOn(window.history, 'go').mockImplementation((delta?: number) => {
+      goCalls.push(delta ?? 0);
+    });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      // Simulate browser moving back to a proven same-session previous slot (slot - 1) via native prototype
+      History.prototype.replaceState.call(window.history, { __wfNav: { sid, slot: slot - 1 } }, '', '#/books');
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
+      });
+      expect(screen.getByRole('dialog', { name: '尚有未导入的内容' })).toBeTruthy();
+      expect(goCalls).toEqual([1]); // ONLY the single proven +1 return call!
+
+      // Advance past deadman watchdog -> exits via conservative pushState, ZERO blind negative/positive probes!
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(goCalls).toEqual([1]); // Still ZERO extra blind history.go calls!
+      expect(window.location.hash).toBe(`#${pathA}`);
+      expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('slow-watchdog');
+
+      // Cancel dialog -> stays consistent & next navigation still guarded!
+      fireEvent.click(screen.getByRole('button', { name: '继续编辑' }));
+      expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+      await m.go('/search');
+      expect(screen.getByRole('dialog', { name: '尚有未导入的内容' })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+      goSpy.mockRestore();
+    }
+    expect(await snapshotAll16()).toEqual(before);
+  });
 });
