@@ -13,7 +13,7 @@
 | FSRS 状态 | `FsrsMemoryState`、`FsrsCardState` |
 | 背诵 | `RecallRating`、`RecallCard`、`RecallTask`、`RecallReview` |
 | 拼写 | `SpellingRating`、`SpellingStatus`、`SpellingCard`、`SpellingReview`、`SpellingTrainingOptions`、`SpellingCheckpoint`、`SpellingSubmission`、`SpellingRoundReview`、`SpellingRoundAnsweredItem`、`SpellingRoundMistakeItem`、`SpellingResetSource`、`SpellingResetRequest`、`SpellingResetAffectedWordbook`、`SpellingResetActiveSessionImpact`、`SpellingResetPreview`、`ConfirmSpellingResetInput`、`SpellingResetResult` |
-| 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`（拼写分支支持 `status: 'abandoned'` 与 `abandonedAt`）、`LearningScope`、`SpellingMode` |
+| 每日计划与会话 | `DailyTargets`、`DailyPlan`、`LearningSession`（拼写分支支持 `status: 'abandoned'` 与 `abandonedAt`）、`LearningScope`、`SpellingMode`、`DefaultDailyPlanSnapshot`、`SaveDefaultDailyPlanInput`、`SaveDefaultDailyPlanResult`、`DefaultDailyPlanErrorCode`（`src/services/default-daily-plan.ts`） |
 | 未完成轮次管理 | `SessionAbandonKind`、`SessionAbandonErrorCode`、`UnfinishedSpellingAvailability`、`UnfinishedConsolidationAvailability`、`UnfinishedSpellingSessionItem`、`UnfinishedSpellingSessionList`、`UnfinishedConsolidationSessionItem`、`UnfinishedConsolidationSessionList`、`AbandonSessionPreviewRequest`、`AbandonSessionPreview`、`ConfirmAbandonSessionInput`、`AbandonSessionResult`（`src/types/session-abandon.ts`） |
 | 设置 | `AppSettings` |
 | 完整备份与恢复 | `BackupTables`、`BackupPreview`、`BackupFile`、`ValidatedBackup`、`RestorePreparation`、`RestoreResult`（`src/types/backup.ts`） |
@@ -303,7 +303,7 @@ createImportDraftPreviewService(database: WordFlowDatabase): { previewImportDraf
 - 精确词典/自定义词与最终 `[wordbookId+wordId]` 目标归属核对在 `<= 32` 时直查、更大规模按 `4,096` 分页仅键读取；未精确命中的大小写候选阶段在规范化索引（`[version+normalizedWord]`、`normalizedWord`）及 6 张引用表（`wordbookMembers.wordId`、`wordNotes`、`recallCards`、`spellingCards`、`recallReviews.[wordId+reviewedAt]`、`spellingReviews.[wordId+reviewedAt]`）上按字符分类（ASCII 与非 ASCII 各自独立扫描，混合输入时单表最多同时运行 ASCII 与非 ASCII 两条扫描路径）执行自适应跳扫与有界批读：
   - ASCII 目标使用 `O(L)` 大小写字典树（`nextAsciiCasingInTrie`，单步与未决目标数 `K` 无关）驱动的仅键跳扫游标跳过无关键与重复行；当连续命中 `>= 6`、累计命中 `>= 10` 或游标步数达 `30` 时切换至字典树引导的有界批读（`1,024`–`2,048` 行/批，每批末尾通过 `nextAsciiCasingInTrie` 跳过剩余重复行与无关间隙，命中稀疏时切回游标）。其中词典、自定义词、成员、笔记与双卡均使用 100% 仅键 `getAllKeys`（绝不反序列化笔记正文、词典正文或卡片正文）；`recallReviews`/`spellingReviews` 在未命中与稀疏场景保持 100% 仅键 `openKeyCursor`，仅在触发高命中批读阈值后受限于 IndexedDB 复合索引 `getAllKeys` 仅返回 UUID 主键，按紧界范围分页读取并仅提取 `wordId` 字段（不访问、不缓存、不返回 `submission.answer` 等业务正文）。
   - 非 ASCII 目标使用严格半开 UTF-16 前缀上界 `[lower, upper)`（由共享纯模块 `src/lib/prefix-ranges.ts` 提供，全 `0xFFFF` 前缀退化为无上界 `lowerBound`），并与正式候选查询 `src/services/dictionary-data.ts`（`readWordCandidates`，服务于 `importWords` 与 `lookupWord`）统一区间完整性，在普通索引与 `[wordId+reviewedAt]` 复合索引上完整覆盖单字符后紧跟 `U+FFFF`（如 `A\uFFFFb`、`A\uFFFF`）、连续 `U+FFFF`、`U+FFFE` 与增补平面代理对；预览游标步数达 `24` 后切换有界批读。
-  - 事务所有权、冷启动与取消语义：入口在任何异步准备前先行检测 `Dexie.currentTransaction`；若处于活跃外层事务（含冷启动首次非 ASCII 查词或共享异步 Unicode 准备尚在途）则同步构建/复用首字符映射（`prepareCaseKeySearchSync`，零计时器让出，避免外层原生 `IDBTransaction` 提前自动提交导致部分落盘），独立调用继续使用分段异步且支持按调用方独立取消的 `prepareCaseKeySearch`。独立只读预览在 `signal` 触发时直接调用 `tx.abort()` 并于每步游标与批次边界立即停扫释放读锁（抛出 `AbortError`）；若嵌套在兼容的外层写事务（如 `runDataWrite`）或外层只读事务内，内部绝不调用 `tx.abort()` 且不让子事务异常向上触发父事务中止——外层捕获取消异常后可继续写入并正常提交，未捕获或外层主动抛出仍完整回滚，不兼容外层事务保留 Dexie 原有错误行为。异常优先级严格保持：`DataGenerationError('generation-unavailable')` > `DataGenerationError('generation-changed')` > 已确定的业务或非取消数据库读错误（如 `WordbookError`、`WordImportError`、原生 `DataError`）> 取消异常（仅在 `signal.aborted` 且底层错误属取消派生 `AbortError`/`TransactionInactiveError`/`InvalidStateError` 时规整为 `AbortError`）。非数组输入、非法代次或控制字符返回 `WordImportError('invalid-input')`，空白项计入 `ignoredInputCount`。
+  - 事务所有权、冷启动与取消语义：入口在任何异步准备前先行检测 `Dexie.currentTransaction`；若处于活跃外层事务（含冷启动首次非 ASCII 查词或共享异步 Unicode 准备尚在途）则同步构建/复用首字符映射（`prepareCaseKeySearchSync`，零计时器让出，避免外层原生 `IDBTransaction` 提前自动提交导致部分落盘），独立调用继续使用分段异步且支持按调用方独立取消的 `prepareCaseKeySearch`。独立只读预览在 `signal` 触发时直接调用 `tx.abort()` 并于每步游标与批次边界立即停扫释放读锁（抛出 `AbortError`）；若嵌套在兼容的外层写事务（如 `runDataWrite`）或外层只读事务内，内部绝不调用 `tx.abort()` 且不让子事务异常向上触发父事务中止——外层捕获取消异常后可继续写入并正常提交，未捕获或外层主动抛出仍完整回滚，不兼容外层事务保留 Dexie 原有错误行为。并行扫描阶段采用联动内部中止与受控 `allSettled` 跟踪：任一扫描任务抛出非取消真实错误时立即中止同批其余扫描并锁定首个真实错误，确保并行后发扫描（如 `recallReviews`、`spellingReviews`）的原生 `DataError` 绝不被同轮次晚到微任务 `signal.abort()` 或前置任务取消覆盖。异常优先级严格保持：`DataGenerationError('generation-unavailable')` > `DataGenerationError('generation-changed')` > 已确定的业务或非取消数据库读错误（如 `WordbookError`、`WordImportError`、原生 `DataError`）> 取消异常（仅在 `signal.aborted` 且底层错误属取消派生 `AbortError`/`TransactionInactiveError`/`InvalidStateError` 时规整为 `AbortError`）。非数组输入、非法代次或控制字符返回 `WordImportError('invalid-input')`，空白项计入 `ignoredInputCount`。
 - 复杂度说明：设未决 ASCII 规范化键数为 `K`、最大词长为 `L`、单表不同 `WordId` 数为 `D`、游标实际返回键数为 `R`。ASCII 字典树构造为 `O(sum(len))`，单次后继计算为 `O(L * log(branching))`（不再随 `K` 退化为 `O(R·K·L)`）。单表实际工作量取决于数据分布：在未命中/稀疏场景保持少量 B-tree 跳转；在极端多大小写变体（如单词 `1,023` 种变体）或同前缀非 ASCII 密集桶（如 `1,024` 个无关键）最坏情况下，所有命中或前缀区间内记录仍须按既有契约完整核对，不再作出未经证明的 `O(min(2K, D))` 通用上界宣称。
 - 计数与正式 `importWords` 保持精确对应：`validInputCount === counts.total`、`addableCount === counts.added`、`matchedAddableCount === counts.matched`、`unmatchedAddableCount === counts.unmatched`、`duplicateInputCount === counts.duplicate`、`ambiguousInputCount === counts.ambiguous`；同时提供去重目标维度的 `uniqueTargetCount`、`existingCount` 与 `ambiguousUniqueCount`（按清洗后输入去重）供界面预览。
 
@@ -354,6 +354,58 @@ subscribeSettings(next: (settings: AppSettings) => void, error: (reason: unknown
 const { theme, pronunciation } = await getSettings()
 const updated = await updateSettings({ theme: 'dark', pronunciation: 'en-US' }, generation)
 ```
+
+### 每日默认计划（原子保存）
+
+从 `src/services/default-daily-plan.ts` 导入。
+
+```ts
+const systemDefaultDailyTargets: Readonly<DailyTargets> // { newWordTarget: 20, reviewTarget: 100, spellingTarget: 0 }
+
+type DefaultDailyPlanErrorCode =
+  | 'invalid-input'
+  | 'study-date-changed'
+  | 'default-targets-changed'
+  | 'today-plan-changed'
+
+class DefaultDailyPlanError extends Error {
+  readonly code: DefaultDailyPlanErrorCode
+}
+
+interface DefaultDailyPlanSnapshot {
+  studyDate: StudyDate
+  generation: DataGeneration
+  defaultTargets: DailyTargets | null
+  effectiveDefaultTargets: DailyTargets
+  todayTargets: DailyTargets
+  hasTodayOverride: boolean
+}
+
+interface SaveDefaultDailyPlanInput {
+  defaultTargets: DailyTargets | null
+  applyToToday: boolean
+  expectedStudyDate: StudyDate
+  expectedDefaultTargets?: DailyTargets | null
+  expectedTodayTargets?: DailyTargets
+}
+
+interface SaveDefaultDailyPlanResult extends DefaultDailyPlanSnapshot {
+  changedDefault: boolean
+  changedToday: boolean
+  preservedTodayOverride: boolean
+}
+
+getDefaultDailyPlan(): Promise<DefaultDailyPlanSnapshot>
+saveDefaultDailyPlan(input: SaveDefaultDailyPlanInput, generation?: DataGeneration): Promise<SaveDefaultDailyPlanResult>
+createDefaultDailyPlanService(database: WordFlowDatabase, clock?: () => Date): { getDefaultDailyPlan; saveDefaultDailyPlan }
+```
+
+- `getDefaultDailyPlan` 在单个只读事务（`runtimeState`、`settings`、`dailyPlans`）内采样一次 `clock()` 并读取持久代次、自定义默认目标（`null` 表示使用系统默认 `20 / 100 / 0`）与当日有效计划及是否存在独立当日记录，纯只读零写入。
+- `saveDefaultDailyPlan` 使用 `trackAppWrite` 与单一 `runDataWrite` 事务（锁定 `settings` 与 `dailyPlans`，绝不嵌套串联 `updateSettings` 与 `updateDailyRecallPlan`），保证默认目标与今日计划原子提交或完整回滚：
+  - `defaultTargets: null` 表示恢复系统默认值（持久化为 `settings.defaultDailyTargets = null`，不新增数据库字段）。
+  - `applyToToday: false`：仅更新今后默认目标；若今天已有独立 `dailyPlans` 记录则原样保留（含他页最新今日计划），若今天尚无 `dailyPlans` 记录且默认有效值发生变化，则在同事务内落库保留今天原有有效目标，杜绝修改默认值导致今天计划被动改变；若无有效变化则零写入且不创建多余 `dailyPlans` 记录。
+  - `applyToToday: true`：在同一写事务内同时提交新的默认目标与今天的三个计划字段，完整保留既有评分、已完成量、学习时长与学习卡，不清空其他学习日记录。
+  - 并发与跨日保护：优先执行 `runDataWrite` 代次校验（`generation-unavailable` / `generation-changed`），随后校验学习日（`study-date-changed`）、持久化默认目标并发变更（`default-targets-changed`）及 `applyToToday: true` 时的今日计划并发变更（`today-plan-changed`）。
 
 ## 完整备份与恢复
 

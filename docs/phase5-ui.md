@@ -1395,3 +1395,46 @@ SR-6/7/8 五轮各 1 项通过，耗时依次 6.6、6.6、11.3、6.6、6.6 秒�
 - **默认并行全量 `npm test` 连续五轮**：82 文件 **748/748** 全部一次通过（较 `4b7b6cb` 740 项净增 8 项，0 失败、0 跳过），五轮耗时 `17.27s`、`17.34s`、`17.75s`、`17.72s`、`17.78s`。
 - **构建与普通 E2E**：`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项）通过；`npm run test:e2e`（WebKit + Edge 全量 38,243 词典）**6/6 通过**（`1.8m`）。
 - **双端生产 PWA（Chromium + WebKit）**：4 套联合（`import-draft-recovery.spec.ts`、`pwa-audit.spec.ts`、`wordbook-refinement.spec.ts`、`study-readonly-interfaces.spec.ts`）原有 56 项 **56/56 首次全部通过（0 失败、0 跳过）**；新增第 5 项 PM7 端到端用例在开发期经两处夹具修正（清理 `createBook` 默认示例词、切换至「文件」标签并进入恢复草稿态）后，双端重跑 `import-draft-recovery.spec.ts` **10/10 全部通过**（Chromium 5/5 `2.1/1.8/1.6/2.1/1.5s`，WebKit 5/5 `18.0/16.1/13.9/36.2/11.5s`）。既有 WebKit SW 启动/冷配置初始化偶发超时问题仍未宣称关闭，iPhone/iPad 真机验收仍待执行。
+
+---
+
+## <a id="phase5-8d3a-fix1"></a>阶段五第八批 8D-3a-Fix-1：每日默认计划、导入离页保护、异常优先级修复与测试稳定性
+
+> 基线与分支：基于已合并 PR #32 后的 `main` `60e98eeb4af4d6766950668bf88fd14c75ba4623`（CI `52651151559` / Pages `52651151562` 均成功）新建独立任务分支 `ag/phase5-default-plan-import-guard`。严格遵守工程边界：未修改 Dexie v4/原生 40、索引、Backup v5 格式与恢复事务、FSRS-6、`runDataWrite`/持久代次、SW 更新与切换逻辑、第三方依赖、全局 CI/测试配置及全局导航/主题，未提前实施 DEC-02（8D-3a-Fix-2），界面层零 Dexie 直接导入。
+
+### 1. 实现摘要
+
+- **A. 每日默认计划（`AUDIT-P2-1` / `DEC-01`）**：
+  - 新增原子公共服务 [src/services/default-daily-plan.ts](../src/services/default-daily-plan.ts)（`getDefaultDailyPlan`、`saveDefaultDailyPlan`、`createDefaultDailyPlanService`、`DefaultDailyPlanError`、`systemDefaultDailyTargets`），复用 `readAppSettings`、`runDataWrite`、`studyDateAt` 与 `trackAppWrite`，在同一 `runDataWrite([settings, dailyPlans])` 写事务内完成默认目标与今日计划的原子提交或整笔回滚。
+  - **已有当日计划 vs 无当日计划语义**：未勾选「同时应用到今天」时，若当日已有 `dailyPlans` 记录则仅修改 `settings.defaultDailyTargets`（完整保留他页最新今日计划）；若当日尚无 `dailyPlans` 记录且默认有效值变化，则同事务内落库保留今日原有有效目标；无有效变化时零写入不创建多余记录。勾选「同时应用到今天」时同事务同步提交新默认值与今日三项计划并保留既有已完成量与学习历史。恢复系统默认持久化为 `defaultDailyTargets = null`（展示 `20 / 100 / 0`）。
+  - 新增 [src/components/DefaultDailyPlanEditor.tsx](../src/components/DefaultDailyPlanEditor.tsx) 接入 [src/pages/SettingsPage.tsx](../src/pages/SettingsPage.tsx) 学习分组，明确区分「每日计划（仅今天）」与「每日默认计划」；「同时应用到今天」每次打开及保存后均默认不勾选；覆盖 A4 10 类输入校验、同事件循环双击/回车防重提、双页冲突提示、跨学习日重确认、`generation-changed` / `generation-unavailable` 明确区分及提交后读失败只读「重新核对」零重复写入。
+- **B. 导入草稿离页保护（`AUDIT-P3-2` / `DEC-03`）**：
+  - 新增兼容 `HashRouter` / `MemoryRouter` 的 [src/hooks/useNavigationGuard.ts](../src/hooks/useNavigationGuard.ts)（未重构全应用路由），拦截 `navigator.push/replace/go`、在模块加载阶段早于 `<HashRouter>` 注册 `window` `popstate` 拦截并维护单调 `history.state.idx` 以精确区分前进/后退且取消时不新增任何历史记录，并仅在有效草稿存在时按需注册/清理 `beforeunload`；草稿始终仅留内存零落库。
+  - 在 [src/pages/ImportPage.tsx](../src/pages/ImportPage.tsx) 统一覆盖五种导入方式、解析中文件、CSV 参数预览、未处理/已选歧义、失败草稿与删目标原地恢复态；通过共享危险 `ConfirmDialog`（「尚有未导入的内容」，默认聚焦「继续编辑」，Escape 等同继续编辑，「放弃并离开」仅执行一次原离页意图且零额外写入），合法在途导入/建本写事务绝不被取消，目标词本切换保留草稿且不误拦截，数据恢复终态不被弹层阻断或绕过。
+- **C. 异常优先级（`8D3-P3-1`）**：修复 [src/services/import-draft-preview.ts](../src/services/import-draft-preview.ts) 并行扫描阶段，以联动内部 `scanController` 与受控 `allSettled` 跟踪及外层非取消错误锁定取代 `Dexie.Promise.all(scanTasks)`，确保 `recallReviews`/`spellingReviews` 后发原生 `DataError` 绝不被晚到微任务 `signal.abort()` 或 `tx.abort()` 覆盖为 `AbortError`，同时立即停止其余扫描。
+- **D. 测试稳定性（`8D3-P3-2`）**：移除 `import-draft-round2-fixes.test.ts` `TX-19` 固定 20ms 与 `import-draft-round3-fixes.test.ts` `UB-20` 固定 10ms `setTimeout`，改用确定性事务队列排空与 `setImmediate` 宏任务排空；补齐 `TX-16` 完整并行后发 `DataError` / 先取消后事务失活 / 嵌套捕获与回滚回归及 `TX-17` 真实 `signal` 迟到取消覆盖。
+
+### 2. 生产构建截图（21 张，`docs/screenshots/default-plan-import-guard/`）
+
+执行 `npm run build` 后运行 `node e2e/default-plan-import-guard-screenshots.mjs`（0 页面报错、全视口 0px 横向溢出）：
+
+| 场景 | 320 × 568 | 390 × 844 | 820 × 1180 | 1180 × 820 | 1440 × 900 |
+| --- | --- | --- | --- | --- | --- |
+| 设置页双入口区分 | — | [390x844](screenshots/default-plan-import-guard/390x844-settings-entries.png) | — | — | [1440x900](screenshots/default-plan-import-guard/1440x900-settings-entries.png) |
+| 每日默认计划编辑器 | [320x568](screenshots/default-plan-import-guard/320x568-default-plan-editor.png) | [390x844](screenshots/default-plan-import-guard/390x844-default-plan-editor.png) | [820x1180](screenshots/default-plan-import-guard/820x1180-default-plan-editor.png) | [1180x820](screenshots/default-plan-import-guard/1180x820-default-plan-editor.png) | [1440x900](screenshots/default-plan-import-guard/1440x900-default-plan-editor.png) |
+| 默认计划状态（错误 / 应用今天 / 保存 / 恢复默认） | — | [错误](screenshots/default-plan-import-guard/390x844-default-plan-error.png) / [应用今天](screenshots/default-plan-import-guard/390x844-default-plan-apply-today.png) / [已保存](screenshots/default-plan-import-guard/390x844-default-plan-saved.png) / [恢复默认](screenshots/default-plan-import-guard/390x844-default-plan-reset.png) | — | — | — |
+| 导入草稿离页确认 | [320x568](screenshots/default-plan-import-guard/320x568-import-leave-guard.png) | [390x844](screenshots/default-plan-import-guard/390x844-import-leave-guard.png) | [820x1180](screenshots/default-plan-import-guard/820x1180-import-leave-guard.png) | [1180x820](screenshots/default-plan-import-guard/1180x820-import-leave-guard.png) | [1440x900](screenshots/default-plan-import-guard/1440x900-import-leave-guard.png) |
+| 继续编辑保留 CSV | — | [390x844](screenshots/default-plan-import-guard/390x844-import-continue-editing.png) | — | — | — |
+| 深色模式（默认计划 / 导入离页） | — | [默认计划](screenshots/default-plan-import-guard/390x844-dark-default-plan-editor.png) / [导入离页](screenshots/default-plan-import-guard/390x844-dark-import-leave-guard.png) | — | — | [默认计划](screenshots/default-plan-import-guard/1440x900-dark-default-plan-editor.png) / [导入离页](screenshots/default-plan-import-guard/1440x900-dark-import-leave-guard.png) |
+
+### 3. 正式自动化验证记录
+
+- **新增专项 3 轮**（5 文件：`default-daily-plan.test.ts`、`default-daily-plan.test.tsx`、`import-leave-guard.test.tsx`、`import-draft-round2-fixes.test.ts`、`import-draft-round3-fixes.test.ts`）：连续 3 轮均 **34/34**（`4.01s / 3.97s / 4.06s`）。
+- **双时区联合**（10 文件）：`TZ=UTC` **72/72**（`6.47s`）、`TZ=Asia/Shanghai` **72/72**（`6.34s`）。
+- **默认并行全量 `npm test` 连续 3 轮**：85 文件 **766/766 × 3**（较 748 基线净增 18 项，耗时 `18.15s / 18.41s / 18.38s`，0 失败、0 跳过）。
+- **PR #32 定向抽查**：`import-draft-history-concurrency.test.ts` **10/10**（含 21,000 历史高低命中与取消隔离），`round2/round3` Unicode 与嵌套事务全通过。
+- **构建与标准 E2E**：`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项 `1318.66 KiB`）通过；`npm run test:e2e`（适配 `phase1-ui.spec.ts` 未提交 CSV 离页确认后）**6/6** 通过（`1.8m`）。
+- **生产 PWA 回归**：
+  - **Chromium 9 套**：`backup`（11 通过 / 6 历史跳过）、`home-plan-refinement`（7/7）、`import-draft-recovery`（6/6）、`phase5-ui`（10/10）、`pwa-audit`（13/13）、`settings-data-management-refinement`（5/5）、`spelling-ui`（20/20）、`statistics`（25/25）、`wordbook-refinement`（8/8），合计 **105 通过 / 0 失败 / 6 项历史构建跳过**（`3.6m`）。
+  - **WebKit 6 套核心 + 3 套定向**：`home-plan-refinement`（7/7）、`import-draft-recovery`（6/6）、`phase5-ui`（10/10）、`pwa-audit`（13/13）、`settings-data-management-refinement`（5/5）、`wordbook-refinement`（8/8）联合首次 **49/49**（`15.6m`），加定向 `spelling-ui`（2/2）、`statistics`（2/2）、`backup`（3/3）首次 **7/7**（`2m25s`），合计 **56/56 首次全部通过（0 失败、0 跳过）**。
+- **开发期首次失败与修正记录（全部如实披露）**：① `default-daily-plan.test.tsx` DP-24 mock 曾因异步门控在 `await realSave` 后才赋值导致首次失败 1 次，已改为前置门控 Promise 后连续 3 轮全通；② `import-draft-recovery.spec.ts` 新增浏览器历史专项开发期首次在 Chromium/WebKit 暴露了 `window` 目标阶段 `popstate` 监听器注册顺序与未索引 hash 条目 `idx` 缺失导致 `HashRouter` 算出 `NaN` 的两处真实浏览器缺陷，改为模块级预注册 `popstate` 分发器并统一维护 `history.state.idx` 后双端首次通过；③ `phase1-ui.spec.ts:400` 因加载未提交 CSV 后直接 `page.goto('#/settings?panel=all')` 触发获批的新离页确认，已按授权适配为显式点击「放弃并离开」后继续原断言，6/6 通过。
