@@ -1468,3 +1468,29 @@ SR-6/7/8 五轮各 1 项通过，耗时依次 6.6、6.6、11.3、6.6、6.6 秒�
   - 其余 4 套核心全量（`phase5-ui`、`pwa-audit`、`settings-data-management-refinement`、`wordbook-refinement`）：Chromium **36/36**（`1.8m`）、WebKit **36/36**（分两批 `18/18` `8.0m` + `18/18` `4.2m`），均 **100% 首次通过（0 失败、0 跳过）**。
   - 3 套定向回归（`statistics` 历史导航 3 项、`spelling-ui` 日计划/跨日 2 项、`backup` 恢复保护 2 项）：Chromium **7/7** 首次全通过；WebKit 首跑 **6/7**（既有未改动用例 `statistics.spec.ts:642` 在窄屏 `390×844` 媒体查询切换前点击 `详细记录` 偶发超时，单独复跑 **1/1** `21.6s` 通过）。
   - 独立 scratch 复跑 Neon 全部 10 组浏览器 NAV 探针（双端合计 20 组）：**20/20 全部通过**，`NAV-2` 与 `NAV-9_NAV-10` 均 `suspectedBug: false`、全 13 表 `dbEqual: true`、`preservedCustomField: true`、`errors: []`。
+
+### <a id="pr-33-second-review-fixes"></a>5. PR #33 第二轮最小定向修复（REVERIFY-P2-1 / REVERIFY-P3-1）
+
+> 基线与范围：沿用分支 `ag/phase5-default-plan-import-guard` 与原 Draft PR #33，修复前 HEAD `8691b438f07df55173a056d17b60ac560a254bc9`（原远端 CI `52710043888`），`main` 基线 `60e98eeb4af4d6766950668bf88fd14c75ba4623`。正式生产代码仅修改 `src/hooks/useNavigationGuard.ts`；未修改 `ImportPage.tsx`、`DefaultDailyPlanEditor.tsx`、任何业务服务、`INTERFACES.md`、Dexie v4/原生 40、Backup v5、FSRS-6、`runDataWrite`/`trackAppWrite`、SW、依赖、CI 或全局测试配置。
+
+#### 5.1 两项缺陷根因、已删除不安全逻辑与最终状态机
+
+1. **REVERIFY-P2-1（无 Navigation API 降级盲目探测导致跨文档回退 `about:blank` / 外部站丢草稿）**：
+   - **修复前复现（`8691b43`）**：在独立 scratch 副本复现 `nav-dual-path-audit.mjs`——`chromium_noNavApi` 的 `P1-1_5rounds`（`SecurityError: localStorage`，已退回 `about:blank`）、`NB-1` 与 `NB-2_NB-3` 及 `webkit_noNavApi` 的 `NB-2_NB-3` 均失败，根因为 `history-probe` 的 `probeOrder=[1,-1,2,-2]` 在缺乏方向证明时向后盲步（如 `history.go(-2)` / `history.go(-4)`），从邻近文档边界的无 `idx` 条目直接退离当前 SPA 文档。
+   - **已删除的不安全探测逻辑**：彻底删除 `history-probe` 模式、`advanceHistoryProbe`、`remainingOffsets`/`offsetFromUserEntry`/`inFlightOffset`、`probeOrder` 以及依赖不可信 `history.state.idx` 的 `history-delta` 恢复分支。
+   - **最终双路径可信判定与状态机（仅保留 `nav-api` 与 `history-slot` 两种有界恢复态）**：
+     - **Tier 1（Navigation API 可用，默认 Chromium / WebKit）**：直接按 `window.navigation.currentEntry.key` 识别条目并以幂等 `navigation.traverseTo(guardKey/targetKey)` 恢复与离开，零改写 `history.state`，完整保留前进/后退历史与业务字段（含重载前无 `idx` 条目与 `NB-2_NB-3` 前进目标 `#/settings`）。
+     - **Tier 2a（无 Navigation API + 已证实同文档会话带 `__wfNav: { sid, slot }`）**：仅当 `hasNavigationApiSupport() === false` 时安装轻量会话带，随同文档 `pushState`/`replaceState` 与已证实 `history.length` 增长的新 hash 推送维护严格连续槽位（不编造 `idx`、绝不写入草稿或 CSV 内容、在页面重载/BFCache `pageshow.persisted` 或无守卫落入未证实条目时自动轮换 `sid`）。同一 `sid` 下 `guardSlot - entrySlot` 数学上必为站内精确有符号步数，执行 `history.go(guardSlot - entrySlot)`，完整保留前进历史（实证 `A-13` `#/settings` 仍可达）与自定义 `state`。
+     - **Tier 2b（无 Navigation API + 未证实条目，如重载前无 `idx` 条目或邻近 `about:blank`/外部源条目）**：**零 `history.go` 调用**，杜绝应用恢复逻辑触发跨文档卸载；改用 `restoreViaConservativePushState` 在当前被拦截条目 `U` 之上压回受保护 URL（不修改 `U` 的 `history.state`），连续取消替换同一前方条目保持 `history.length` 有界，确认离开执行 `history.go(-1)` 准确回到 `U` 并保留其自定义业务 `state`。
+     - **平台边界透明声明**：在缺乏 Navigation API 且用户从重载前/未追踪历史条目触发 `popstate` 时，浏览器标准 History API 无法在不跨步的情况下同时判定任意历史方向与跨文档边界；本方案优先保障零跨文档卸载与零草稿丢失，在此特定边界下 `pushState` 会不可避免截断 `U` 之后的前进历史（正常同会话路径与 Navigation API 路径均不受影响，不将普通取消退化为历史截断）。`RECOVERY_DEADMAN_MS = 500ms` 看门狗仅作兜底退出，绝不将慢事件视作越界继续探测。
+2. **REVERIFY-P3-1（确认离开 `traverseTo` 失败后 `confirmedLeaveRef` 卡死与 `beforeunload` 丢失）**：
+   - **修复前复现（`8691b43`）**：双端默认 `NB-5_navApiReject` 均复现 `stuckBypassed: true` 且因未捕获 `transition.committed` 产生 `pageerror: Superseded`。
+   - **正式修复**：引入单调 `locationEpochRef` 与 `leaveAttemptRef` 令牌及幂等 `syncBeforeUnload()`；`executePending` 对 `transition.committed` 挂 `.catch(() => {})` 消除未捕获拒绝，并在 `transition.finished` 异步 reject、同步 throw、`traverseTo` 结算后仍停留在原页或 `push/replace/go` 同步异常时调用 `restoreGuardAfterFailedLeave(attemptId, epoch)`——严格校验仍处于同一挂载实例、同一 `locationEpoch` 与同一 `leaveAttempt` 后复位 `confirmedLeaveRef`/`bypassingPopRef`/`bypassingRef` 并幂等重挂 `beforeunload`；目标 key 消失时若目标 hash 与当前不同则平滑回退导航，否则恢复保护；迟到失败在新导航成功、`A→B→A` 重入、清空草稿、完整恢复终态或卸载后全部静默忽略零泄漏。
+
+#### 5.2 第二轮验证记录（首跑与复跑全量披露）
+
+- **独立 scratch 4 模式复核（Neon 原 `nav-dual-path-audit.mjs` 副本）**：`chromium_default`（6/6）、`chromium_noNavApi`（5/5）、`webkit_default`（6/6）、`webkit_noNavApi`（5/5）合计 **22/22 全部通过**，全部 `all16Equal: true`、`NB-5 stuckBypassed: false`、`errors: []`（默认双端 `NB-2_NB-3 forwardSurvived: true`，无 Nav API 降级 `NB-2_NB-3` 零卸载保草稿且如实记录 `forwardSurvived: false`）。
+- **Vitest 回归**：新增 2 项（`B-1..B-12` 与 `A-14`）：`import-leave-guard.test.tsx` 首跑 8/9（新增 `A-14` 测试中误调用被包装的 `window.history.replaceState` 覆盖了模拟回退槽位，改用 `History.prototype.replaceState` 后连续 3 轮 **9/9 × 3** `7.64s / 7.50s / 7.64s`）；3 文件双时区 `TZ=UTC`（**26/26**）与 `TZ=Asia/Shanghai`（**26/26**）均首次通过；默认并行全量 `npm test` 连续 3 轮均 **85 文件 774/774**（较 772 净增 2 项，0 失败、0 跳过，末轮 `18.09s`）；`npm run build`（precache 13 项 `1330.70 KiB`）与 `npm run test:e2e`（**6/6** `1.8m`）首次通过。
+- **双端生产 PWA（Chromium + WebKit）**：
+  - 新增 2 项第二轮专项首跑 2/4（`B-1..B-7` 双端首次通过；`A-1..A-18` 测试脚本在完成 `A-1/A-2` 5 轮双后退后未离开当前草稿即 `page.goto('#/')`，被正常生效的离页保护拦下导致超时），在测试中补齐显式「放弃并离开」后双端重跑 **4/4** 全部通过（Chromium `3.4s / 1.0s`，WebKit `23.4s / 5.7s`）。
+  - 最终完整双端生产 PWA 回归（6 套核心全量 `import-draft-recovery` / `home-plan-refinement` / `phase5-ui` / `pwa-audit` / `settings-data-management-refinement` / `wordbook-refinement` + `statistics` 导航与窄屏切换定向 3 项）：**Chromium 57/57**（`54 + 3`，`2m19s`）、**WebKit 57/57**（分 3 批 `18/18` `4.2m` + `18/18` `8.2m` + `18/18 + 3/3` `5.0m`），合计 **114/114 全部一次通过（0 失败、0 跳过）**。
