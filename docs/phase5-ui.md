@@ -1438,3 +1438,33 @@ SR-6/7/8 五轮各 1 项通过，耗时依次 6.6、6.6、11.3、6.6、6.6 秒�
   - **Chromium 9 套**：`backup`（11 通过 / 6 历史跳过）、`home-plan-refinement`（7/7）、`import-draft-recovery`（6/6）、`phase5-ui`（10/10）、`pwa-audit`（13/13）、`settings-data-management-refinement`（5/5）、`spelling-ui`（20/20）、`statistics`（25/25）、`wordbook-refinement`（8/8），合计 **105 通过 / 0 失败 / 6 项历史构建跳过**（`3.6m`）。
   - **WebKit 6 套核心 + 3 套定向**：`home-plan-refinement`（7/7）、`import-draft-recovery`（6/6）、`phase5-ui`（10/10）、`pwa-audit`（13/13）、`settings-data-management-refinement`（5/5）、`wordbook-refinement`（8/8）联合首次 **49/49**（`15.6m`），加定向 `spelling-ui`（2/2）、`statistics`（2/2）、`backup`（3/3）首次 **7/7**（`2m25s`），合计 **56/56 首次全部通过（0 失败、0 跳过）**。
 - **开发期首次失败与修正记录（全部如实披露）**：① `default-daily-plan.test.tsx` DP-24 mock 曾因异步门控在 `await realSave` 后才赋值导致首次失败 1 次，已改为前置门控 Promise 后连续 3 轮全通；② `import-draft-recovery.spec.ts` 新增浏览器历史专项开发期首次在 Chromium/WebKit 暴露了 `window` 目标阶段 `popstate` 监听器注册顺序与未索引 hash 条目 `idx` 缺失导致 `HashRouter` 算出 `NaN` 的两处真实浏览器缺陷，改为模块级预注册 `popstate` 分发器并统一维护 `history.state.idx` 后双端首次通过；③ `phase1-ui.spec.ts:400` 因加载未提交 CSV 后直接 `page.goto('#/settings?panel=all')` 触发获批的新离页确认，已按授权适配为显式点击「放弃并离开」后继续原断言，6/6 通过。
+
+### <a id="pr-33-first-review-fixes"></a>4. PR #33 首次独立审查最小定向修复（AUDIT33-P1-1 / P1-2 / P2-1 / P2-2 / P3-1）
+
+> 基线与范围：沿用分支 `ag/phase5-default-plan-import-guard` 与原 Draft PR #33，修复前 HEAD `71e4e77aefd65658407757e9b62fa798bf9ac705`（远端 CI `52677892128`），`main` 基线 `60e98eeb4af4d6766950668bf88fd14c75ba4623`。产品代码严格限定于 `src/hooks/useNavigationGuard.ts`、`src/pages/ImportPage.tsx` 与 `src/components/DefaultDailyPlanEditor.tsx`；未修改公共服务接口（`INTERFACES.md` 无需变动）、Dexie v4/原生 40、索引、Backup v5、`runDataWrite`/`trackAppWrite`、FSRS-6、SW、依赖、CI 或全局导航/主题，未实施 8D-3a-Fix-2（DEC-02）或 8D-3b。
+
+#### 4.1 五项实证缺陷根因与修复策略
+
+1. **AUDIT33-P1-1（连续双后退导致 URL 与 React 页面永久错位）与 AUDIT33-P1-2（无 `idx` 历史条目错误识别方向）**：
+   - **修复前复现（`71e4e77`）**：在独立 scratch 副本复现双端原探针——Chromium 连续两次 `window.history.back()` 后地址落至 `#/`（`idx=2`）而界面仍为导入页、再次后退 `dialogCount=0`（`revertingRef` 永久未归零，根因为 Chromium 队列中的第 2 次 `back()` 取消了第 1 次 `popstate` 中发出的 `history.go(+1)`，原代码遇到 `!matched` 仅吞掉事件不做再次恢复）；双端无 `idx` 前置条目 `{ customKey: 'keep-me' }` 后退时被旧 `ensureHistoryEntryIndexed()` 误赋 `idx=6`，算出 `delta=+1` 反向执行 `history.go(-1)` 跳回 `#/books`（`idx=0`）并永久锁死。
+   - **方向识别与恢复状态机（`src/hooks/useNavigationGuard.ts`）**：
+     - 彻底移除给未索引条目编造 `lastObservedHistoryIdx + 1` 的逻辑。
+     - **Tier 1（具备 Navigation API 的现代 Chromium / WebKit）**：直接以 `window.navigation.currentEntry.key` 精确标识受保护条目和目标条目，恢复统一调用幂等 `navigation.traverseTo(guardKey)`、确认离开调用 `navigation.traverseTo(targetKey)`；零篡改 `history.state`（完整保留原业务字段），连续多后退/交错前进后退/无 `idx` 前后条目/混合与重复 URL 均精确收敛且不产生额外历史记录。
+     - **Tier 2（无 Navigation API 降级，如 jsdom / Firefox / 旧版 Safari）**：仅在受保护条目写入私有 `__wfGuardToken`（保留原字段、不编造 `idx`）；双方均有合理有限 `idx` 时走步数恢复，否则采用有界双向探测（`+1/-1/+2/-2`，`history.length` 增长优先 `-1`）并配安全退出兜底（目标条目不可达或达到上限时通过 `history.pushState` 对齐 URL 并转为显式 hash 导航，绝不永久停留在恢复态）。
+     - **生命周期与浏览器边界**：`when` 变为 `false`（清空草稿或进入恢复终态）同步清除 `blocked`/`pendingRef`/`queuedProceedRef`；组件卸载与 React StrictMode 清理注销 `activePopStateGuards`、定时器与 navigator 包装，屏蔽过期异步回调。受限于浏览器同源文档安全模型，跨站离开或无站内上一页的深链接离开仅依赖 `beforeunload`，不宣称对跨站与 iOS 全场景具有完全可控性。
+2. **AUDIT33-P2-1（默认计划写后核对挂起期他页修改仍报绿字已保存）**：
+   - 在 `src/components/DefaultDailyPlanEditor.tsx` 新增 `CommittedDefaultPlan` 记录真实事务返回（`mode`、`studyDate`、`generation`、区分 `null` 与显式 `20/100/0` 的 `defaultTargets`、`applyToToday`、`appliedTodayTargets`、`changedDefault`/`changedToday`）与纯函数 `evaluatePostCommitFeedback`，统一覆盖首次写后核对、手动「重新核对」与核对后前台刷新 8 类结果；在 `src/services/default-daily-plan.test.ts` 补齐 `DF-15`（`settings.put` 故障注入整笔回滚）。
+3. **AUDIT33-P2-2（目标加载中/失败/不存在期间的离页保护空窗）与 AUDIT33-P3-1（多导入页签草稿丢失）**：
+   - `ImportPage.tsx` 的 `hasProtectableDraft` 不再依赖 `targetBook && targetBook.id === bookId`，加载中/读取失败/目标不存在/原目标丢失全部挂载 `leaveGuardDialog` 并记录 `lastValidBook`，有草稿遇失效或读失败时提供「重新读取」（只读校验代次）、「返回原目标并保留草稿」、「重新选择目标词本」（原地 `WordbookPicker`）及受保护的「返回单词本列表」，避免死路且在无广播完整恢复时转入恢复终态不阻断退出。
+   - 一次成功导入仅清空本次提交且内容未在途变化的单个页签，保留其余页签未提交草稿与 CSV 解析参数；「继续导入」不再清空剩余页签并自动切至剩余草稿页签，结果页明确提示仍有未提交内容，防止已提交内容重复导入。
+
+#### 4.2 定向修复验证记录（全部首跑与复跑如实披露）
+
+- **新增永久回归**：Vitest 新增 6 项（`DF-1..DF-15`、`DG-1..DG-15`、`MT-1..MT-12`、`NG-24/25/27/28`）；PWA E2E 新增 3 项（`home-plan-refinement.spec.ts` `DF-1` 双页实测、`import-draft-recovery.spec.ts` `NG-1..NG-19/22/23/25/30` 含双端各 5 轮双后退与无 `idx` 前置条目回归、以及 `AUDIT33-P2-2 & P3-1` 真实浏览器回归）。
+- **专项 3 轮与双时区**：3 文件专项连续 3 轮均 **24/24 × 3**（`7.70s / 7.70s / 7.77s`；首跑 2 处新增测试定位调整：`describeError` 文案与激活词本选项名 `/丙本/`，零产品缺陷）；10 文件 `TZ=UTC` 与 `TZ=Asia/Shanghai` 均 **114/114**（`13.53s`）。
+- **默认并行全量 `npm test` 连续 3 轮**：85 文件 **772/772 × 3**（较 766 基线净增 6 项，0 失败、0 跳过，末轮 `19.97s`）；`npm run build`（4 套 tsconfig + Vite + SW 预缓存 13 项 `1329.44 KiB`）与 `npm run test:e2e`（**6/6**，`1.9m`）全部首次通过。
+- **双端生产 PWA 与原审查探针复核**：
+  - `home-plan-refinement`（8+8）与 `import-draft-recovery`（8+8）：首跑 **29/32**（`home-plan-refinement` 双端 **16/16** 首次全过；`import-draft-recovery` 2 处新增测试定位问题——`继续导入` 非精确匹配撞到目标按钮 `aria-label`、以及窄屏 WebKit 导入页隐藏底栏导致 `getByRole('link', { name: '统计' })` 不可见），修正 2 处测试定位后重跑 2 项新增 PR #33 专项双端 **4/4** 全部通过（Chromium `4.9s / 1.4s`，WebKit `16.9s / 7.3s`）。
+  - 其余 4 套核心全量（`phase5-ui`、`pwa-audit`、`settings-data-management-refinement`、`wordbook-refinement`）：Chromium **36/36**（`1.8m`）、WebKit **36/36**（分两批 `18/18` `8.0m` + `18/18` `4.2m`），均 **100% 首次通过（0 失败、0 跳过）**。
+  - 3 套定向回归（`statistics` 历史导航 3 项、`spelling-ui` 日计划/跨日 2 项、`backup` 恢复保护 2 项）：Chromium **7/7** 首次全通过；WebKit 首跑 **6/7**（既有未改动用例 `statistics.spec.ts:642` 在窄屏 `390×844` 媒体查询切换前点击 `详细记录` 偶发超时，单独复跑 **1/1** `21.6s` 通过）。
+  - 独立 scratch 复跑 Neon 全部 10 组浏览器 NAV 探针（双端合计 20 组）：**20/20 全部通过**，`NAV-2` 与 `NAV-9_NAV-10` 均 `suspectedBug: false`、全 13 表 `dbEqual: true`、`preservedCustomField: true`、`errors: []`。

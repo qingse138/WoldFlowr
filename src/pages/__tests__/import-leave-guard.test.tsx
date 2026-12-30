@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation, useNavigate, type NavigateFunction } from 'react-router';
@@ -59,18 +60,19 @@ function makeFile(content: string, name: string, type: string): File {
   return file;
 }
 
-async function mountImport(initialEntries: string[]) {
+async function mountImport(initialEntries: string[], strict = false) {
   let navigate!: NavigateFunction;
   function Probe() {
     navigate = useNavigate();
     return <output data-testid="ig-path">{useLocation().pathname}</output>;
   }
-  render(
+  const tree = (
     <MemoryRouter initialEntries={initialEntries} initialIndex={initialEntries.length - 1}>
       <Probe />
       <App />
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  render(strict ? <StrictMode>{tree}</StrictMode> : tree);
   const path = () => screen.getByTestId('ig-path').textContent;
   const go = async (to: string | number) => {
     await act(async () => {
@@ -435,5 +437,346 @@ describe('8D-3a-Fix-1 导入草稿离页确认回归 (IG-1..IG-30)', () => {
     await within(picker4).findByRole('alert');
     expect(await snapshotAll16()).toEqual(snapAfterRestore);
     expect(previewSpy).not.toHaveBeenCalled();
+  });
+
+  it('DG-1..DG-15 (AUDIT33-P2-2): 目标加载中/读取失败/不存在/原目标被删全链路保护、原地恢复、A→B→A 迟到隔离、CSV参数保留、无草稿无效深链与无广播恢复终态', async () => {
+    const user = userEvent.setup();
+    const bookA = await books.createWordbook('甲本');
+    const bookB = await books.createWordbook('乙本');
+    const bookC = await books.createWordbook('丙本');
+    const pathA = bookImportPath(bookA.id);
+    const pathB = bookImportPath(bookB.id);
+    const pathC = bookImportPath(bookC.id);
+
+    // DG-12: Invalid deep link with NO draft leaves freely without prompt
+    const m12 = await mountImport(['/books', '/books/no-such-book/import']);
+    await screen.findByText('找不到目标单词本');
+    await user.click(screen.getByRole('button', { name: '返回单词本列表' }));
+    expect(m12.path()).toBe('/books');
+    expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+    cleanup();
+
+    // DG-1, DG-2, DG-8, DG-9, DG-11, DG-14: Draft held across loading/nonexistent target & beforeunload active
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    const m1 = await mountImport(['/books', pathA]);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 甲本' });
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'apple' } });
+    const beforeUnloadAddsBefore = addSpy.mock.calls.filter(([t]) => t === 'beforeunload').length;
+    expect(beforeUnloadAddsBefore).toBeGreaterThanOrEqual(1);
+
+    // DG-11: Valid switch A -> B preserves draft WITHOUT leave confirm
+    await m1.go(pathB);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 乙本' });
+    expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('apple');
+    expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+
+    // DG-2 & DG-8 & DG-14: Hanging load on nonexistent B -> bottom nav blocked, cancel keeps loading & finishes cleanly
+    const loadGate = deferred<Awaited<ReturnType<typeof books.getWordbook>>>();
+    const realGetBook = books.getWordbook;
+    const getSpy = vi.spyOn(books, 'getWordbook').mockImplementationOnce(() => loadGate.promise);
+    const removesBeforeLoad = removeSpy.mock.calls.filter(([t]) => t === 'beforeunload').length;
+    await m1.go('/books/nonexistent-id/import');
+    await screen.findByText('正在加载…');
+    // beforeunload must NOT have been removed during loading!
+    expect(removeSpy.mock.calls.filter(([t]) => t === 'beforeunload').length).toBe(removesBeforeLoad);
+
+    await user.click(screen.getByRole('link', { name: '统计' }));
+    const loadingDlg = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(loadingDlg).getByRole('button', { name: '继续编辑' }));
+    expect(m1.path()).toBe('/books/nonexistent-id/import');
+
+    // DG-1: Resolve nonexistent -> still protected when attempting to leave to /search!
+    loadGate.resolve(null);
+    await screen.findByText('找不到目标单词本');
+    await m1.go('/search');
+    const missingDlg = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(missingDlg).getByRole('button', { name: '继续编辑' }));
+    expect(m1.path()).toBe('/books/nonexistent-id/import');
+    // Recovery action returns to last valid book (乙本) preserving 'apple'!
+    getSpy.mockRestore();
+    await user.click(screen.getByRole('button', { name: '返回原目标并保留草稿' }));
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 乙本' });
+    expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('apple');
+
+    // DG-9: Confirm "放弃并离开" during target loading leaves cleanly with zero writes
+    const snapBeforeLeave = await snapshotAll16();
+    const hangGate9 = deferred<Awaited<ReturnType<typeof books.getWordbook>>>();
+    const getSpy9 = vi.spyOn(books, 'getWordbook').mockImplementationOnce(() => hangGate9.promise);
+    await m1.go('/books/hang-leave/import');
+    await screen.findByText('正在加载…');
+    await m1.go('/search');
+    const dlg9 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(dlg9).getByRole('button', { name: '放弃并离开' }));
+    await waitFor(() => expect(m1.path()).toBe('/search'));
+    hangGate9.resolve(null);
+    getSpy9.mockRestore();
+    expect(await snapshotAll16()).toEqual(snapBeforeLeave);
+    cleanup();
+
+    // DG-3, DG-7, DG-15: Load failure -> guarded, read-only retry succeeds, A->B->A stale load ignored!
+    const m3 = await mountImport(['/books', pathA]);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 甲本' });
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'banana' } });
+
+    const failGetSpy = vi.spyOn(books, 'getWordbook').mockRejectedValueOnce(new Error('transient book read error'));
+    await m3.go(pathB);
+    await screen.findByText('目标词本读取失败，当前草稿仍保留在此页。');
+    await m3.go('/books');
+    const errDlg = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(errDlg).getByRole('button', { name: '继续编辑' }));
+    expect(m3.path()).toBe(pathB);
+
+    // DG-15: Read-only retry succeeds -> restores full editor with 'banana' intact and zero writes!
+    const snapBeforeRetry = await snapshotAll16();
+    failGetSpy.mockRestore();
+    await user.click(screen.getByRole('button', { name: '重新读取' }));
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 乙本' });
+    expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('banana');
+    expect(await snapshotAll16()).toEqual(snapBeforeRetry);
+
+    // DG-7: A -> slow B -> A -> late B resolution ignored!
+    const slowB = deferred<Awaited<ReturnType<typeof books.getWordbook>>>();
+    const getSpy7 = vi.spyOn(books, 'getWordbook').mockImplementationOnce(() => slowB.promise);
+    await m3.go(pathA);
+    await screen.findByText('正在加载…');
+    getSpy7.mockRestore();
+    await m3.go(pathB);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 乙本' });
+    await act(async () => {
+      slowB.resolve(bookA);
+    });
+    expect(m3.path()).toBe(pathB);
+    expect(screen.getByRole('button', { name: '选择目标单词本，当前为 乙本' })).toBeTruthy();
+    cleanup();
+
+    // DG-4, DG-5, DG-6, DG-10: CSV file + options preserved when both A & B are deleted -> pick C cleanly!
+    const m6 = await mountImport(['/books', pathA]);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 甲本' });
+    await user.click(screen.getByRole('radio', { name: '文件' }));
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeFile('ColA;ColB\napple;cherry', 'recover.csv', 'text/csv')] },
+    });
+    await screen.findByText('recover.csv');
+    fireEvent.change(screen.getByLabelText('文件编码'), { target: { value: 'gb18030' } });
+    await user.click(screen.getByRole('radio', { name: '分号' }));
+    await user.click(screen.getByRole('radio', { name: '首行是表头' }));
+    await user.click(await screen.findByRole('radio', { name: 'ColB' }));
+    await screen.findByText(/识别到 1 个单词/);
+
+    // Delete both A and B (DG-4, DG-5, DG-6) then navigate to B
+    await books.deleteWordbook(bookA.id, 0);
+    await books.deleteWordbook(bookB.id, 0);
+    await m6.go(pathB);
+    await screen.findByText('找不到目标单词本');
+
+    // Trying to return to deleted A informs user cleanly without losing draft
+    await user.click(screen.getByRole('button', { name: '返回原目标并保留草稿' }));
+    await screen.findByText('原目标也已不可用，请重新选择。');
+
+    // Pick C via in-place WordbookPicker -> CSV file + all parsing options preserved intact (DG-10)!
+    await user.click(screen.getByRole('button', { name: '重新选择目标词本' }));
+    const pickC = await screen.findByRole('dialog', { name: '重新选择目标词本' });
+    await user.click(within(pickC).getByRole('option', { name: /丙本/ }));
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 丙本' });
+    expect(m6.path()).toBe(pathC);
+    expect(screen.getByText('recover.csv')).toBeTruthy();
+    expect((screen.getByLabelText('文件编码') as HTMLSelectElement).value).toBe('gb18030');
+    expect(screen.getByRole('radio', { name: '分号' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('radio', { name: '首行是表头' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('radio', { name: 'ColB' }).getAttribute('aria-checked')).toBe('true');
+    cleanup();
+
+    // DG-13: Silent full restore while in failed/invalid target -> enters restore terminal state & does NOT trap leave!
+    const m13 = await mountImport(['/books', pathC]);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 丙本' });
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'apple' } });
+    const restore = await prepareSilentRestore();
+    await m13.go('/books/missing-after-restore/import');
+    await screen.findByText('找不到目标单词本');
+    await restore();
+    const afterRestoreSnap = await snapshotAll16();
+    await user.click(screen.getByRole('button', { name: '返回原目标并保留草稿' }));
+    await screen.findByText('数据已恢复');
+    expect(screen.getByRole('link', { name: '在新页面重新打开单词本' })).toBeTruthy();
+    // Restore terminal releases leave confirm dialog so user is never trapped
+    await m13.go('/books');
+    expect(m13.path()).toBe('/books');
+    expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+    expect(await snapshotAll16()).toEqual(afterRestoreSnap);
+    void realGetBook;
+  });
+
+  it('MT-1..MT-12 (AUDIT33-P3-1): 多导入页签草稿独立保护、已提交页签清理零重复导入、剩余页签可继续编辑导入、目标切换保留与放弃不持久化', async () => {
+    const user = userEvent.setup();
+    const bookA = await books.createWordbook('多页签甲本');
+    const bookB = await books.createWordbook('多页签乙本');
+    const pathA = bookImportPath(bookA.id);
+    const pathB = bookImportPath(bookB.id);
+
+    // MT-1, MT-7, MT-11, MT-12: Manual 'apple' + Paste 'banana' -> target switch keeps both ->
+    // Paste succeeds (0 ambiguous) -> STILL guarded because manual 'apple' remains ->
+    // "继续编辑" + "继续导入" switches straight to manual 'apple' (paste is cleared -> zero duplicate re-import!) ->
+    // import 'apple' -> ALL done -> leaves freely!
+    const m1 = await mountImport(['/books', pathA]);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 多页签甲本' });
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'apple' } });
+    await user.click(screen.getByRole('radio', { name: '批量粘贴' }));
+    fireEvent.change(screen.getByLabelText('粘贴单词列表'), { target: { value: 'banana' } });
+
+    // MT-11: Target switch preserves uncommitted drafts in BOTH tabs
+    await m1.go(pathB);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 多页签乙本' });
+    expect((screen.getByLabelText('粘贴单词列表') as HTMLTextAreaElement).value).toBe('banana');
+
+    // Submit paste ('banana') -> succeeds with 0 ambiguous
+    const importSpy = vi.spyOn(imports, 'importWordInput');
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    await screen.findByRole('button', { name: '继续导入' });
+    expect(screen.getByText(/其他导入方式中仍有未提交的内容/)).toBeTruthy();
+
+    // MT-1: Leave attempt MUST be guarded because manual 'apple' is still uncommitted!
+    await m1.go('/search');
+    const dlgMt1 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(dlgMt1).getByRole('button', { name: '继续编辑' }));
+    expect(m1.path()).toBe(pathB);
+
+    // Click "继续导入" -> lands directly on manual tab with 'apple' intact, while paste tab was cleared (MT-12)!
+    await user.click(screen.getByRole('button', { name: '继续导入' }));
+    expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('apple');
+    await user.click(screen.getByRole('radio', { name: '批量粘贴' }));
+    expect((screen.getByLabelText('粘贴单词列表') as HTMLTextAreaElement).value).toBe('');
+    await user.click(screen.getByRole('radio', { name: '单个' }));
+
+    // Import remaining 'apple' -> MT-7: all tabs done -> leaves freely without prompt!
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    await screen.findByRole('button', { name: '继续导入' });
+    expect(importSpy).toHaveBeenCalledTimes(2);
+    expect((await books.listWordbookWords(bookB.id)).total).toBe(2);
+    await m1.go('/search');
+    expect(m1.path()).toBe('/search');
+    expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+    importSpy.mockRestore();
+    cleanup();
+
+    // MT-2 & MT-8: Paste draft exists while Manual succeeds -> guarded; whitespace-only in other tab -> NOT guarded!
+    const m2 = await mountImport(['/books', pathA]);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 多页签甲本' });
+    await user.click(screen.getByRole('radio', { name: '批量粘贴' }));
+    fireEvent.change(screen.getByLabelText('粘贴单词列表'), { target: { value: 'cherry' } });
+    await user.click(screen.getByRole('radio', { name: '单个' }));
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'apple' } });
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    await screen.findByRole('button', { name: '继续导入' });
+    await m2.go('/books');
+    const dlgMt2 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(dlgMt2).getByRole('button', { name: '继续编辑' }));
+
+    // Return via "继续导入" -> lands on paste 'cherry'; clear paste to whitespace (MT-8) -> NOT guarded!
+    await user.click(screen.getByRole('button', { name: '继续导入' }));
+    expect((screen.getByLabelText('粘贴单词列表') as HTMLTextAreaElement).value).toBe('cherry');
+    fireEvent.change(screen.getByLabelText('粘贴单词列表'), { target: { value: '   \n\t  ' } });
+    await m2.go('/books');
+    expect(m2.path()).toBe('/books');
+    expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+    cleanup();
+
+    // MT-3 & MT-4 & MT-9 & MT-10: CSV + text cross-tab protection, clearing one tab keeps other guarded, abandoning does not persist!
+    const m3 = await mountImport(['/books', pathA]);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 多页签甲本' });
+    await user.click(screen.getByRole('radio', { name: '文件' }));
+    fireEvent.change(screen.getByLabelText('选择导入文件'), {
+      target: { files: [makeFile('ColA;ColB\napple;banana', 'mt3.csv', 'text/csv')] },
+    });
+    await screen.findByText('mt3.csv');
+    await user.click(screen.getByRole('radio', { name: '分号' }));
+    await user.click(screen.getByRole('radio', { name: '首行是表头' }));
+    await user.click(await screen.findByRole('radio', { name: 'ColB' }));
+    await screen.findByText(/识别到 1 个单词/);
+
+    // MT-3: Import manual 'cherry' while CSV draft exists -> guarded & CSV + options preserved!
+    await user.click(screen.getByRole('radio', { name: '单个' }));
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'cherry' } });
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    await screen.findByRole('button', { name: '继续导入' });
+    await m3.go('/search');
+    const dlgMt3 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(dlgMt3).getByRole('button', { name: '继续编辑' }));
+
+    await user.click(screen.getByRole('button', { name: '继续导入' }));
+    expect(screen.getByText('mt3.csv')).toBeTruthy();
+    expect(screen.getByRole('radio', { name: '分号' }).getAttribute('aria-checked')).toBe('true');
+
+    // MT-4: Put 'apple' in manual, switch to file & import CSV -> manual 'apple' still guarded!
+    await user.click(screen.getByRole('radio', { name: '单个' }));
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'apple' } });
+    await user.click(screen.getByRole('radio', { name: '文件' }));
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    await screen.findByRole('button', { name: '继续导入' });
+    await m3.go('/search');
+    const dlgMt4 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(dlgMt4).getByRole('button', { name: '继续编辑' }));
+
+    // MT-5 & MT-6: Ambiguous items + partial success remain guarded
+    await user.click(screen.getByRole('button', { name: '继续导入' }));
+    expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('apple');
+    await user.click(screen.getByRole('radio', { name: '批量粘贴' }));
+    fireEvent.change(screen.getByLabelText('粘贴单词列表'), { target: { value: 'banana Us' } });
+    // MT-9: Clear manual while paste has content -> still guarded
+    await user.click(screen.getByRole('radio', { name: '单个' }));
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: '' } });
+    await m3.go('/search');
+    const dlgMt9 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(dlgMt9).getByRole('button', { name: '继续编辑' }));
+    await user.click(screen.getByRole('radio', { name: '批量粘贴' }));
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    await screen.findByText(/待选择的大小写歧义（1）/);
+    await m3.go('/search');
+    const dlgMt5 = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+
+    // MT-10: Abandon and re-enter -> abandoned drafts are NOT restored (zero localStorage/sessionStorage persistence!)
+    await user.click(within(dlgMt5).getByRole('button', { name: '放弃并离开' }));
+    await waitFor(() => expect(m3.path()).toBe('/search'));
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+    await m3.go(pathA);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 多页签甲本' });
+    expect((screen.getByLabelText('单词') as HTMLInputElement).value).toBe('');
+  });
+
+  it('NG-24, NG-25, NG-27, NG-28: StrictMode 清理、history.state 自定义字段无污染、恢复终态清理旧待处理导航与清空草稿立即放行', async () => {
+    const user = userEvent.setup();
+    const book = await books.createWordbook('守卫生命周期本');
+    const pathA = bookImportPath(book.id);
+
+    // NG-25: Preserve existing custom history.state fields without fabricating idx
+    window.history.replaceState({ bizToken: 'keep-custom-42' }, '');
+    const m = await mountImport(['/books', pathA], true); // NG-24: React StrictMode!
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 守卫生命周期本' });
+    expect((window.history.state as Record<string, unknown>)?.bizToken).toBe('keep-custom-42');
+    expect((window.history.state as Record<string, unknown>)?.idx).toBeUndefined();
+
+    // NG-28: Clear draft immediately releases guard so next navigation succeeds without dialog
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'apple' } });
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: '' } });
+    await m.go('/search');
+    expect(m.path()).toBe('/search');
+    expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
+
+    // NG-27: Restore terminal interleaved with pending leave dialog clears stale dialog & leaves freely
+    await m.go(pathA);
+    await screen.findByRole('button', { name: '选择目标单词本，当前为 守卫生命周期本' });
+    fireEvent.change(screen.getByLabelText('单词'), { target: { value: 'apple' } });
+    const restore = await prepareSilentRestore();
+    await m.go('/search');
+    const dlg = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    await user.click(within(dlg).getByRole('button', { name: '继续编辑' }));
+    await restore();
+    await user.click(screen.getByRole('button', { name: '开始导入' }));
+    await screen.findByRole('alert');
+    // After observing restore terminal state, leaving MUST NOT be trapped by leave confirm!
+    await m.go('/books');
+    expect(m.path()).toBe('/books');
+    expect(screen.queryByRole('dialog', { name: '尚有未导入的内容' })).toBeNull();
   });
 });

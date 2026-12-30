@@ -523,6 +523,47 @@ describe('default-daily-plan service (DP-1..DP-29 core & 16-store atomic invaria
     expect(res.todayTargets).toEqual({ newWordTarget: 50, reviewTarget: 200, spellingTarget: 30 });
   });
 
+  it('DF-15: injected failure on 1st write (settings.put) atomically rolls back across all 16 stores without touching dailyPlans', async () => {
+    const svc = createDefaultDailyPlanService(database, clock);
+    const before = await snapshotAll16Stores(database);
+
+    const dailyPutSpy = vi.spyOn(database.dailyPlans, 'put');
+    const settingsPutSpy = vi
+      .spyOn(database.settings, 'put')
+      .mockImplementationOnce(() => Dexie.Promise.reject(new Error('Injected settings.put failure')));
+
+    await expect(
+      svc.saveDefaultDailyPlan(
+        {
+          defaultTargets: { newWordTarget: 65, reviewTarget: 185, spellingTarget: 25 },
+          applyToToday: true,
+          expectedStudyDate: '2028-02-28',
+          expectedDefaultTargets: null,
+        },
+        0,
+      ),
+    ).rejects.toThrow('Injected settings.put failure');
+
+    expect(dailyPutSpy).not.toHaveBeenCalled();
+    expect(await snapshotAll16Stores(database)).toEqual(before);
+
+    settingsPutSpy.mockRestore();
+    dailyPutSpy.mockRestore();
+
+    // Subsequent save succeeds cleanly
+    const ok = await svc.saveDefaultDailyPlan(
+      {
+        defaultTargets: { newWordTarget: 65, reviewTarget: 185, spellingTarget: 25 },
+        applyToToday: true,
+        expectedStudyDate: '2028-02-28',
+        expectedDefaultTargets: null,
+      },
+      0,
+    );
+    expect(ok.defaultTargets).toEqual({ newWordTarget: 65, reviewTarget: 185, spellingTarget: 25 });
+    expect(ok.todayTargets).toEqual({ newWordTarget: 65, reviewTarget: 185, spellingTarget: 25 });
+  });
+
   it('DP-25, DP-26, DP-27, DP-28: preserves all other settings fields, active checkpoints, Backup v5 round-trip, and zero writes on no-op', async () => {
     const svc = createDefaultDailyPlanService(database, clock);
     const settingsSvc = createSettingsService(database);

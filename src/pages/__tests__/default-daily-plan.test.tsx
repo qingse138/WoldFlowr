@@ -9,7 +9,7 @@ import { createBackupService } from '../../services/backup';
 import { getDailyRecallPlan, updateDailyRecallPlan } from '../../services/daily-recall-plan';
 import { DataGenerationError, readDataGeneration } from '../../services/data-generation';
 import * as defaultPlanSvc from '../../services/default-daily-plan';
-import { getSettings } from '../../services/settings';
+import { getSettings, updateSettings } from '../../services/settings';
 import { getDailySpellingPlan, updateDailySpellingPlan } from '../../services/spelling-sessions';
 import { addWordbookWords, createWordbook } from '../../services/wordbooks';
 import { renderApp, resetDb, seedDictionary } from './helpers';
@@ -329,5 +329,325 @@ describe('8D-3a-Fix-1 每日默认计划界面与并发回归 (DP-1..DP-30 & A4)
       reviewTarget: 190,
       spellingTarget: 25,
     });
+  });
+
+  it('DF-1..DF-7, DF-12, DF-14: 写后核对真实比对（DPX-13/单字段/三字段/应用今天他页改/不应用他页改/无关设置/20-100-0与null区分/核对后前台刷新/无写入）', async () => {
+    function deferred<T = void>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    }
+
+    const user = userEvent.setup();
+    renderApp('/settings');
+    const { dialog, newInput, reviewInput, spellingInput, applyCheckbox } = await openDefaultPlanDialog(user);
+    const saveBtn = within(dialog).getByRole('button', { name: '保存默认计划' });
+    const realGet = defaultPlanSvc.getDefaultDailyPlan;
+
+    // DF-14: No-op reset when already system default -> accurate no-change feedback, ZERO writes
+    const snapBeforeNoop = await snapshotAll16();
+    const saveSpyNoop = vi.spyOn(defaultPlanSvc, 'saveDefaultDailyPlan');
+    await user.click(within(dialog).getByRole('button', { name: '恢复系统默认值' }));
+    await within(dialog).findByText(/当前已是系统默认值（20 \/ 100 \/ 0），无需修改/);
+    expect(saveSpyNoop).not.toHaveBeenCalled();
+    expect(await snapshotAll16()).toEqual(snapBeforeNoop);
+    saveSpyNoop.mockRestore();
+
+    // DF-1 & DF-3 (original DPX-13): commit 55 -> post-commit read hangs -> peer modifies all 3 fields to 99/299/49 ->
+    // MUST NOT show green "已保存", MUST show alert describing external change while inputs reflect 99/299/49!
+    const writeSpy1 = vi.spyOn(defaultPlanSvc, 'saveDefaultDailyPlan');
+    const entered1 = deferred();
+    const gate1 = deferred();
+    const getSpy1 = vi.spyOn(defaultPlanSvc, 'getDefaultDailyPlan').mockImplementationOnce(async () => {
+      entered1.resolve();
+      await gate1.promise;
+      return realGet();
+    });
+    fireEvent.change(newInput, { target: { value: '55' } });
+    const click1 = user.click(saveBtn);
+    await entered1.promise;
+    await defaultPlanSvc.saveDefaultDailyPlan(
+      {
+        defaultTargets: { newWordTarget: 99, reviewTarget: 299, spellingTarget: 49 },
+        applyToToday: false,
+        expectedStudyDate: '2028-02-28',
+      },
+      0,
+    );
+    gate1.resolve();
+    await click1;
+    getSpy1.mockRestore();
+
+    const alert1 = await within(dialog).findByRole('alert');
+    expect(alert1.textContent).toContain('此前修改已提交，但每日默认计划随后发生变化，当前显示最新设置。');
+    expect(within(dialog).queryByText(/已保存每日默认计划/)).toBeNull();
+    expect(newInput.value).toBe('99');
+    expect(reviewInput.value).toBe('299');
+    expect(spellingInput.value).toBe('49');
+    expect(writeSpy1).toHaveBeenCalledTimes(2); // 1 UI write + 1 peer write
+    writeSpy1.mockRestore();
+
+    // DF-2: Peer modifies ONLY 1 field (spellingTarget) during post-commit read -> still detected as changed!
+    const entered2 = deferred();
+    const gate2 = deferred();
+    const getSpy2 = vi.spyOn(defaultPlanSvc, 'getDefaultDailyPlan').mockImplementationOnce(async () => {
+      entered2.resolve();
+      await gate2.promise;
+      return realGet();
+    });
+    fireEvent.change(newInput, { target: { value: '60' } });
+    const click2 = user.click(saveBtn);
+    await entered2.promise;
+    await defaultPlanSvc.saveDefaultDailyPlan(
+      {
+        defaultTargets: { newWordTarget: 60, reviewTarget: 299, spellingTarget: 51 },
+        applyToToday: false,
+        expectedStudyDate: '2028-02-28',
+      },
+      0,
+    );
+    gate2.resolve();
+    await click2;
+    getSpy2.mockRestore();
+    expect((await within(dialog).findByRole('alert')).textContent).toContain(
+      '此前修改已提交，但每日默认计划随后发生变化，当前显示最新设置。',
+    );
+    expect(spellingInput.value).toBe('51');
+
+    // DF-4: applyToToday=true, default matches, but peer overwrites today's plan -> accurate warning!
+    const entered4 = deferred();
+    const gate4 = deferred();
+    const getSpy4 = vi.spyOn(defaultPlanSvc, 'getDefaultDailyPlan').mockImplementationOnce(async () => {
+      entered4.resolve();
+      await gate4.promise;
+      return realGet();
+    });
+    await user.click(applyCheckbox);
+    fireEvent.change(newInput, { target: { value: '42' } });
+    const click4 = user.click(saveBtn);
+    await entered4.promise;
+    await updateDailyRecallPlan({ newWordTarget: 15, reviewTarget: 80 }, '2028-02-28', 0);
+    gate4.resolve();
+    await click4;
+    getSpy4.mockRestore();
+    expect((await within(dialog).findByRole('alert')).textContent).toContain(
+      '默认计划已保存，今日计划随后发生变化，当前显示最新设置。',
+    );
+
+    // DF-5: applyToToday=false, default matches, peer modifies today's plan -> does NOT falsely fail default and does NOT claim "今日计划保持不变"!
+    const entered5 = deferred();
+    const gate5 = deferred();
+    const getSpy5 = vi.spyOn(defaultPlanSvc, 'getDefaultDailyPlan').mockImplementationOnce(async () => {
+      entered5.resolve();
+      await gate5.promise;
+      return realGet();
+    });
+    expect(applyCheckbox.checked).toBe(false);
+    fireEvent.change(newInput, { target: { value: '43' } });
+    const click5 = user.click(saveBtn);
+    await entered5.promise;
+    await updateDailyRecallPlan({ newWordTarget: 18, reviewTarget: 85 }, '2028-02-28', 0);
+    gate5.resolve();
+    await click5;
+    getSpy5.mockRestore();
+    const status5 = await within(dialog).findByRole('status');
+    expect(status5.textContent).toContain('已保存每日默认计划');
+    expect(status5.textContent).toContain('今日计划另有更新');
+    expect(status5.textContent).not.toContain('今日计划保持不变');
+
+    // DF-6: Only unrelated setting (theme) changes during post-commit read -> still confirmed saved cleanly!
+    const entered6 = deferred();
+    const gate6 = deferred();
+    const getSpy6 = vi.spyOn(defaultPlanSvc, 'getDefaultDailyPlan').mockImplementationOnce(async () => {
+      entered6.resolve();
+      await gate6.promise;
+      return realGet();
+    });
+    fireEvent.change(newInput, { target: { value: '44' } });
+    const click6 = user.click(saveBtn);
+    await entered6.promise;
+    await updateSettings({ theme: 'dark' }, 0);
+    gate6.resolve();
+    await click6;
+    getSpy6.mockRestore();
+    expect((await within(dialog).findByRole('status')).textContent).toContain('已保存每日默认计划，今日计划保持不变');
+
+    // DF-12: After verified success, peer modifies defaults and foreground refresh fires -> stale green notice updates to alert!
+    await defaultPlanSvc.saveDefaultDailyPlan(
+      {
+        defaultTargets: { newWordTarget: 77, reviewTarget: 177, spellingTarget: 17 },
+        applyToToday: false,
+        expectedStudyDate: '2028-02-28',
+      },
+      0,
+    );
+    fireEvent.focus(window);
+    await waitFor(() => {
+      expect(within(dialog).getByRole('alert').textContent).toContain(
+        '此前修改已提交，但每日默认计划随后发生变化，当前显示最新设置。',
+      );
+    });
+    expect(newInput.value).toBe('77');
+
+    // DF-7: Distinguish explicit 20/100/0 from system default null!
+    // User explicitly saves 20/100/0 while peer resets to null during post-commit read -> MUST report external change!
+    const entered7 = deferred();
+    const gate7 = deferred();
+    const getSpy7 = vi.spyOn(defaultPlanSvc, 'getDefaultDailyPlan').mockImplementationOnce(async () => {
+      entered7.resolve();
+      await gate7.promise;
+      return realGet();
+    });
+    fireEvent.change(newInput, { target: { value: '20' } });
+    fireEvent.change(reviewInput, { target: { value: '100' } });
+    fireEvent.change(spellingInput, { target: { value: '0' } });
+    const click7 = user.click(saveBtn);
+    await entered7.promise;
+    await defaultPlanSvc.saveDefaultDailyPlan(
+      {
+        defaultTargets: null,
+        applyToToday: false,
+        expectedStudyDate: '2028-02-28',
+      },
+      0,
+    );
+    gate7.resolve();
+    await click7;
+    getSpy7.mockRestore();
+    expect((await within(dialog).findByRole('alert')).textContent).toContain(
+      '此前修改已提交，但每日默认计划随后发生变化，当前显示最新设置。',
+    );
+    expect((await getSettings()).defaultDailyTargets).toBeNull();
+  });
+
+  it('DF-8..DF-11, DF-13: 首次写后读失败、手动重核期他页再改、核对期跨日、代次不可用后完整恢复与关闭重开迟到读隔离', async () => {
+    function deferred<T = void>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    }
+
+    const user = userEvent.setup();
+    renderApp('/settings');
+    const first = await openDefaultPlanDialog(user);
+    const saveBtn = within(first.dialog).getByRole('button', { name: '保存默认计划' });
+    const realGet = defaultPlanSvc.getDefaultDailyPlan;
+
+    // DF-8 & DF-9: First post-commit read fails -> manual recheck in flight while peer modifies defaults ->
+    // zero duplicate writes and accurate divergence alert!
+    const writeSpy = vi.spyOn(defaultPlanSvc, 'saveDefaultDailyPlan');
+    const recheckEntered = deferred();
+    const recheckGate = deferred();
+    const getSpy = vi
+      .spyOn(defaultPlanSvc, 'getDefaultDailyPlan')
+      .mockRejectedValueOnce(new Error('first post-commit read fail'))
+      .mockImplementationOnce(async () => {
+        recheckEntered.resolve();
+        await recheckGate.promise;
+        return realGet();
+      });
+
+    fireEvent.change(first.newInput, { target: { value: '52' } });
+    await user.click(saveBtn);
+    await within(first.dialog).findByText(/设置已经提交，但暂时无法核对最新状态/);
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+
+    const recheckClick = user.click(within(first.dialog).getByRole('button', { name: '重新核对' }));
+    await recheckEntered.promise;
+    // Peer overwrites default while manual recheck is pending
+    await defaultPlanSvc.saveDefaultDailyPlan(
+      {
+        defaultTargets: { newWordTarget: 88, reviewTarget: 188, spellingTarget: 18 },
+        applyToToday: false,
+        expectedStudyDate: '2028-02-28',
+      },
+      0,
+    );
+    recheckGate.resolve();
+    await recheckClick;
+    getSpy.mockRestore();
+    expect(writeSpy).toHaveBeenCalledTimes(2); // 1 UI + 1 peer, ZERO duplicate UI writes!
+    expect((await within(first.dialog).findByText(/此前修改已提交，但每日默认计划随后发生变化/)).textContent).toBeTruthy();
+    expect(first.newInput.value).toBe('88');
+    writeSpy.mockRestore();
+
+    // DF-10: Study date rolls over during post-commit verify -> distinguishes commit studyDate (02-28) vs new studyDate (02-29)
+    const entered10 = deferred();
+    const gate10 = deferred();
+    const getSpy10 = vi.spyOn(defaultPlanSvc, 'getDefaultDailyPlan').mockImplementationOnce(async () => {
+      entered10.resolve();
+      await gate10.promise;
+      return realGet();
+    });
+    fireEvent.change(first.newInput, { target: { value: '58' } });
+    const click10 = user.click(saveBtn);
+    await entered10.promise;
+    vi.setSystemTime(new Date(2028, 1, 29, 10, 0, 0)); // rolls over to 2028-02-29!
+    gate10.resolve();
+    await click10;
+    getSpy10.mockRestore();
+    const status10 = await within(first.dialog).findByRole('status');
+    expect(status10.textContent).toContain('2028-02-28');
+    expect(status10.textContent).toContain('2028-02-29');
+
+    // DF-13: Close and reopen while slow read from previous open is still pending -> late read must NOT pollute reopened editor!
+    const lateReadEntered = deferred();
+    const lateReadGate = deferred();
+    const getSpy13 = vi.spyOn(defaultPlanSvc, 'getDefaultDailyPlan').mockImplementationOnce(async () => {
+      lateReadEntered.resolve();
+      await lateReadGate.promise;
+      return {
+        studyDate: '2028-02-28',
+        generation: 0,
+        defaultTargets: { newWordTarget: 999, reviewTarget: 999, spellingTarget: 999 },
+        effectiveDefaultTargets: { newWordTarget: 999, reviewTarget: 999, spellingTarget: 999 },
+        todayTargets: { newWordTarget: 999, reviewTarget: 999, spellingTarget: 999 },
+        hasTodayOverride: true,
+      };
+    });
+    fireEvent.focus(window);
+    await lateReadEntered.promise;
+    // Close first dialog and reopen a fresh second dialog
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '每日默认计划' })).toBeNull());
+    const reopened = await openDefaultPlanDialog(user);
+    expect(reopened.newInput.value).toBe('58');
+    expect(reopened.applyCheckbox.checked).toBe(false);
+    // Resolve stale read from closed first dialog
+    await act(async () => {
+      lateReadGate.resolve();
+    });
+    expect(reopened.newInput.value).toBe('58');
+    getSpy13.mockRestore();
+
+    // DF-11: generation-unavailable during post-commit verify (strictly read-only, never misreports restored),
+    // followed by real silent restore -> manual recheck transitions to highest-priority generation-changed terminal state!
+    const restore = await prepareSilentRestore();
+    const writeSpy11 = vi.spyOn(defaultPlanSvc, 'saveDefaultDailyPlan');
+    const getSpy11 = vi
+      .spyOn(defaultPlanSvc, 'getDefaultDailyPlan')
+      .mockRejectedValueOnce(new DataGenerationError('generation-unavailable'))
+      .mockImplementation(realGet);
+    fireEvent.change(reopened.newInput, { target: { value: '63' } });
+    await user.click(within(reopened.dialog).getByRole('button', { name: '保存默认计划' }));
+    await within(reopened.dialog).findByText(/设置已经提交，但暂时无法核对最新状态/);
+    expect(within(reopened.dialog).queryByText(/数据已恢复/)).toBeNull();
+    expect(writeSpy11).toHaveBeenCalledTimes(1);
+
+    await restore();
+    const afterRestoreSnap = await snapshotAll16();
+    await user.click(within(reopened.dialog).getByRole('button', { name: '重新核对' }));
+    await within(reopened.dialog).findByText(/数据已恢复，旧操作未执行或已失效/);
+    expect((within(reopened.dialog).getByRole('button', { name: '保存默认计划' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(writeSpy11).toHaveBeenCalledTimes(1); // ZERO duplicate writes!
+    expect(await snapshotAll16()).toEqual(afterRestoreSnap);
+    writeSpy11.mockRestore();
+    getSpy11.mockRestore();
   });
 });

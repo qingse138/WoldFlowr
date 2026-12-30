@@ -490,3 +490,91 @@ test('8D-3a-Fix-1 每日默认计划专项：默认保存保留今天、03:59→
     spellingTarget: 0,
   });
 });
+
+test('PR #33 AUDIT33-P2-1 (DF-1): 写后核对挂起期间他页修改默认计划，绝不误报已保存并展示最新设置', async ({ page, context, pages }) => {
+  await setupWithBook(page, pages);
+
+  await go(page, pages, '/settings');
+  await button(page, /每日默认计划/).click();
+  const defDialog = page.getByRole('dialog', { name: '每日默认计划' });
+  await expect(defDialog.getByLabel('每日新词目标')).toHaveValue('20');
+
+  // Hold the post-commit readonly transaction reading settings/dailyPlans right after settings.put commits
+  const gate = await page.evaluateHandle(() => {
+    const origPut = IDBObjectStore.prototype.put;
+    const origGet = IDBObjectStore.prototype.get;
+    const state = {
+      settingsPuts: 0,
+      held: false,
+      release: () => {},
+      origPut,
+      origGet,
+    };
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (this.name === 'user4_settings') state.settingsPuts++;
+      return origPut.call(this, value, key);
+    };
+    IDBObjectStore.prototype.get = function (key) {
+      if (
+        state.settingsPuts === 1 &&
+        !state.held &&
+        this.name === 'user4_settings' &&
+        this.transaction.mode === 'readonly'
+      ) {
+        const req = origGet.call(this, key);
+        Object.defineProperty(req, 'onsuccess', {
+          set(handler: (event: Event) => void) {
+            req.addEventListener(
+              'success',
+              (event) => {
+                state.held = true;
+                state.release = () => handler.call(req, event);
+              },
+              { once: true },
+            );
+          },
+        });
+        return req;
+      }
+      return origGet.call(this, key);
+    };
+    return state;
+  });
+
+  await defDialog.getByLabel('每日新词目标').fill('55');
+  await button(defDialog, '保存默认计划').click();
+  await expect.poll(() => gate.evaluate((s) => s.held)).toBe(true);
+
+  // Peer tab saves 99 / 299 / 49 while main page post-commit read is paused!
+  const peer = await context.newPage();
+  await peer.setViewportSize(PHONE);
+  await peer.clock.setFixedTime(AT);
+  await go(peer, pages, '/settings');
+  await button(peer, /每日默认计划/).click();
+  const peerDialog = peer.getByRole('dialog', { name: '每日默认计划' });
+  await expect(peerDialog.getByLabel('每日新词目标')).toHaveValue('55');
+  await peerDialog.getByLabel('每日新词目标').fill('99');
+  await peerDialog.getByLabel('每日复习上限').fill('299');
+  await peerDialog.getByLabel('每日拼写目标').fill('49');
+  await button(peerDialog, '保存默认计划').click();
+  await expect(peerDialog.getByText(/已保存每日默认计划，今日计划保持不变/)).toBeVisible();
+  await peer.close();
+
+  // Release main page's paused read and trigger foreground refresh -> MUST NOT claim green saved while showing 99!
+  await page.bringToFront();
+  await gate.evaluate((s) => {
+    IDBObjectStore.prototype.put = s.origPut;
+    IDBObjectStore.prototype.get = s.origGet;
+    s.release();
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+
+  await expect(defDialog.getByLabel('每日新词目标')).toHaveValue('99');
+  await expect(defDialog.getByLabel('每日复习上限')).toHaveValue('299');
+  await expect(defDialog.getByLabel('每日拼写目标')).toHaveValue('49');
+  await expect(defDialog.getByRole('alert')).toContainText(
+    '此前修改已提交，但每日默认计划随后发生变化，当前显示最新设置。',
+  );
+  await expect(defDialog.getByText(/已保存每日默认计划/)).toHaveCount(0);
+  expect(await gate.evaluate((s) => s.settingsPuts)).toBe(1);
+});
