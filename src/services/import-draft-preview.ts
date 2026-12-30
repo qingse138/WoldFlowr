@@ -901,6 +901,23 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
       ? [database.runtimeState, database.wordbooks, database.dictionaryImports]
       : [database.runtimeState, database.wordbooks, ...wordIdentityTables(database)];
 
+    // Track the highest-priority non-abort error outside Dexie's transaction settlement so a late
+    // `tx.abort()` from a microtask abort signal can never mask a genuine DataError or business error.
+    let hasNonAbortError = false;
+    let firstNonAbortError: unknown = null;
+    const recordNonAbortError = (error: unknown) => {
+      if (isAbortDerivedError(error)) return;
+      if (!hasNonAbortError) {
+        hasNonAbortError = true;
+        firstNonAbortError = error;
+      } else if (
+        error instanceof DataGenerationError &&
+        !(firstNonAbortError instanceof DataGenerationError)
+      ) {
+        firstNonAbortError = error;
+      }
+    };
+
     try {
       const outcome = await database.transaction('r', txTables, async (tx): Promise<TxOutcome<ImportDraftPreviewResult>> => {
         const ownsTransaction = !isNestedInSameDb && !(tx as { parent?: unknown }).parent;
@@ -928,20 +945,26 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
             database.dictionaryImports.get('builtin'),
           ]);
           if (genResult.status === 'rejected' && genResult.reason instanceof DataGenerationError) {
+            recordNonAbortError(genResult.reason);
             throw genResult.reason;
           }
           if (genResult.status === 'fulfilled') {
             if (expectedGeneration !== undefined && genResult.value !== expectedGeneration) {
-              throw new DataGenerationError('generation-changed');
+              const genErr = new DataGenerationError('generation-changed');
+              recordNonAbortError(genErr);
+              throw genErr;
             }
           }
           if (genResult.status === 'rejected' && !isAbortDerivedError(genResult.reason)) {
+            recordNonAbortError(genResult.reason);
             throw genResult.reason;
           }
           if (bookResult.status === 'rejected' && !isAbortDerivedError(bookResult.reason)) {
+            recordNonAbortError(bookResult.reason);
             throw bookResult.reason;
           }
           if (dictResult.status === 'rejected' && !isAbortDerivedError(dictResult.reason)) {
+            recordNonAbortError(dictResult.reason);
             throw dictResult.reason;
           }
           assertNotAborted(signal);
@@ -1103,73 +1126,127 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
             ];
 
             // Bounded schema-constant set of concurrent read-only scanners (at most 14 tasks when mixed ASCII+non-ASCII).
-            const scanTasks: Array<Promise<void>> = [];
+            // Link caller abort signal and internal fail-fast abort so any real non-abort error immediately
+            // stops sibling scanners while preserving the real error over any abort-derived rejection.
+            const scanController = new AbortController();
+            const onCallerScanAbort = () => {
+              if (!scanController.signal.aborted) {
+                scanController.abort();
+              }
+            };
+            if (signal?.aborted) {
+              scanController.abort();
+            } else {
+              signal?.addEventListener('abort', onCallerScanAbort, { once: true });
+            }
 
-            if (activeVersion !== null) {
+            try {
+              const scanSignal = scanController.signal;
+              const scanTasks: Array<Promise<void>> = [];
+
+              if (activeVersion !== null) {
+                scanTasks.push(
+                  scanSortedNormalizedKeys(
+                    idbTx.objectStore(database.dictionary.name).index('[version+normalizedWord]'),
+                    unresolvedKeys,
+                    unresolvedKeySet,
+                    activeVersion,
+                    addDictIdentity,
+                    scanSignal,
+                  ),
+                );
+              }
+
               scanTasks.push(
                 scanSortedNormalizedKeys(
-                  idbTx.objectStore(database.dictionary.name).index('[version+normalizedWord]'),
+                  idbTx.objectStore(database.customWords.name).index('normalizedWord'),
                   unresolvedKeys,
                   unresolvedKeySet,
-                  activeVersion,
-                  addDictIdentity,
-                  signal,
+                  null,
+                  addIdentity,
+                  scanSignal,
                 ),
               );
-            }
 
-            scanTasks.push(
-              scanSortedNormalizedKeys(
-                idbTx.objectStore(database.customWords.name).index('normalizedWord'),
-                unresolvedKeys,
-                unresolvedKeySet,
-                null,
-                addIdentity,
-                signal,
-              ),
-            );
-
-            for (const { source, mode } of refSources) {
-              if (asciiTrie !== null) {
-                scanTasks.push(
-                  scanCaseInsensitiveAsciiWordIds(
-                    source,
-                    mode,
-                    asciiTrie,
-                    asciiKeySet,
-                    minKey,
-                    maxKey,
-                    addIdentity,
-                    signal,
-                  ),
-                );
-              }
-              if (nonAsciiRanges.length > 0) {
-                scanTasks.push(
-                  scanNonAsciiPrefixWordIds(
-                    source,
-                    mode,
-                    nonAsciiRanges,
-                    minKey,
-                    maxKey,
-                    addIdentity,
-                    signal,
-                  ),
-                );
-              }
-            }
-
-            scanTasks.push(
-              activeSessions(database).each((session) => {
-                assertNotAborted(signal);
-                for (const id of sessionWordIds(session)) {
-                  addIdentity(id);
+              for (const { source, mode } of refSources) {
+                if (asciiTrie !== null) {
+                  scanTasks.push(
+                    scanCaseInsensitiveAsciiWordIds(
+                      source,
+                      mode,
+                      asciiTrie,
+                      asciiKeySet,
+                      minKey,
+                      maxKey,
+                      addIdentity,
+                      scanSignal,
+                    ),
+                  );
                 }
-              }),
-            );
+                if (nonAsciiRanges.length > 0) {
+                  scanTasks.push(
+                    scanNonAsciiPrefixWordIds(
+                      source,
+                      mode,
+                      nonAsciiRanges,
+                      minKey,
+                      maxKey,
+                      addIdentity,
+                      scanSignal,
+                    ),
+                  );
+                }
+              }
 
-            await Dexie.Promise.all(scanTasks);
-            assertNotAborted(signal);
+              scanTasks.push(
+                activeSessions(database).each((session) => {
+                  assertNotAborted(scanSignal);
+                  for (const id of sessionWordIds(session)) {
+                    addIdentity(id);
+                  }
+                }),
+              );
+
+              let hasScanRealError = false;
+              let firstScanRealError: unknown = null;
+              const trackedTasks = scanTasks.map((task) =>
+                Dexie.Promise.resolve(task).then(
+                  () => ({ status: 'fulfilled' as const }),
+                  (reason: unknown) => {
+                    if (!isAbortDerivedError(reason)) {
+                      if (!hasScanRealError) {
+                        hasScanRealError = true;
+                        firstScanRealError = reason;
+                      }
+                      recordNonAbortError(reason);
+                      if (!scanController.signal.aborted) {
+                        scanController.abort();
+                      }
+                    }
+                    return { status: 'rejected' as const, reason };
+                  },
+                ),
+              );
+
+              const scanResults = await Dexie.Promise.all(trackedTasks);
+              if (hasScanRealError) {
+                throw firstScanRealError;
+              }
+              for (const res of scanResults) {
+                if (res.status === 'rejected' && !isAbortDerivedError(res.reason)) {
+                  recordNonAbortError(res.reason);
+                  throw res.reason;
+                }
+              }
+              assertNotAborted(signal);
+              for (const res of scanResults) {
+                if (res.status === 'rejected') {
+                  throw res.reason;
+                }
+              }
+            } finally {
+              signal?.removeEventListener('abort', onCallerScanAbort);
+            }
           }
 
           // 4. Resolve every input spelling in exact `importWords` order.
@@ -1301,8 +1378,19 @@ export function createImportDraftPreviewService(database: WordFlowDatabase) {
       }
       return outcome.value;
     } catch (error) {
+      if (error instanceof DataGenerationError) {
+        throw error;
+      }
+      if (hasNonAbortError) {
+        if (firstNonAbortError instanceof DataGenerationError) {
+          throw firstNonAbortError;
+        }
+        if (error instanceof WordbookError || error instanceof WordImportError) {
+          throw error;
+        }
+        throw firstNonAbortError;
+      }
       if (
-        error instanceof DataGenerationError ||
         error instanceof WordbookError ||
         error instanceof WordImportError
       ) {

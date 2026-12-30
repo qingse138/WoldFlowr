@@ -763,7 +763,7 @@ describe('P2-NEW-3 transaction ownership & nested cancel safety (TX-1..TX-20)', 
         svc.previewImportDraft('book-a', ['tx16errword'], { expectedGeneration: 0, signal: c16.signal }),
       ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
 
-      // Also verify native DataError followed by late microtask abort keeps DataError (never masked as AbortError)
+      // First-index native DataError followed by late microtask abort keeps DataError (never masked as AbortError)
       const c16Late = new AbortController();
       injectNativeDataError = true;
       IDBIndex.prototype.openKeyCursor = function (...args: Parameters<typeof origOpenKey>) {
@@ -777,30 +777,141 @@ describe('P2-NEW-3 transaction ownership & nested cancel safety (TX-1..TX-20)', 
       await expect(
         svc.previewImportDraft('book-a', ['tx16errword2'], { expectedGeneration: 0, signal: c16Late.signal }),
       ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
+
+      // 8D3-P3-1 Case 1: later parallel recallReviews.[wordId+reviewedAt] DataError + microtask abort MUST keep DataError
+      const c16Recall = new AbortController();
+      let injectedRecall = false;
+      IDBIndex.prototype.openKeyCursor = function (...args: Parameters<typeof origOpenKey>) {
+        if (!injectedRecall && this.name === '[wordId+reviewedAt]' && this.objectStore.name.includes('recallReviews')) {
+          injectedRecall = true;
+          queueMicrotask(() => c16Recall.abort());
+          return origOpenKey.call(this, Number.NaN as unknown as IDBKeyRange);
+        }
+        return origOpenKey.apply(this, args);
+      };
+      await expect(
+        svc.previewImportDraft('book-a', ['tx16recallerr'], { expectedGeneration: 0, signal: c16Recall.signal }),
+      ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
+      expect(injectedRecall).toBe(true);
+
+      // 8D3-P3-1 Case 3: earlier dictionary scanner queues microtask abort BEFORE later spellingReviews throws DataError -> MUST keep DataError
+      const c16Spelling = new AbortController();
+      let hitDict = false;
+      let hitSpelling = false;
+      IDBIndex.prototype.openKeyCursor = function (...args: Parameters<typeof origOpenKey>) {
+        if (!hitDict && this.name === '[version+normalizedWord]') {
+          hitDict = true;
+          queueMicrotask(() => c16Spelling.abort());
+          return origOpenKey.apply(this, args);
+        }
+        if (!hitSpelling && this.name === '[wordId+reviewedAt]' && this.objectStore.name.includes('spellingReviews')) {
+          hitSpelling = true;
+          return origOpenKey.call(this, Number.NaN as unknown as IDBKeyRange);
+        }
+        return origOpenKey.apply(this, args);
+      };
+      await expect(
+        svc.previewImportDraft('book-a', ['tx16spellerr'], { expectedGeneration: 0, signal: c16Spelling.signal }),
+      ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
+      expect(hitDict).toBe(true);
+      expect(hitSpelling).toBe(true);
+
+      // Abort BEFORE TransactionInactiveError -> MUST normalize to AbortError (not leak TransactionInactiveError)
+      const c16TxInactive = new AbortController();
+      let injectedInactive = false;
+      IDBIndex.prototype.openKeyCursor = function (...args: Parameters<typeof origOpenKey>) {
+        if (!injectedInactive && this.name === '[wordId+reviewedAt]') {
+          injectedInactive = true;
+          c16TxInactive.abort();
+          throw new DOMException('Transaction is inactive', 'TransactionInactiveError');
+        }
+        return origOpenKey.apply(this, args);
+      };
+      await expect(
+        svc.previewImportDraft('book-a', ['tx16inactive'], { expectedGeneration: 0, signal: c16TxInactive.signal }),
+      ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'AbortError');
+      expect(injectedInactive).toBe(true);
+
+      // Nested caller catches DataError -> outer write commits cleanly; uncaught DataError -> outer write rolls back completely
+      const snapNested = await snapshotAll(db);
+      let injectNestedCaught = true;
+      IDBIndex.prototype.openKeyCursor = function (...args: Parameters<typeof origOpenKey>) {
+        if (injectNestedCaught && this.name === '[wordId+reviewedAt]' && this.objectStore.name.includes('spellingReviews')) {
+          injectNestedCaught = false;
+          return origOpenKey.call(this, Number.NaN as unknown as IDBKeyRange);
+        }
+        return origOpenKey.apply(this, args);
+      };
+      await runDataWrite(db, 0, [db.wordbooks, ...wordIdentityTables(db)], async () => {
+        await db.wordbooks.put({ id: 'tx16-caught-ok', name: 'CaughtOK', createdAt: 5000 });
+        await expect(
+          svc.previewImportDraft('book-a', ['tx16nested1'], { expectedGeneration: 0 }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
+      });
+      expect((await db.wordbooks.get('tx16-caught-ok'))?.name).toBe('CaughtOK');
+      await db.wordbooks.delete('tx16-caught-ok');
+      expect(await snapshotAll(db)).toEqual(snapNested);
+
+      let injectNestedUncaught = true;
+      IDBIndex.prototype.openKeyCursor = function (...args: Parameters<typeof origOpenKey>) {
+        if (injectNestedUncaught && this.name === '[wordId+reviewedAt]' && this.objectStore.name.includes('recallReviews')) {
+          injectNestedUncaught = false;
+          return origOpenKey.call(this, Number.NaN as unknown as IDBKeyRange);
+        }
+        return origOpenKey.apply(this, args);
+      };
+      await expect(
+        runDataWrite(db, 0, [db.wordbooks, ...wordIdentityTables(db)], async () => {
+          await db.wordbooks.put({ id: 'tx16-uncaught-rollback', name: 'RollbackMe', createdAt: 5001 });
+          await svc.previewImportDraft('book-a', ['tx16nested2'], { expectedGeneration: 0 });
+        }),
+      ).rejects.toSatisfy((e: unknown) => e instanceof Error && e.name === 'DataError');
+      expect(await snapshotAll(db)).toEqual(snapNested);
     } finally {
       IDBIndex.prototype.openKeyCursor = origOpenKey;
     }
 
-    // TX-17: generation-changed & generation-unavailable precedence (both standalone and nested, including with late abort)
-    await expect(svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 99 })).rejects.toSatisfy(
-      (e: unknown) => e instanceof DataGenerationError && e.code === 'generation-changed',
-    );
-    await runDataWrite(db, 0, [db.wordbooks, ...wordIdentityTables(db)], async () => {
-      await expect(svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 99 })).rejects.toSatisfy(
-        (e: unknown) => e instanceof DataGenerationError && e.code === 'generation-changed',
-      );
-    });
-    const savedGen = await db.runtimeState.get('generation');
-    await db.runtimeState.delete('generation');
-    await expect(svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 0 })).rejects.toSatisfy(
-      (e: unknown) => e instanceof DataGenerationError && e.code === 'generation-unavailable',
-    );
-    await db.transaction('r', [db.runtimeState, db.wordbooks, ...wordIdentityTables(db)], async () => {
-      await expect(svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 0 })).rejects.toSatisfy(
-        (e: unknown) => e instanceof DataGenerationError && e.code === 'generation-unavailable',
-      );
-    });
-    if (savedGen) await db.runtimeState.put(savedGen);
+    // TX-17: generation-changed & generation-unavailable precedence (standalone & nested, both without abort and with real late abort)
+    for (const withLateAbort of [false, true]) {
+      const origDictGet = db.dictionaryImports.get.bind(db.dictionaryImports);
+      const makeSignal = () => {
+        const ac = new AbortController();
+        if (withLateAbort) {
+          db.dictionaryImports.get = (async (...args: Parameters<typeof origDictGet>) => {
+            const res = await origDictGet(...args);
+            ac.abort();
+            return res;
+          }) as typeof db.dictionaryImports.get;
+        }
+        return ac.signal;
+      };
+      try {
+        await expect(
+          svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 99, signal: makeSignal() }),
+        ).rejects.toSatisfy((e: unknown) => e instanceof DataGenerationError && e.code === 'generation-changed');
+        await runDataWrite(db, 0, [db.wordbooks, ...wordIdentityTables(db)], async () => {
+          await expect(
+            svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 99, signal: makeSignal() }),
+          ).rejects.toSatisfy((e: unknown) => e instanceof DataGenerationError && e.code === 'generation-changed');
+        });
+        const savedGen = await db.runtimeState.get('generation');
+        await db.runtimeState.delete('generation');
+        try {
+          await expect(
+            svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 0, signal: makeSignal() }),
+          ).rejects.toSatisfy((e: unknown) => e instanceof DataGenerationError && e.code === 'generation-unavailable');
+          await db.transaction('r', [db.runtimeState, db.wordbooks, ...wordIdentityTables(db)], async () => {
+            await expect(
+              svc.previewImportDraft('book-a', ['apple'], { expectedGeneration: 0, signal: makeSignal() }),
+            ).rejects.toSatisfy((e: unknown) => e instanceof DataGenerationError && e.code === 'generation-unavailable');
+          });
+        } finally {
+          if (savedGen) await db.runtimeState.put(savedGen);
+        }
+      } finally {
+        db.dictionaryImports.get = origDictGet;
+      }
+    }
 
     // TX-19: 30x rapid cancel/restart cycles -> zero listener leaks, zero unhandled rejections, zero writes
     const snap19 = await snapshotAll(db);
@@ -826,7 +937,10 @@ describe('P2-NEW-3 transaction ownership & nested cancel safety (TX-1..TX-20)', 
         ctrl.abort();
         await expect(prom).rejects.toMatchObject({ name: 'AbortError' });
       }
-      await new Promise((r) => setTimeout(r, 20));
+      // Deterministically drain IndexedDB transaction queue & Node event loop (zero fixed millisecond sleep)
+      await db.transaction('r', [db.runtimeState], () => db.runtimeState.get('generation'));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(activeListeners).toBe(0);
       expect(unhandled).toEqual([]);
       expect(await snapshotAll(db)).toEqual(snap19);

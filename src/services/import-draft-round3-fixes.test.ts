@@ -930,7 +930,9 @@ describe('P2-B: True cold-start Unicode nested transaction atomicity (UB-1..UB-2
           await db.delete();
         }
       }
-      await new Promise((r) => setTimeout(r, 10));
+      // Deterministically flush Node macrotask/microtask rejection hooks after all db.delete() cycles finish
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
