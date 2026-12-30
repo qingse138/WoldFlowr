@@ -301,6 +301,7 @@ export function ImportPage() {
   const { showToast } = useToast();
 
   const [targetBook, setTargetBook] = useState<Wordbook | null>(null);
+  const [lastValidBook, setLastValidBook] = useState<Wordbook | null>(null);
   const [bookLoading, setBookLoading] = useState(true);
   const [bookLoadError, setBookLoadError] = useState<string | null>(null);
   const [pickerEpoch, setPickerEpoch] = useState<number | null>(null);
@@ -309,6 +310,8 @@ export function ImportPage() {
   const [lostTarget, setLostTarget] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [draftRestored, setDraftRestored] = useState(false);
+  const draftRestoredRef = useRef(false);
+  draftRestoredRef.current = draftRestored;
   const [draftCheckEnabled, setDraftCheckEnabled] = useState(false);
   const prepared = useRef<{ book: Wordbook; checkDraft: boolean } | null>(null);
 
@@ -319,6 +322,8 @@ export function ImportPage() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const selectedFileRef = useRef<File | null>(null);
+  selectedFileRef.current = selectedFile;
   const [encoding, setEncoding] = useState<EncodingChoice>('auto');
   const [csvHeaderChoice, setCsvHeaderChoice] = useState<CsvHeaderChoice>('auto');
   const [csvDelimiter, setCsvDelimiter] = useState<CsvDelimiterChoice>(',');
@@ -359,21 +364,20 @@ export function ImportPage() {
   const aliveRef = useRef(true);
   const pageEpochRef = useRef(0);
 
-  const hasInputDraft =
-    manualText.trim().length > 0 ||
-    pasteText.trim().length > 0 ||
-    selectedFile !== null;
+  const hasManualDraft = manualText.trim().length > 0;
+  const hasPasteDraft = pasteText.trim().length > 0;
+  const hasFileDraft = selectedFile !== null;
+  const hasInputDraft = hasManualDraft || hasPasteDraft || hasFileDraft;
   const hasPendingAmbiguous = result !== null && result.ambiguous.length > 0;
   const inRestoreTerminal = draftRestored || recovery?.problem === 'restored';
-  const hasProtectableDraft =
-    !inRestoreTerminal &&
-    Boolean(targetBook && targetBook.id === bookId) &&
-    (result === null ? hasInputDraft : hasPendingAmbiguous);
+  // Keep valid uncommitted drafts protected regardless of target loading/failure/missing state
+  // and across multi-tab imports when other tabs still hold uncommitted content.
+  const hasProtectableDraft = !inRestoreTerminal && (hasInputDraft || hasPendingAmbiguous);
 
   const leaveGuard = useNavigationGuard({
     when: hasProtectableDraft,
     shouldBlock: ({ nextPathname }) => {
-      if (result === null && nextPathname && /^\/books\/[^/]+\/import\/?$/.test(nextPathname)) {
+      if (!hasPendingAmbiguous && nextPathname && /^\/books\/[^/]+\/import\/?$/.test(nextPathname)) {
         return false;
       }
       return true;
@@ -420,12 +424,15 @@ export function ImportPage() {
     setRecovery(null);
     setCheckingTarget(false);
     setLostTarget(false);
-    setDraftRestored(false);
+    if (!draftRestoredRef.current) {
+      setDraftRestored(false);
+    }
     setDraftError(null);
     const loaded = prepared.current;
     prepared.current = null;
     if (loaded && loaded.book.id === bookId) {
       setTargetBook(loaded.book);
+      setLastValidBook(loaded.book);
       setBookLoadError(null);
       setBookLoading(false);
       if (loaded.checkDraft) setDraftCheckEnabled(true);
@@ -445,10 +452,14 @@ export function ImportPage() {
       (found) => {
         if (!alive || !aliveRef.current || epoch !== pageEpochRef.current) return;
         setTargetBook(found);
+        if (found) setLastValidBook(found);
         setBookLoading(false);
       },
       (err: unknown) => {
         if (!alive || !aliveRef.current || epoch !== pageEpochRef.current) return;
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setDraftRestored(true);
+        }
         setBookLoadError(describeError(err));
         setBookLoading(false);
       },
@@ -713,6 +724,10 @@ export function ImportPage() {
     if (!targetBook || lostTarget || operationLockRef.current !== null || !canSubmit) return;
 
     const boundBook = targetBook;
+    const submittedTab = tab;
+    const submittedManual = manualText;
+    const submittedPaste = pasteText;
+    const submittedFile = selectedFile;
     const epoch = pageEpochRef.current;
     const token = Symbol('import-submit');
     operationLockRef.current = token;
@@ -721,18 +736,18 @@ export function ImportPage() {
 
     try {
       let importRes: WordImportResult;
-      if (tab === 'manual') {
+      if (submittedTab === 'manual') {
         importRes = await importWordInput(boundBook.id, {
           format: 'manual',
-          text: manualText,
+          text: submittedManual,
         }, undefined, generation);
-      } else if (tab === 'paste') {
+      } else if (submittedTab === 'paste') {
         importRes = await importWordInput(boundBook.id, {
           format: 'paste',
-          text: pasteText,
+          text: submittedPaste,
         }, undefined, generation);
       } else {
-        if (!selectedFile) return;
+        if (!submittedFile) return;
         const options: WordImportFileOptions = {
           encoding: toEncodingOption(encoding),
         };
@@ -747,7 +762,7 @@ export function ImportPage() {
           options.csvHeader = toCsvHeaderOption(csvHeaderChoice);
           options.csvWordColumn = activeCsvColumn;
         }
-        importRes = await importWordFile(boundBook.id, selectedFile, options, generation);
+        importRes = await importWordFile(boundBook.id, submittedFile, options, generation);
       }
 
       try {
@@ -756,6 +771,20 @@ export function ImportPage() {
         // Ignore non-fatal sidebar/list refresh failure after committed import
       }
       if (!aliveRef.current || epoch !== pageEpochRef.current) return;
+
+      // Clear ONLY the successfully submitted tab (and only if unchanged since submit started)
+      // so remaining uncommitted drafts in other tabs remain protected and editable.
+      if (submittedTab === 'manual') {
+        setManualText((curr) => (curr === submittedManual ? '' : curr));
+      } else if (submittedTab === 'paste') {
+        setPasteText((curr) => (curr === submittedPaste ? '' : curr));
+      } else if (submittedTab === 'file' && selectedFileRef.current === submittedFile) {
+        setSelectedFile(null);
+        setUserCsvColumn(undefined);
+        setCsvHeaderChoice('auto');
+        setCsvDelimiter(',');
+        invalidateFilePreview(false);
+      }
 
       hydratedUnmatchedRef.current = new Set();
       setDraftCheckEnabled(false);
@@ -768,6 +797,9 @@ export function ImportPage() {
       setVisibleUnmatchedLimit(RESULT_BATCH_SIZE);
     } catch (err: unknown) {
       if (aliveRef.current && epoch === pageEpochRef.current) {
+        if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+          setDraftRestored(true);
+        }
         setSubmitError(describeImportFileError(err, selectedFileExt));
       }
     } finally {
@@ -1033,24 +1065,139 @@ export function ImportPage() {
     if (operationLockRef.current !== null || pendingDeleteItem) return;
     pageEpochRef.current += 1;
     hydratedUnmatchedRef.current = new Set();
-    filePreviewSeqRef.current += 1;
     setResult(null);
     setDraftCheckEnabled(false);
     setSelections(new Map());
     setAmbiguousError(null);
-    setManualText('');
-    setPasteText('');
-    setSelectedFile(null);
-    setFileLoading(false);
-    setFileWords(null);
-    setCsvPreview(null);
-    setFileError(null);
     setSubmitError(null);
-    setUserCsvColumn(undefined);
     setOpeningEditorId(null);
     setEditingWordId(null);
     setPendingDeleteItem(null);
+    // Preserve uncommitted drafts in other tabs (already-submitted tab was cleared on commit).
+    // If the active tab is empty, focus the first tab that still has uncommitted content.
+    const currentTabHasDraft =
+      (tab === 'manual' && hasManualDraft) ||
+      (tab === 'paste' && hasPasteDraft) ||
+      (tab === 'file' && hasFileDraft);
+    if (!currentTabHasDraft) {
+      if (hasManualDraft) setTab('manual');
+      else if (hasPasteDraft) setTab('paste');
+      else if (hasFileDraft) setTab('file');
+    }
   };
+
+  // Load the destination before replacing the route, so the mounted form still
+  // owns the original book, File, parsing options and text if the target vanished.
+  // Always validate live generation regardless of whether a draft exists.
+  async function enterTarget(
+    id: WordbookId,
+    current: () => boolean,
+    expectedGeneration: DataGeneration = generation,
+  ) {
+    const [destination, live] = await Promise.allSettled([
+      getWordbook(id),
+      getDataGeneration(),
+    ]);
+    if (!current()) return;
+    if (live.status === 'rejected') throw live.reason;
+    if (live.value !== expectedGeneration) throw new DataGenerationError('generation-changed');
+    if (destination.status === 'rejected') throw destination.reason;
+    const found = destination.value;
+    if (!found) {
+      const hasValidMountedTarget = Boolean(targetBook && targetBook.id === bookId);
+      setRecovery(null);
+      setPickerEpoch(null);
+      if (hasValidMountedTarget) {
+        setLostTarget(true);
+        setDraftError(id === bookId ? '原目标也已不可用，请重新选择。' : null);
+      } else {
+        setDraftError(
+          id === lastValidBook?.id
+            ? '原目标也已不可用，请重新选择。'
+            : '所选目标词本已不存在，请重新选择。',
+        );
+      }
+      return;
+    }
+    setLastValidBook(found);
+    const hadRecoveryState = lostTarget || !targetBook || targetBook.id !== bookId;
+    const enableDraftCheck = hadRecoveryState && hasInputDraft;
+    if (id === bookId) {
+      setTargetBook(found);
+      setBookLoadError(null);
+      if (enableDraftCheck) setDraftCheckEnabled(true);
+      setLostTarget(false);
+      setDraftError(null);
+      setPickerEpoch(null);
+    } else {
+      prepared.current = { book: found, checkDraft: enableDraftCheck };
+      setPickerEpoch(null);
+      await navigate(bookImportPath(id), { replace: true });
+    }
+  }
+
+  async function recoverDraft(id: WordbookId) {
+    if (draftRestored || operationLockRef.current !== null) return;
+    const epoch = pageEpochRef.current;
+    const token = Symbol('draft-target');
+    operationLockRef.current = token;
+    const current = () => aliveRef.current && epoch === pageEpochRef.current && operationLockRef.current === token;
+    setCheckingTarget(true);
+    setDraftError(null);
+    try {
+      await enterTarget(id, current);
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof DataGenerationError && err.code === 'generation-changed') setDraftRestored(true);
+      else setDraftError(describeError(err));
+    } finally {
+      if (current()) {
+        operationLockRef.current = null;
+        setCheckingTarget(false);
+      }
+    }
+  }
+
+  async function retryLoadTarget() {
+    if (!bookId || draftRestored || operationLockRef.current !== null) return;
+    const epoch = pageEpochRef.current;
+    const token = Symbol('retry-target');
+    operationLockRef.current = token;
+    const current = () => aliveRef.current && epoch === pageEpochRef.current && operationLockRef.current === token;
+    setCheckingTarget(true);
+    setDraftError(null);
+    try {
+      const [destination, live] = await Promise.allSettled([
+        getWordbook(bookId),
+        getDataGeneration(),
+      ]);
+      if (!current()) return;
+      if (live.status === 'rejected') throw live.reason;
+      if (live.value !== generation) throw new DataGenerationError('generation-changed');
+      if (destination.status === 'rejected') throw destination.reason;
+      const found = destination.value;
+      setBookLoadError(null);
+      setTargetBook(found);
+      if (found) {
+        setLastValidBook(found);
+        if (hasInputDraft) setDraftCheckEnabled(true);
+      }
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+        setDraftRestored(true);
+      } else {
+        const message = describeError(err);
+        setBookLoadError(message);
+        setDraftError(message);
+      }
+    } finally {
+      if (current()) {
+        operationLockRef.current = null;
+        setCheckingTarget(false);
+      }
+    }
+  }
 
   if (bookLoading) {
     return (
@@ -1062,25 +1209,98 @@ export function ImportPage() {
             <span>正在加载…</span>
           </div>
         </div>
+        {leaveGuardDialog}
       </>
     );
   }
 
   if (!targetBook || targetBook.id !== bookId) {
+    const canRestoreLastBook = Boolean(lastValidBook && lastValidBook.id !== bookId);
     return (
       <>
         <NavBar title="导入单词" fallbackPath="/books" />
         <div className={styles.page}>
           <EmptyState
             icon="book"
-            title={bookLoadError ?? '找不到目标单词本'}
+            title={draftRestored ? '数据已恢复' : (bookLoadError ?? '找不到目标单词本')}
+            description={
+              draftRestored
+                ? '旧操作已停止，请重新打开单词本核对。'
+                : hasInputDraft
+                  ? bookLoadError
+                    ? '目标词本读取失败，当前草稿仍保留在此页。'
+                    : '目标词本不存在或已被删除，当前草稿仍保留在此页。'
+                  : undefined
+            }
             actions={
-              <Button variant="secondary" onClick={() => void navigate('/books', { replace: true })}>
-                返回单词本列表
-              </Button>
+              draftRestored ? (
+                <div className={styles.form}>
+                  <InlineMessage tone="error">数据已恢复，旧操作已停止，请重新打开单词本核对。</InlineMessage>
+                  <Link to="/books" target="_blank" rel="noopener noreferrer">
+                    在新页面重新打开单词本
+                  </Link>
+                </div>
+              ) : hasInputDraft ? (
+                <div className={styles.form}>
+                  {bookLoadError && bookId && (
+                    <Button busy={checkingTarget} onClick={() => void retryLoadTarget()}>
+                      重新读取
+                    </Button>
+                  )}
+                  {canRestoreLastBook && lastValidBook && (
+                    <Button
+                      variant={bookLoadError ? 'secondary' : 'primary'}
+                      busy={checkingTarget}
+                      onClick={() => void recoverDraft(lastValidBook.id)}
+                    >
+                      返回原目标并保留草稿
+                    </Button>
+                  )}
+                  <Button
+                    variant={!bookLoadError && !canRestoreLastBook ? 'primary' : 'secondary'}
+                    disabled={checkingTarget}
+                    onClick={() => setPickerEpoch(pageEpochRef.current)}
+                  >
+                    重新选择目标词本
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    disabled={checkingTarget}
+                    onClick={() => void navigate('/books')}
+                  >
+                    返回单词本列表
+                  </Button>
+                  {draftError && <InlineMessage tone="error">{draftError}</InlineMessage>}
+                </div>
+              ) : (
+                <div className={styles.form}>
+                  {bookLoadError && bookId && (
+                    <Button busy={checkingTarget} onClick={() => void retryLoadTarget()}>
+                      重新读取
+                    </Button>
+                  )}
+                  <Button variant="secondary" onClick={() => void navigate('/books', { replace: true })}>
+                    返回单词本列表
+                  </Button>
+                </div>
+              )
             }
           />
         </div>
+        {hasInputDraft && !draftRestored && (
+          <WordbookPicker
+            open={pickerEpoch === pageEpochRef.current}
+            title="重新选择目标词本"
+            allowCreate={false}
+            onSelect={(book) => recoverDraft(book.id)}
+            onClose={() => {
+              if (aliveRef.current && pickerEpoch === pageEpochRef.current && !checkingTarget) {
+                setPickerEpoch(null);
+              }
+            }}
+          />
+        )}
+        {leaveGuardDialog}
       </>
     );
   }
@@ -1126,64 +1346,6 @@ export function ImportPage() {
       input: manualText,
     };
   })();
-
-  // Load the destination before replacing the route, so the mounted form still
-  // owns the original book, File, parsing options and text if the target vanished.
-  // Always validate live generation regardless of whether a draft exists.
-  async function enterTarget(
-    id: WordbookId,
-    current: () => boolean,
-    expectedGeneration: DataGeneration = generation,
-  ) {
-    const [destination, live] = await Promise.allSettled([
-      getWordbook(id),
-      getDataGeneration(),
-    ]);
-    if (!current()) return;
-    if (live.status === 'rejected') throw live.reason;
-    if (live.value !== expectedGeneration) throw new DataGenerationError('generation-changed');
-    if (destination.status === 'rejected') throw destination.reason;
-    const found = destination.value;
-    if (!found) {
-      setLostTarget(true);
-      setRecovery(null);
-      setPickerEpoch(null);
-      setDraftError(id === bookId ? '原目标也已不可用，请重新选择。' : null);
-      return;
-    }
-    const enableDraftCheck = lostTarget;
-    if (id === bookId) {
-      setTargetBook(found);
-      if (enableDraftCheck) setDraftCheckEnabled(true);
-      setLostTarget(false);
-      setDraftError(null);
-    } else {
-      prepared.current = { book: found, checkDraft: enableDraftCheck };
-      await navigate(bookImportPath(id), { replace: true });
-    }
-  }
-
-  async function recoverDraft(id: WordbookId) {
-    if (draftRestored || operationLockRef.current !== null) return;
-    const epoch = pageEpochRef.current;
-    const token = Symbol('draft-target');
-    operationLockRef.current = token;
-    const current = () => aliveRef.current && epoch === pageEpochRef.current && operationLockRef.current === token;
-    setCheckingTarget(true);
-    setDraftError(null);
-    try {
-      await enterTarget(id, current);
-    } catch (err) {
-      if (!current()) return;
-      if (err instanceof DataGenerationError && err.code === 'generation-changed') setDraftRestored(true);
-      else setDraftError(describeError(err));
-    } finally {
-      if (current()) {
-        operationLockRef.current = null;
-        setCheckingTarget(false);
-      }
-    }
-  }
 
   // The write has already committed. Both the initial continuation and retries only read.
   async function verifyCreated(target: CreatedTarget) {
@@ -1337,6 +1499,12 @@ export function ImportPage() {
                   <span className={styles.summaryLabel}>待选择歧义</span>
                 </div>
               </div>
+
+              {hasInputDraft && (
+                <InlineMessage tone="info">
+                  其他导入方式中仍有未提交的内容，点击「继续导入」可返回继续处理。
+                </InlineMessage>
+              )}
 
               <div className={styles.resultActions}>
                 <Button
@@ -1917,7 +2085,13 @@ export function ImportPage() {
           onSelect={async (picked) => {
             const isCurrent = () => pickerCurrent() && operationLockRef.current === null;
             if (!isCurrent()) return;
-            if (await getDataGeneration() !== generation || !isCurrent()) return;
+            const live = await getDataGeneration();
+            if (!isCurrent()) return;
+            if (live !== generation) {
+              setDraftRestored(true);
+              setPickerEpoch(null);
+              return;
+            }
             void navigate(bookImportPath(picked.id), { replace: true });
           }}
           onClose={() => {
