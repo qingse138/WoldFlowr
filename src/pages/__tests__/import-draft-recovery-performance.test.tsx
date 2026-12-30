@@ -632,8 +632,11 @@ describe('8D-2b FINAL-P3-2 CSV 预览一致性与大批量并发边界 (F-1 至 
     await targetBtn('甲本');
     expect(await screen.findByText('可新增 1 个单词，目标已有 0 个')).toBeTruthy();
 
-    // B-6: leave page and re-enter same URL -> clean fresh state
+    // B-6: leave page (confirming leave guard) and re-enter same URL -> clean fresh state
     await go('/search');
+    const leaveDialog = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    fireEvent.click(within(leaveDialog).getByRole('button', { name: '放弃并离开' }));
+    await screen.findByLabelText('查词输入框');
     await go(pathA);
     await targetBtn('甲本');
     expect(screen.queryByText(/可新增/)).toBeNull();
@@ -791,6 +794,9 @@ describe('8D-2b FINAL-P3-2 CSV 预览一致性与大批量并发边界 (F-1 至 
     await c26Entered;
     const c26Rec = records[records.length - 1];
     await go('/search');
+    const c26LeaveDialog = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+    fireEvent.click(within(c26LeaveDialog).getByRole('button', { name: '放弃并离开' }));
+    await screen.findByLabelText('查词输入框');
     expect(c26Rec.signal?.aborted).toBe(true);
     await Promise.all(records.map((r) => r.settled));
     await go(pathA);

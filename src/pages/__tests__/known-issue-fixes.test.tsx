@@ -678,6 +678,10 @@ describe('PR30 第二轮导入草稿保护', () => {
     await books.deleteWordbook(t.b.id);
     const baseline = await snapshot();
     await t.go(route === '同址重入' ? '/search' : t.pathC);
+    if (route === '同址重入') {
+      const leaveDialog = await screen.findByRole('dialog', { name: '尚有未导入的内容' });
+      fireEvent.click(within(leaveDialog).getByRole('button', { name: '放弃并离开' }));
+    }
     if (route === 'A→B→A') await target('同名');
     await t.go(t.pathA);
     await target('甲本');

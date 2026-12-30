@@ -1119,3 +1119,113 @@ test('8D-2b P2-A PM7: 单字符前缀 U+FFFF 与非 BMP+U+FFFF 成员在生产 P
   expect(await readLearningData(page)).toEqual(baseline);
   expect(pageErrors).toEqual([]);
 });
+
+test('8D-3a-Fix-1 导入草稿离页保护专项：浏览器前进/后退历史栈稳定、CSV 解析参数与输入完整保留、目标切换不误拦截、歧义保护与 13 表零写入', async ({ page, pages }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await page.clock.setFixedTime(new Date('2028-02-29T13:00:00'));
+  await openShell(page, pages);
+  await page.goto(pages.url + '#/');
+  await createBook(page);
+
+  // Create a second wordbook B so we can verify target switch preserves draft without leave prompt
+  await page.goto(pages.url + '#/books');
+  await page.getByRole('button', { name: '新建单词本' }).click();
+  const createDlg = page.getByRole('dialog', { name: '新建单词本' });
+  await createDlg.getByLabel('单词本名称').fill('目标本乙');
+  await createDlg.getByRole('button', { name: '创建单词本' }).click();
+  await expect(createDlg).toHaveCount(0);
+
+  const baseline = await readLearningData(page);
+  const allBooks = baseline.stores.wordbooks as Array<{ id: string; name: string }>;
+  const bookA = allBooks.find((b) => b.name === '手机测试词本')!;
+  const bookB = allBooks.find((b) => b.name === '目标本乙')!;
+  const importPathA = pages.url + '#/books/' + bookA.id + '/import';
+  const importPathB = pages.url + '#/books/' + bookB.id + '/import';
+
+  // Build real browser history: #/books -> #/books/A/import -> #/search -> Back to #/books/A/import
+  await page.goto(pages.url + '#/books');
+  await expect(page.getByRole('button', { name: '导入单词' })).toBeVisible();
+  await page.getByRole('button', { name: '导入单词' }).click();
+  await expect(page).toHaveURL(importPathA);
+  await expect(page.getByRole('button', { name: /选择目标单词本，当前为 手机测试词本/ })).toBeVisible();
+
+  // IG-1: Empty import page leaves immediately via Back without any confirm dialog
+  await page.goBack();
+  await expect(page).toHaveURL(pages.url + '#/books');
+  await expect(page.getByRole('dialog', { name: '尚有未导入的内容' })).toHaveCount(0);
+
+  // Navigate forward to import, then push /search so forward stack also exists, then goBack to import
+  await page.goForward();
+  await expect(page).toHaveURL(importPathA);
+  await page.goto(pages.url + '#/search');
+  await expect(page).toHaveURL(pages.url + '#/search');
+  await page.goBack();
+  await expect(page).toHaveURL(importPathA);
+
+  const historyLenBefore = await page.evaluate(() => window.history.length);
+
+  // IG-5 & IG-6: Select CSV file + configure encoding, delimiter, header, column
+  await page.getByRole('radio', { name: '文件' }).click();
+  await page.getByLabel('选择导入文件').setInputFiles({
+    name: 'guard.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('ColA;ColB\nabandon;apple\nability;banana\n', 'utf8'),
+  });
+  await expect(page.getByText('guard.csv')).toBeVisible();
+  await page.getByLabel('文件编码').selectOption('gb18030');
+  await page.getByRole('radio', { name: '分号' }).click();
+  await page.getByRole('radio', { name: '首行是表头' }).click();
+  await page.getByRole('radio', { name: 'ColB' }).click();
+  await expect(page.getByText(/共 2 行数据 · 识别到 2 个单词/)).toBeVisible();
+
+  // IG-13: Browser Back -> triggers confirm dialog with default focus on "继续编辑"; cancel keeps history.length stable!
+  await page.goBack();
+  const guardDialog = page.getByRole('dialog', { name: '尚有未导入的内容' });
+  await expect(guardDialog).toBeVisible();
+  await expect(guardDialog.getByRole('button', { name: '继续编辑' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(guardDialog).toHaveCount(0);
+
+  await expect(page).toHaveURL(importPathA);
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLenBefore);
+  // All CSV parsing parameters & file preserved intact!
+  await expect(page.getByText('guard.csv')).toBeVisible();
+  await expect(page.getByLabel('文件编码')).toHaveValue('gb18030');
+  await expect(page.getByRole('radio', { name: '分号' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('radio', { name: '首行是表头' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('radio', { name: 'ColB' })).toHaveAttribute('aria-checked', 'true');
+
+  // IG-14: Browser Forward -> triggers confirm dialog; cancel keeps history.length AND forward entry intact!
+  await page.goForward();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(guardDialog).toHaveCount(0);
+  await expect(page).toHaveURL(importPathA);
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLenBefore);
+
+  // IG-19: Switching target wordbook A -> B preserves draft WITHOUT leave confirm!
+  await page.getByRole('button', { name: /选择目标单词本，当前为 手机测试词本/ }).click();
+  const picker = page.getByRole('dialog', { name: '选择导入目标单词本' });
+  await picker.getByRole('option', { name: '目标本乙' }).click();
+  await expect(page).toHaveURL(importPathB);
+  await expect(page.getByText('guard.csv')).toBeVisible();
+  await expect(page.getByRole('dialog', { name: '尚有未导入的内容' })).toHaveCount(0);
+
+  // Confirming leave on Browser Forward navigates ONCE to #/search with ZERO DB writes!
+  await page.goForward();
+  await expect(guardDialog).toBeVisible();
+  await guardDialog.getByRole('button', { name: '放弃并离开' }).click();
+  await expect(page).toHaveURL(pages.url + '#/search');
+  expect(await readLearningData(page)).toEqual(baseline);
+
+  // Back from #/search to import (fresh empty page) then Back again to #/books -> zero prompt!
+  await page.goBack();
+  await expect(page).toHaveURL(importPathB);
+  await page.goBack();
+  await expect(page).toHaveURL(pages.url + '#/books');
+  await expect(page.getByRole('dialog', { name: '尚有未导入的内容' })).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual(baseline);
+  expect(pageErrors).toEqual([]);
+});

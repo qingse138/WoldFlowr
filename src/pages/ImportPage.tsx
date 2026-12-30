@@ -33,6 +33,7 @@ import { useToast } from '../components/Toast';
 import { WordbookPicker } from '../components/WordbookPicker';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useDictionaryStatus } from '../hooks/useDictionaryStatus';
+import { useNavigationGuard } from '../hooks/useNavigationGuard';
 import { useWordbooks } from '../hooks/useWordbooks';
 import { getWordSpelling } from '../lib/word-identity';
 import {
@@ -357,6 +358,40 @@ export function ImportPage() {
 
   const aliveRef = useRef(true);
   const pageEpochRef = useRef(0);
+
+  const hasInputDraft =
+    manualText.trim().length > 0 ||
+    pasteText.trim().length > 0 ||
+    selectedFile !== null;
+  const hasPendingAmbiguous = result !== null && result.ambiguous.length > 0;
+  const inRestoreTerminal = draftRestored || recovery?.problem === 'restored';
+  const hasProtectableDraft =
+    !inRestoreTerminal &&
+    Boolean(targetBook && targetBook.id === bookId) &&
+    (result === null ? hasInputDraft : hasPendingAmbiguous);
+
+  const leaveGuard = useNavigationGuard({
+    when: hasProtectableDraft,
+    shouldBlock: ({ nextPathname }) => {
+      if (result === null && nextPathname && /^\/books\/[^/]+\/import\/?$/.test(nextPathname)) {
+        return false;
+      }
+      return true;
+    },
+  });
+
+  const leaveGuardDialog = (
+    <ConfirmDialog
+      open={leaveGuard.blocked && !inRestoreTerminal}
+      title="尚有未导入的内容"
+      description="离开后，当前输入、文件解析设置及歧义选择将丢失。"
+      cancelLabel="继续编辑"
+      confirmLabel="放弃并离开"
+      danger
+      onCancel={leaveGuard.cancel}
+      onConfirm={leaveGuard.proceed}
+    />
+  );
 
   useLayoutEffect(() => {
     aliveRef.current = true;
@@ -1233,6 +1268,7 @@ export function ImportPage() {
           onSelect={book => recoverDraft(book.id)}
           onClose={() => { if (pickerCurrent()) setPickerEpoch(null); }}
         />
+        {leaveGuardDialog}
       </>
     );
   }
@@ -1904,6 +1940,7 @@ export function ImportPage() {
           }
         }}
       />
+      {leaveGuardDialog}
     </>
   );
 }
