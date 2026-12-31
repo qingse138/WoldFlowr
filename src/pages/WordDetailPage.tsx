@@ -1,3 +1,5 @@
+import { RecallResetSheet, type RecallDialog } from '../components/RecallResetSheet';
+import { previewSingleRecallReset, resetSingleRecall, RecallResetError } from '../services/recall-reset';
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { Button } from '../components/Button';
@@ -83,6 +85,9 @@ const spellingRatingLabels: Record<SpellingReview['rating'], string> = {
   Hard: '提示后拼对',
   Good: '无提示拼对',
 };
+
+type RecallState = RecallDialog | { phase: 'checking' } |
+  { phase: 'unverified'; message: string } | { phase: 'restored'; message: string } | null;
 
 type HistoryKind = 'recall' | 'spelling';
 type HistoryFilter = 'all' | 'recall' | 'spelling';
@@ -310,6 +315,7 @@ function HistoryList({
   busy,
   error,
   onLoadMore,
+  disabled,
 }: {
   title: string;
   moreLabel: string;
@@ -318,6 +324,7 @@ function HistoryList({
   busy: boolean;
   error: string | null;
   onLoadMore: () => void;
+  disabled: boolean;
 }) {
   return (
     <section className={styles.historyBlock} aria-label={title}>
@@ -346,7 +353,7 @@ function HistoryList({
             <InlineMessage tone="error">
               <div className={styles.inlineRetryRow}>
                 <span>加载更多失败：{error}</span>
-                <Button variant="secondary" compact busy={busy} onClick={onLoadMore}>
+                <Button variant="secondary" compact busy={busy} disabled={disabled} onClick={onLoadMore}>
                   重试加载
                 </Button>
               </div>
@@ -354,7 +361,7 @@ function HistoryList({
           )}
           {rows.length < total && (
             <div className={styles.historyMoreWrap}>
-              <Button variant="secondary" compact busy={busy} onClick={onLoadMore}>
+              <Button variant="secondary" compact busy={busy} disabled={disabled} onClick={onLoadMore}>
                 {moreLabel}（已显示 {formatCount(rows.length)} / {formatCount(total)}）
               </Button>
             </div>
@@ -488,6 +495,9 @@ export function WordDetail({
   const noteActionRef = useRef(false);
   const noteAtEditRef = useRef<WordNote | null>(null);
 
+  const [recall, setRecall] = useState<RecallState>(null);
+  const recallRef = useRef<RecallState>(null);
+  const spellDialogRef = useRef(false);
   const [spellingResetOpen, setSpellingResetOpen] = useState(false);
   const [spellingResetPreview, setSpellingResetPreview] = useState<SpellingResetPreview | null>(null);
   const [spellingResetLoading, setSpellingResetLoading] = useState(false);
@@ -698,6 +708,7 @@ export function WordDetail({
       !validWordId ||
       !history ||
       historyLoading ||
+      recallRef.current !== null ||
       spellingResetRestoredModeRef.current !== null ||
       historyMoreLocksRef.current.has(kind) ||
       history[kind].items.length >= history[kind].total
@@ -786,6 +797,8 @@ export function WordDetail({
     // (including A -> B -> A) is strictly isolated and cannot contaminate the new visit.
     wordVisitSeqRef.current += 1;
     advanceHistorySeq();
+    recallRef.current = null;
+    setRecall(null);
     noteSessionSeqRef.current += 1;
     noteActionRef.current = false;
     noteAtEditRef.current = null;
@@ -807,6 +820,7 @@ export function WordDetail({
     spellingResetPreviewRef.current = null;
     spellingResetGenUnavailableRef.current = null;
     spellingResetPostCommitRef.current = null;
+    spellDialogRef.current = false;
     setSpellingResetOpen(false);
     setSpellingResetPreview(null);
     setSpellingResetLoading(false);
@@ -864,6 +878,7 @@ export function WordDetail({
       if (spellingResetRestoredModeRef.current !== null) return;
       void loadMemberships(validWordId, { silent: true, coalesce: true });
       if (
+        !recallRef.current &&
         !spellingResetBusyRef.current &&
         spellingResetPostCommitRef.current === null &&
         historyMoreLocksRef.current.size === 0
@@ -1037,6 +1052,7 @@ export function WordDetail({
     if (mode === 'post-commit') {
       spellingResetSessionSeqRef.current += 1;
       spellingResetPreviewSeqRef.current += 1;
+      spellDialogRef.current = false;
       setSpellingResetOpen(false);
     }
   }, []);
@@ -1130,7 +1146,90 @@ export function WordDetail({
     [generation, enterSpellingRestoredTerminal],
   );
 
+  function changeRecall(next: RecallState) {
+    recallRef.current = next;
+    setRecall(next);
+  }
+
+  function closeRecall() {
+    if (recallRef.current?.phase === 'saving') return;
+    changeRecall(null);
+  }
+
+  async function previewRecall(id: WordId, notice?: string) {
+    const loadingState = { phase: 'loading' } as const;
+    changeRecall(loadingState);
+    const current = () => aliveRef.current && currentWordIdRef.current === id && recallRef.current === loadingState;
+    try {
+      const preview = await previewSingleRecallReset(id, generation);
+      if (!current()) return;
+      changeRecall({ phase: 'ready', preview, notice });
+      if (!preview.hasCard) void loadHistory(id, { silent: true });
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+        changeRecall({ phase: 'restored', message: err.message });
+      } else {
+        changeRecall({ phase: 'error', message: describeError(err) });
+      }
+    }
+  }
+
+  async function verifyRecall(id: WordId) {
+    const checking = { phase: 'checking' } as const;
+    changeRecall(checking);
+    advanceHistorySeq();
+    const result = await readVerifiedWordHistory(id, generation);
+    if (!aliveRef.current || currentWordIdRef.current !== id || recallRef.current !== checking) return;
+    if (result.kind === 'generation-changed') {
+      changeRecall({ phase: 'restored', message: '数据已恢复，已提交的背诵重置可能已被恢复覆盖。请重新打开页面核对。' });
+    } else if (result.kind !== 'ok') {
+      changeRecall({ phase: 'unverified', message: result.kind === 'generation-unavailable'
+        ? '背诵重置已提交，暂时无法核实数据代次。' : '背诵重置已提交，最新状态尚未核实。' });
+    } else {
+      // Ratings are append-only within a generation. Keep loaded pages unless offsets shifted.
+      const fresh = result.history;
+      setHistory(previous => ({
+        ...fresh,
+        recall: previous?.recall.total === fresh.recall.total ? previous.recall : fresh.recall,
+        spelling: previous?.spelling.total === fresh.spelling.total ? previous.spelling : fresh.spelling,
+      }));
+      setHistoryError(null);
+      if (!result.history.recallCard) setFsrsExpanded(false);
+      changeRecall(null);
+      // Embedded wordbook details provide a verified list + stats refresh via this existing callback.
+      if (onSpellingReset) onSpellingReset();
+      else void refreshWordbooks();
+      void loadMemberships(id, { silent: true, coalesce: true });
+      showToast(result.history.recallCard ? '背诵重置已提交，当前已有新的背诵进度。' : '已重置背诵状态，历史记录已保留。');
+    }
+  }
+
+  async function confirmRecall() {
+    const state = recallRef.current;
+    if (state?.phase !== 'ready' || !state.preview.hasCard || state !== recall) return;
+    const { wordId } = state.preview;
+    const saving = { ...state, phase: 'saving' } as const;
+    changeRecall(saving);
+    const current = () => aliveRef.current && currentWordIdRef.current === wordId && recallRef.current === saving;
+    try {
+      await resetSingleRecall({ ...state.preview, confirmed: true });
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof DataGenerationError && err.code === 'generation-changed') {
+        changeRecall({ phase: 'restored', message: err.message });
+      } else if (err instanceof RecallResetError && err.code === 'preview-changed') {
+        await previewRecall(wordId, '影响范围已变化，本次未重置。请核对最新信息后重新确认。');
+      } else {
+        changeRecall({ phase: 'error', message: err instanceof DataGenerationError ? err.message : '背诵重置未完成，请重新核对。' });
+      }
+      return;
+    }
+    if (current()) await verifyRecall(wordId);
+  }
+
   const handleOpenSpellingReset = () => {
+    if (recallRef.current) return;
     if (
       !details ||
       spellingResetBusyRef.current ||
@@ -1142,6 +1241,7 @@ export function WordDetail({
     spellingResetSessionSeqRef.current += 1;
     spellingResetPreviewRef.current = null;
     spellingResetGenUnavailableRef.current = null;
+    spellDialogRef.current = true;
     setSpellingResetOpen(true);
     setSpellingResetNotice(null);
     setSpellingResetGenUnavailable(null);
@@ -1156,6 +1256,7 @@ export function WordDetail({
     spellingResetPreviewLoadingRef.current = false;
     spellingResetPreviewRef.current = null;
     spellingResetGenUnavailableRef.current = null;
+    spellDialogRef.current = false;
     setSpellingResetOpen(false);
     setSpellingResetPreview(null);
     setSpellingResetLoading(false);
@@ -1173,6 +1274,7 @@ export function WordDetail({
       spellingResetRestoredModeRef.current !== null ||
       spellingResetGenUnavailableRef.current !== null ||
       spellingResetPostCommitRef.current !== null ||
+      recallRef.current !== null ||
       !spellingResetPreviewRef.current ||
       !spellingResetPreviewRef.current.canReset
     ) {
@@ -1290,6 +1392,7 @@ export function WordDetail({
       spellingResetPreviewLoadingRef.current = false;
       spellingResetPreviewRef.current = null;
       setSpellingResetBusy(false);
+      spellDialogRef.current = false;
       setSpellingResetOpen(false);
       setSpellingResetPreview(null);
       setSpellingResetNotice(null);
@@ -1833,6 +1936,7 @@ export function WordDetail({
   const dict = details.dictionary;
   const custom = details.custom;
   const note = details.note;
+  const recallUnverified = recall?.phase === 'checking' || recall?.phase === 'unverified' || recall?.phase === 'restored';
   const recallCard = history?.recallCard ?? null;
   const spellingCard = history?.spellingCard ?? null;
   const currentTimeMs = +now();
@@ -2250,7 +2354,7 @@ export function WordDetail({
                     <div className={styles.statusPanelHead}>
                       <h3 className={styles.statusPanelTitle}>背诵状态</h3>
                       <div className={styles.statusTags}>
-                        {hasLearnedRecallCard && recallCard ? (
+                        {recallUnverified ? <Tag tone="warning">待核对</Tag> : hasLearnedRecallCard && recallCard ? (
                           <>
                             {recallCard.fsrs.state === 'review' ? (
                               <Tag tone="primary">已进入复习阶段</Tag>
@@ -2269,7 +2373,7 @@ export function WordDetail({
                       </div>
                     </div>
 
-                    {hasLearnedRecallCard && recallCard ? (
+                    {recallUnverified ? null : hasLearnedRecallCard && recallCard ? (
                       <>
                         {recallCard.fsrs.state === 'review' && (
                           <p className={styles.statusHint}>
@@ -2340,6 +2444,27 @@ export function WordDetail({
                           : '该词当前尚未开始背诵学习。'}
                       </p>
                     )}
+                    <div className={styles.spellingResetRow}>
+                      {recall?.phase === 'checking' ? <p role="status">背诵重置已提交，正在核对最新状态…</p>
+                        : recall?.phase === 'restored' || recall?.phase === 'unverified' ? (
+                          <div role="alert">
+                            <p>{recall.message}</p>
+                            {recall.phase === 'unverified' && (
+                              <Button variant="secondary" compact onClick={() => {
+                                if (recallRef.current === recall) void verifyRecall(details.wordId);
+                              }}>重新核对背诵状态</Button>
+                            )}
+                          </div>
+                        ) : recallCard ? (
+                          <Button variant="dangerTint" compact
+                            disabled={spellingResetOpen || spellingResetBusy || !!spellingResetPostCommit || !!spellingResetRestoredMode}
+                            onClick={openDialog(() => {
+                              if (!recallRef.current && !spellDialogRef.current && !spellingResetPostCommitRef.current &&
+                                  !spellingResetBusyRef.current && !spellingResetRestoredModeRef.current &&
+                                  !pickerOpen && !deleteCustomOpen && !noteToDelete) void previewRecall(details.wordId);
+                            })}>重置背诵状态</Button>
+                        ) : <p className={styles.emptyHint}>暂无可重置的背诵状态。</p>}
+                    </div>
                   </section>
 
                   {/* Spelling Status Panel */}
@@ -2491,7 +2616,7 @@ export function WordDetail({
                             <Button
                               variant="dangerTint"
                               compact
-                              disabled={spellingResetBusy}
+                              disabled={spellingResetBusy || !!recall}
                               onClick={openDialog(handleOpenSpellingReset)}
                             >
                               重置拼写状态
@@ -2589,6 +2714,7 @@ export function WordDetail({
                       total={history.recall.total}
                       busy={historyLoadingMore.recall}
                       error={historyMoreError.recall}
+                      disabled={recallUnverified}
                       onLoadMore={() => void handleLoadMoreHistory('recall')}
                     />
                   )}
@@ -2604,6 +2730,7 @@ export function WordDetail({
                       total={history.spelling.total}
                       busy={historyLoadingMore.spelling}
                       error={historyMoreError.spelling}
+                      disabled={recallUnverified}
                       onLoadMore={() => void handleLoadMoreHistory('spelling')}
                     />
                   )}
@@ -2719,6 +2846,11 @@ export function WordDetail({
         onCancel={() => setNoteToDelete(null)}
       />
 
+      {recall && recall.phase !== 'checking' && recall.phase !== 'restored' && recall.phase !== 'unverified' && (
+        <RecallResetSheet dialog={recall} word={details.word} onClose={closeRecall}
+          onRetry={() => { if (recallRef.current === recall) void previewRecall(details.wordId); }}
+          onConfirm={() => void confirmRecall()} />
+      )}
       <SpellingResetSheet
         open={spellingResetOpen}
         mode="single"

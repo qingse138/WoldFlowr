@@ -1081,3 +1081,122 @@ test('P2-1 数据库枚举失败且 v2 物理结构无法识别时保留原库',
   }));
   expect(preserved).toEqual({ version: 20, names: ['wordbooks'], rows: [row] });
 });
+
+async function recallFixture(page: Page, url: string) {
+  await disableFileShare(page);
+  await disableRestoreBroadcast(page);
+  await page.goto(url + '#/settings?panel=all');
+  await expect(software(page).getByText('可完整离线使用')).toBeVisible();
+  await page.goto(url + '#/');
+  await createBook(page);
+  await page.goto(url + '#/');
+  await rateFirstWord(page);
+  return (await readLearningData(page)).stores as unknown as BackupTables;
+}
+
+const recallAction = (page: Page) => page.getByRole('button', { name: '重置背诵状态', exact: true });
+const recallDialog = (page: Page) => page.getByRole('dialog', { name: '重置背诵状态' });
+const confirmRecall = (page: Page) => recallDialog(page).getByRole('button', { name: '确认重置背诵状态' });
+
+test('DEC-02 real scoring, shared card, silent full restore, two tabs and orphan reset', async ({ page, pages, context }) => {
+  pages.dictionary = buildRealDictFixture();
+  const original = await recallFixture(page, pages.url);
+  const target = pages.url + '#/word/word%3Av1%3Aabandon';
+  const peer = await context.newPage();
+  await peer.goto(target);
+  await recallAction(peer).click();
+  await expect(confirmRecall(peer)).toBeEnabled();
+  await page.goto(pages.url + '#/settings?panel=all');
+  const file = await exportFile(page);
+  await authorizeRestore(page, file);
+  await finalConfirm(page).click();
+  await expect.poll(async () => (await readLearningData(peer)).generation).toBe(1);
+  const restored = await readLearningData(peer);
+  await confirmRecall(peer).click();
+  await expect(peer.getByText(/数据已恢复，旧操作未执行/).first()).toBeVisible();
+  expect(await readLearningData(peer)).toEqual(restored);
+  await peer.reload();
+  await recallAction(peer).click();
+  await expect(confirmRecall(peer)).toBeEnabled();
+
+  await page.goto(pages.url + '#/books');
+  await page.getByRole('button', { name: '新建单词本' }).click();
+  await page.getByLabel('单词本名称').fill('第二个共享词本');
+  await page.getByRole('button', { name: '创建单词本' }).click();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：第二个共享词本', exact: true })).toBeVisible();
+  await importTestWords(page);
+  const shared = await readLearningData(page);
+  await confirmRecall(peer).click();
+  await expect(recallDialog(peer).getByText(/影响范围已变化/)).toBeVisible();
+  await expect(recallDialog(peer).getByText('第二个共享词本')).toBeVisible();
+  await expect(recallDialog(peer).getByText('手机测试词本')).toBeVisible();
+  expect(await readLearningData(peer)).toEqual(shared);
+  await page.goto(target);
+  await recallAction(page).click();
+  await confirmRecall(page).click();
+  await expect(page.getByText(/暂无可重置的背诵状态/)).toBeVisible();
+  await confirmRecall(peer).click();
+  await expect(recallDialog(peer).getByText('当前没有可重置的背诵状态。')).toBeVisible();
+  await expect(confirmRecall(peer)).toHaveCount(0);
+  expect(await readLearningData(page)).toEqual({ ...shared, stores: { ...shared.stores, recallCards: [] } });
+  await peer.close();
+
+  await page.goto(pages.url + '#/settings?panel=all');
+  await authorizeRestore(page, file);
+  await finalConfirm(page).click();
+  await expect.poll(async () => (await readLearningData(page)).generation).toBe(2);
+  await page.goto(pages.url + '#/books');
+  await page.getByRole('button', { name: '选择', exact: true }).click();
+  await page.getByRole('checkbox', { name: /abandon/ }).check();
+  await page.getByRole('button', { name: '移出' }).click();
+  await page.getByRole('dialog', { name: /移出/ }).getByRole('button', { name: '移出' }).click();
+  await expect.poll(async () => (await readLearningData(page)).stores.wordbookMembers.length).toBe(1);
+  const orphan = await readLearningData(page);
+  expect(orphan.stores.recallCards).toEqual(original.recallCards);
+  await page.goto(target);
+  await recallAction(page).click();
+  await expect(recallDialog(page).getByText(/目前不属于任何词本/)).toBeVisible();
+  await confirmRecall(page).click();
+  await expect(page.getByText(/保留 1 条历史背诵记录/)).toBeVisible();
+  expect(await readLearningData(page)).toEqual({ ...orphan, stores: { ...orphan.stores, recallCards: [] } });
+});
+
+test('DEC-02 long identity and shared list, focus, keyboard, five widths and both themes', async ({ page, pages }, info) => {
+  pages.dictionary = buildRealDictFixture();
+  const original = await recallFixture(page, pages.url);
+  const word = 'antidisestablishmentarianism'.repeat(3);
+  const id = `word:v1:${word}` as const;
+  const books = Array.from({ length: 12 }, (_, i) => ({ ...original.wordbooks[0], id: 'shared' + i,
+    name: '长词本名称' + i + 'LongWordbook'.repeat(4) }));
+  await writeRows(page, {
+    customWords: [{ id, word, normalizedWord: word, translation: '长单词' }],
+    recallCards: [{ ...original.recallCards[0], wordId: id }],
+    wordbooks: books, wordbookMembers: books.map(book => ({ wordbookId: book.id, wordId: id, position: 0 })),
+  });
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    await page.goto(pages.url + '#/word/' + encodeURIComponent(id));
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    const baseline = await readLearningData(page);
+    for (const width of [320, 390, 820, 1180, 1440]) {
+      await page.setViewportSize({ width, height: width === 320 ? 568 : 844 });
+      await recallAction(page).click();
+      const dialog = recallDialog(page);
+      await expect(dialog.getByRole('listitem')).toHaveCount(12);
+      const cancel = dialog.getByRole('button', { name: '取消' });
+      await expect(cancel).toBeFocused();
+      await expect(cancel).toBeInViewport({ ratio: 0.95 });
+      expect(await dialog.evaluate(el => document.documentElement.scrollWidth <= innerWidth &&
+        [el, ...el.querySelectorAll('*')].every(n => n.scrollWidth <= n.clientWidth + 1 || !n.clientWidth))).toBe(true);
+      await page.screenshot({ path: info.outputPath(`recall-${theme}-${width}.png`) });
+      await page.keyboard.press('Tab');
+      await expect(confirmRecall(page)).toBeFocused();
+      await confirmRecall(page).click({ trial: true });
+      await expect(confirmRecall(page)).toBeInViewport({ ratio: 0.95 });
+      await page.screenshot({ path: info.outputPath(`actions-${theme}-${width}.png`) });
+      await page.keyboard.press('Escape');
+      await expect(recallAction(page)).toBeFocused();
+    }
+    expect(await readLearningData(page)).toEqual(baseline);
+  }
+});
