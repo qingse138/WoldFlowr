@@ -645,10 +645,16 @@ const page = await listLearningWords(book.id, { search: 'apple', filter: 'due', 
 从 `src/services/recall-reset.ts` 调用。操作前展示 `preview.affected`、其中共享卡片的全部词本和 `preview.pendingItems`。`missing` 列出已离开当前本的选择，`unchanged` 是仍在本内且没有背诵卡的词数。
 
 ```ts
+previewSingleRecallReset(wordId: WordId, expected: DataGeneration): Promise<SingleRecallPreview>
+resetSingleRecall(input: Pick<SingleRecallPreview, 'wordId' | 'generation' | 'confirmation'> & { confirmed: true }):
+  Promise<{ reset: number; removedPending: number }>
 previewRecallReset(wordbookId: WordbookId, wordIds: readonly WordId[]): Promise<RecallResetPreview>
 resetWordRecall(input: Pick<RecallResetPreview, 'wordbookId' | 'wordIds' | 'confirmation'> & { confirmed: true }, generation?: DataGeneration):
   Promise<{ reset: number; removedPending: number }>
 ```
+- DEC-02 详情页只接受一个规范 WordId，无需所属词本。只读预览返回 wordId、generation、hasCard、wordbooks（有效共享词本 id/name）、pendingItems、affectedSessions 和 confirmation。凭据为当前服务实例签发的内存对象，按引用原样传回，不可序列化、复制或跨来源使用。
+- 单词提交由 trackAppWrite 跟踪。runDataWrite 先校验持久代次，再比对目标、卡片、累计评分数、有效成员、名称和相关活跃会话全值。非法输入 invalid-input，未明确确认或凭据未签发 confirmation-required，范围变化 preview-changed（重新预览并人工确认），无卡 no-card。generation-changed 终止旧意图，generation-unavailable 只读核对。原词本接口保留成员筛选和批量语义。
+
 
 - 操作者明确确认当前背诵进度和排程的清除后，将原预览和 `confirmed: true` 一并提交。`confirmation` 为服务生成的不透明快照。服务在同一事务内重新核对卡片、共享词本及受影响的待办；需要重新确认时返回 `RecallResetError('preview-changed')`，缺少确认时返回 `confirmation-required`。
 - 重置清除同一 `WordId` 的全局背诵卡和活跃背诵会话中该词的未评分项。评分前缀、评分历史、计划完成量、历史会话用时、拼写卡和流水、成员、词条和笔记均保留。重置词作为当前本的未学候选，若已计入当日普通 `new` 任务，再次学习沿用原完成量。界面刷新各受影响词本的进度、词表和词条详情。已打开的旧评分操作按现有 `stale-operation` 路径重新读取。
