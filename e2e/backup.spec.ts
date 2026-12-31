@@ -1123,6 +1123,7 @@ test('DEC-02 real scoring, shared card, silent full restore, two tabs and orphan
   await page.getByRole('button', { name: '新建单词本' }).click();
   await page.getByLabel('单词本名称').fill('第二个共享词本');
   await page.getByRole('button', { name: '创建单词本' }).click();
+  await expect(page.getByRole('button', { name: '切换浏览单词本：第二个共享词本', exact: true })).toBeVisible();
   await importTestWords(page);
   const shared = await readLearningData(page);
   await confirmRecall(peer).click();
