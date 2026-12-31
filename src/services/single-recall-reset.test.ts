@@ -132,6 +132,9 @@ describe('single recall reset', () => {
     if (round?.state !== 'ready') throw Error('missing consolidation');
     await cons.rateConsolidation({ sessionId: round.session.id, operationId: round.current.operationId,
       rating: 'Good', activeDurationMs: 800 }, 0);
+    const activeRound = await cons.startConsolidationSession({
+      wordbookId: book, studyDate, selection: 'all', order: 'wordbook' }, 0);
+    expect(activeRound?.state).toBe('ready');
     const spelling = createSpellingSessionService(database, clock);
     const spell = await spelling.startSpellingSession({ wordbookId: book, studyDate, selection: 'manual',
       wordIds: [apple, pear], requestId: createSpellingRequestId(), prompt: 'translation' }, 0);
@@ -139,6 +142,7 @@ describe('single recall reset', () => {
     await spelling.submitSpellingAnswer({ sessionId: spell.session.id, operationId: spell.current.operationId,
       answer: 'apple', activeDurationMs: 750 }, 0);
     expect(await database.spellingCards.get(apple)).toBeDefined();
+    expect((await database.learningSessions.get(spell.session.id))?.status).toBe('active');
     await createDictionaryService(database).saveWordNote(apple, { text: 'keep', examples: [] }, 0, null);
     const stats = await readStatisticsSnapshot(database, 'all', clock);
     expect((await preview()).affectedSessions).toBe(2);
@@ -218,6 +222,16 @@ describe('single recall reset', () => {
     await remoteReset.resetSingleRecall({ ...await remoteReset.previewSingleRecallReset(apple, 0), confirmed: true });
     await unchangedFailure(old);
     await score(await select());
+    await unchangedFailure(old);
+  });
+
+  it('R26 rejects a genuinely identical same-ms replacement card without pending items', async () => {
+    await score(await select());
+    const card = await database.recallCards.get(apple);
+    const old = await preview();
+    await commit(await preview());
+    await score(await select());
+    expect(await database.recallCards.get(apple)).toEqual(card);
     await unchangedFailure(old);
   });
 

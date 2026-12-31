@@ -1,0 +1,32 @@
+/* Keep a previous page toast below this confirmation, including nested detail panels. */
+.layer {
+  position: fixed;
+  inset: 0;
+  z-index: 81;
+}
+
+.content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.content small {
+  color: var(--text-2);
+}
+
+.content ul {
+  padding-inline-start: var(--space-5);
+}
+
+.cancel {
+  min-height: var(--touch);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text);
+  font-weight: 600;
+}
